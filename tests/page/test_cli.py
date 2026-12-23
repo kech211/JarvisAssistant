@@ -43,3 +43,23 @@ def test_silent_days_setting_is_used(world):
     world.task(world.alpha, "Quiet", days_old=4)
     world.config = replace(world.config, silent_after_days=5)
     assert "Silent" not in str(draw(world.registry, world.store, world.now, world.config, draw_id="d")[0].values())
+
+
+def test_sync_without_sheet_settings_idles_instead_of_stopping(root, monkeypatch, capsys):
+    """Under "restart always" a command that stops is started again for ever."""
+    import pytest
+    import jarvis.page.__main__ as cli
+    for name in ("JARVIS_SHEET_ID", "JARVIS_SHEET_KEY_JSON", "JARVIS_SHEET_KEY_FILE"):
+        monkeypatch.delenv(name, raising=False)
+
+    class Waited(Exception):
+        pass
+
+    def fake_idle(seconds):
+        raise Waited
+    monkeypatch.setattr(cli, "idle", fake_idle)
+    with pytest.raises(Waited):
+        cli.main(["sync", "--root", str(root), "--db", ":memory:"])
+    said = capsys.readouterr().out
+    assert "idle" in said and "JARVIS_SHEET_ID and JARVIS_SHEET_KEY_JSON" in said
+    assert cli.main(["sync", "--once", "--root", str(root), "--db", ":memory:"]) == 1  # asked for one round: say no

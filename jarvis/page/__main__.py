@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from jarvis.store import Store
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 STALE_AFTER = timedelta(minutes=5)
+idle = time.sleep  # a name of its own, so a test can stand in for the waiting
 
 
 def read_connection(path: Path | None, now: datetime) -> Connection:
@@ -43,6 +45,15 @@ def read_connection(path: Path | None, now: datetime) -> Connection:
         return Connection(bool(data.get("connected")) and seen is not None and now - seen <= STALE_AFTER)
     except (ValueError, OSError, AttributeError, TypeError):
         return Connection(False)
+
+
+def missing_settings() -> list[str]:
+    """Which of the settings for the real Sheet are not there."""
+    import os
+    missing = [] if os.environ.get("JARVIS_SHEET_ID", "").strip() else ["JARVIS_SHEET_ID"]
+    if not any(os.environ.get(name, "").strip() for name in ("JARVIS_SHEET_KEY_JSON", "JARVIS_SHEET_KEY_FILE")):
+        missing.append("JARVIS_SHEET_KEY_JSON")
+    return missing
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -74,6 +85,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     from jarvis.page.google_sheet import GoogleSheet
+    missing = missing_settings()
+    if missing and args.command == "sync" and not args.once:
+        # On a server this command is restarted whenever it stops. Stopping
+        # here would restart it for ever, so it waits instead, doing nothing.
+        print(f"page sync is idle: {' and '.join(missing)} not set. Set them and restart to switch the page on.",
+              flush=True)
+        while True:
+            idle(3600)
     try:
         sheet = GoogleSheet()
         if args.command == "check":

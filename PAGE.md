@@ -119,6 +119,9 @@ no files), paste the whole contents of the key file into
 `JARVIS_SHEET_KEY_JSON` instead of naming a file. `JARVIS_SHEET_ID` may be
 the Sheet's whole web address.
 
+With the settings missing, `sync --every` prints one line and waits, so a
+server that restarts stopped programs does not spin.
+
 Before real tasks go in: in the Sheet's Share box set "General access" to
 **Restricted**, with only the owner and the service account as editors.
 
