@@ -96,13 +96,18 @@ class BudgetedSearcher:
     def __init__(self, inner: Any, budget: Budget):
         self._inner, self._budget = inner, budget
 
+    def __getattr__(self, name: str) -> Any:
+        # The brain reads `last_usage` (for its call log) and `available` from the searcher.
+        return getattr(self._inner, name)
+
     def search(self, query: str) -> list[dict[str, str]]:
         self._budget.check("web search")
         try:
             return self._inner.search(query)
         finally:
             usage = getattr(self._inner, "last_usage", None) or {}
-            self._budget.add(SEARCH_USD + cost_usd(str(usage.get("model") or ""), int(usage.get("input_tokens") or 0),
-                                                   int(usage.get("output_tokens") or 0),
-                                                   int(usage.get("cached_tokens") or 0)) if usage else SEARCH_USD,
+            fee = SEARCH_USD * max(1, int(usage.get("web_searches") or 0))  # at least one: never undercount
+            self._budget.add(fee + cost_usd(str(usage.get("model") or ""), int(usage.get("input_tokens") or 0),
+                                            int(usage.get("output_tokens") or 0),
+                                            int(usage.get("cached_tokens") or 0)) if usage else fee,
                              "web search")

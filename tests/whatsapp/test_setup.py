@@ -183,3 +183,22 @@ def test_the_cost_summary_for_the_log_has_numbers_only(tmp_path):
     with pytest.raises(Stop):
         cli._log_costs_daily(tmp_path, db, wait=stop_after_first)
     assert waits == [24 * 3600]
+
+
+def test_the_capped_searcher_shows_usage_to_the_brain_and_charges_every_search(tmp_path):
+    from jarvis.whatsapp.budget import SEARCH_USD, Budget, BudgetedSearcher
+    from jarvis.whatsapp.state import State
+
+    class Inner:
+        available = True
+        last_usage = None
+
+        def search(self, query):
+            self.last_usage = {"model": "claude-haiku-5-5", "input_tokens": 0, "output_tokens": 0, "web_searches": 2}
+            return []
+
+    budget = Budget(State(str(tmp_path / "j.db")), 5)
+    searcher = BudgetedSearcher(Inner(), budget)
+    searcher.search("harga lem")
+    assert searcher.last_usage["web_searches"] == 2 and searcher.available is True
+    assert budget.spent() == pytest.approx(2 * SEARCH_USD)
