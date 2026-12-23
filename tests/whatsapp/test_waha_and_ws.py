@@ -165,6 +165,9 @@ def test_a_quiet_line_that_holds_counts_as_listening(server, tmp_path, monkeypat
                               kwargs={"connect": quick}, daemon=True)
     thread.start()
     deadline = time.time() + 5
+    while not server.ws_queries and time.time() < deadline:
+        time.sleep(0.01)
+    assert state.status().get("listener") != "connected", "an open socket alone proves nothing yet"
     while state.status().get("listener") != "connected" and time.time() < deadline:
         time.sleep(0.05)
     stop.set()

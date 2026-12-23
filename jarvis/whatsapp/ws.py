@@ -52,7 +52,7 @@ class WebSocket:
         self._sock, self._buffer, self._idle, self._max_idle = sock, b"", 0, max_idle_timeouts
         self.closed = False
         self.last_heard = time.time()  # when the server last sent anything at all
-        self.on_idle = None  # called each time the line has been quiet for one timeout and is still open
+        self.on_idle = None  # called when the line is quiet but shown to be open (a timeout passed, or a ping/pong came)
         self.close_note = ""  # the code and reason the server gave when it closed
 
     def _handshake(self, parts: urllib.parse.SplitResult, headers: dict[str, str]) -> None:
@@ -104,8 +104,9 @@ class WebSocket:
                 return None
             if code == 0x9:  # ping -> pong
                 self._send(0xA, data)
-                continue
-            if code == 0xA:  # pong
+            if code in (0x9, 0xA):  # ping or pong: the server is alive and the line is open
+                if self.on_idle is not None:
+                    self.on_idle()
                 continue
             if code in (0x1, 0x2):
                 message, opcode = data, code

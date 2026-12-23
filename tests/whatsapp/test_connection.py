@@ -415,7 +415,7 @@ def test_an_event_that_cannot_be_kept_leaves_a_note_and_the_line_stays_up(lab, m
         stop.set() if not Line.frames[1:] else None
         raise RuntimeError("disk full")
     monkeypatch.setattr(l.intake, "on_event", on_event)
-    Line.frames = ['{"a": 1}', '{"b": 2}', None]
+    Line.frames = ['{"event": "a"}', '{"event": "b"}', None]
     listen(l.cfg, l.intake, l.waha, stop, connect=lambda *a, **k: Line())
     assert len(l.intake.state.gaps()) >= 2, "each lost event is written down"
 
@@ -444,3 +444,73 @@ def test_a_trouble_reply_followed_by_a_crash_does_not_lead_to_a_second_answer(la
         again.tick()
         l.clock.now += 1
     assert len(l.waha.sends()) == 1 and len(l.model.calls) == 1
+
+
+class ScriptedLine:
+    """A pretend WebSocket: hands out frames, then closes or raises."""
+    closed, on_idle, close_note = False, None, ""
+
+    def __init__(self, frames, clock=None, hold=0):
+        self.frames, self.clock, self.hold, self.last_heard = list(frames), clock, hold, 0.0
+
+    def recv(self):
+        frame = self.frames.pop(0)
+        if frame is None and self.clock is not None:
+            self.clock.now += self.hold  # the line stayed up this long before it dropped
+            self.last_heard = self.clock.now
+        if isinstance(frame, Exception):
+            raise frame
+        return frame
+
+    def close(self):
+        pass
+
+
+class CountingStop:
+    def __init__(self, tries):
+        self.tries, self.pauses = tries, []
+
+    def is_set(self):
+        return len(self.pauses) >= self.tries
+
+    def wait(self, seconds):
+        self.pauses.append(seconds)
+
+
+class Even:
+    @staticmethod
+    def uniform(a, b):
+        return 1.0
+
+
+def test_a_failing_status_check_does_not_cost_the_line_or_the_message(lab):
+    from jarvis.whatsapp.connection import listen
+    l = lab([])
+    l.intake.disconnected("x")
+    l.waha.session_status = lambda: (_ for _ in ()).throw(RuntimeError("WAHA answered 500"))
+    from tests.whatsapp.pretend_waha import message_event
+    import json
+    line = ScriptedLine([json.dumps(message_event("A1", "halo", at=l.clock.now)), None])
+    listen(l.cfg, l.intake, l.waha, CountingStop(1), connect=lambda *a, **k: line, rng=Even, now=l.clock)
+    assert l.state.waiting_inbox() == 1, "the message that proved the line is kept"
+
+
+def test_only_a_real_event_proves_the_line(lab):
+    from jarvis.whatsapp.connection import listen
+    l = lab([])
+    l.intake.disconnected("x")
+    line = ScriptedLine(['"Unauthorized"', '{"error": "no"}', "not json", None])
+    listen(l.cfg, l.intake, l.waha, CountingStop(1), connect=lambda *a, **k: line, rng=Even, now=l.clock)
+    assert l.state.status()["listener"] == "disconnected" and l.state.gaps() == []
+
+
+def test_the_pause_grows_while_failing_and_is_short_again_after_a_line_that_held(lab):
+    from jarvis.whatsapp.connection import listen
+    l = lab([])
+    lines = [ScriptedLine([None]) for _ in range(6)] + [ScriptedLine(['{"event": "x"}', None], l.clock, hold=3600)] \
+        + [ScriptedLine(['{"event": "x"}', None], l.clock, hold=3)] + [ScriptedLine([None])]
+    stop = CountingStop(len(lines))
+    listen(l.cfg, l.intake, l.waha, stop, connect=lambda *a, **k: lines.pop(0), rng=Even, now=l.clock)
+    assert stop.pauses == [2, 4, 8, 16, 32, 60, 2, 4, 8]
+    gaps = [(g["started"] - T0, g["ended"] - T0) for g in l.state.gaps()]
+    assert gaps == [(0, 0), (3600, 3600)], "one note per real loss and recovery; the failed tries add none"

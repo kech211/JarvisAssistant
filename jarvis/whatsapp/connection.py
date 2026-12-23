@@ -101,10 +101,18 @@ def listen(cfg: Config, intake: Intake, waha: Any, stop: threading.Event,
 
         def proven() -> None:
             nonlocal proven_at
-            if proven_at is None:
-                intake.connected(waha.session_status())
-                proven_at = now()
-                log.info("listening to WAHA")
+            if proven_at is not None:
+                return
+            proven_at = now()
+            try:
+                status = waha.session_status()
+            except Exception:  # the line itself works; the status will follow as an event
+                status = "UNKNOWN"
+            try:
+                intake.connected(status)
+            except Exception:
+                log.exception("could not record the connection")
+            log.info("listening to WAHA")
 
         try:
             sock = open_events(cfg, ["message.any", "session.status"], connect, timeout=10, max_idle_timeouts=6)
@@ -114,15 +122,21 @@ def listen(cfg: Config, intake: Intake, waha: Any, stop: threading.Event,
                 if text is None:
                     note = getattr(sock, "close_note", "")
                     raise ws.WsError("WAHA closed the WebSocket" + (f" ({note})" if note else ""))
-                proven()
                 try:
-                    intake.on_event(json.loads(text))
+                    event = json.loads(text)
                 except ValueError:
                     continue  # not JSON: nothing we can use
+                if not isinstance(event, dict) or "event" not in event:
+                    continue  # not a WAHA event (an error text, for example): proves nothing
+                proven()
+                try:
+                    intake.on_event(event)
                 except Exception as err:  # one event that cannot be kept must not cost the others
                     log.error("an event could not be kept (%s)", type(err).__name__)
                     intake.lost_one()
         except Exception as err:  # the listener must never die for good
+            if proven_at is not None and now() - proven_at >= HELD_LONG_ENOUGH:
+                pause = 2.0  # a line that had held was lost: come back quickly
             why = str(err) if isinstance(err, ws.WsError) else type(err).__name__
             log.warning("not listening to WAHA: %s (next try in about %d seconds)", why, pause)
             try:
@@ -132,9 +146,8 @@ def listen(cfg: Config, intake: Intake, waha: Any, stop: threading.Event,
         finally:
             if sock is not None:
                 sock.close()
-        held = proven_at is not None and now() - proven_at >= HELD_LONG_ENOUGH
         stop.wait(pause * rng.uniform(0.5, 1.5))
-        pause = 2.0 if held else min(pause * 2, 60.0)
+        pause = min(pause * 2, 60.0)
 
 
 class Connection:
