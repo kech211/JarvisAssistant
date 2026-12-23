@@ -29,6 +29,11 @@ PRICES = {
 }
 UNKNOWN_MODEL = (12.50, 0.25, 50.0)  # a model not listed is charged like the dearest, never like a free one
 SEARCH_USD = 0.01  # one web search
+GUESSED_OUTPUT_TOKENS = 8000
+NOT_BILLED = "spending limit"
+# Texts of errors where the request never reached a model, so nothing was billed.
+NEVER_RAN = ("API key was refused", "rate limit", "rejected the request", "API error", "connection to the API",
+             "could not call the API", "has no model for role", "no more replies")
 
 
 def cost_usd(model: str, input_tokens: int, output_tokens: int, cached_tokens: int = 0) -> float:
@@ -63,8 +68,8 @@ class Budget:
 class BudgetedClient:
     """Wraps the real model client. Same `complete`, plus the cap."""
 
-    def __init__(self, inner: Any, budget: Budget):
-        self._inner, self._budget = inner, budget
+    def __init__(self, inner: Any, budget: Budget, models: dict[str, str] | None = None):
+        self._inner, self._budget, self._models = inner, budget, models or {}
 
     def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
         self._budget.check("model call")
@@ -73,6 +78,12 @@ class BudgetedClient:
         except ModelError as err:
             # A refused or expired key ends up here: make it loud in the log.
             log.error("MODEL CALL FAILED (%s): %s", role, err)
+            if NOT_BILLED not in str(err) and not any(mark in str(err) for mark in NEVER_RAN):
+                # The model answered but the answer was unusable (cut off,
+                # not JSON). That call was billed, and its token counts are
+                # lost, so charge a generous guess: the cap must still hold.
+                guess = cost_usd(self._models.get(role, ""), (len(system) + len(user)) // 2, GUESSED_OUTPUT_TOKENS)
+                self._budget.add(guess, f"failed model call ({role}), estimated")
             raise
         self._budget.add(cost_usd(answer.model, answer.input_tokens, answer.output_tokens, answer.cached_tokens),
                          f"model call ({role})")

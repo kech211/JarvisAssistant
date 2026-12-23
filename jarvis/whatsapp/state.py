@@ -109,6 +109,11 @@ class State:
         rows = self._rows("SELECT full_id FROM wa_inbox WHERE group_id=? AND short_id=?", (group_id, short_id))
         return rows[0]["full_id"] if rows else None
 
+    def answered(self, group_id: str, short_id: str) -> bool:
+        """Has the brain already written something to say about this message?"""
+        return bool(self._rows("SELECT 1 FROM outbox WHERE group_id=? AND in_reply_to=? LIMIT 1",
+                               (group_id, short_id)))
+
     def waiting_inbox(self) -> int:
         return self._rows("SELECT COUNT(*) AS n FROM wa_inbox WHERE state='new'")[0]["n"]
 
@@ -180,12 +185,12 @@ class State:
     def add_gap(self, started: float, ended: float) -> None:
         self._conn.execute("INSERT INTO wa_gaps (started, ended) VALUES (?,?)", (started, ended))
 
-    def take_gaps(self) -> list[tuple[float, float]]:
-        """The gaps not yet reported. Each one is handed out once."""
-        rows = self._rows("SELECT * FROM wa_gaps ORDER BY id")
-        for row in rows:
-            self._conn.execute("DELETE FROM wa_gaps WHERE id=?", (row["id"],))
-        return [(r["started"], r["ended"]) for r in rows]
+    def gaps(self) -> list[dict[str, Any]]:
+        """The gaps not yet reported to the owner."""
+        return self._rows("SELECT * FROM wa_gaps ORDER BY id")
+
+    def drop_gap(self, gap_id: int) -> None:
+        self._conn.execute("DELETE FROM wa_gaps WHERE id=?", (gap_id,))
 
     # --- status ------------------------------------------------------------
     def set_status(self, **notes: Any) -> None:

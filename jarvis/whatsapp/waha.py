@@ -63,7 +63,7 @@ class Waha:
 
     # --- sending (allowed groups only) -----------------------------------
     def send_text(self, group_id: str, text: str, reply_to: str | None = None) -> None:
-        body = {"session": self._session, "chatId": self._check(group_id), "text": text}
+        body = {"session": self._session, "chatId": self._check(group_id), "text": text, "linkPreview": False}
         if reply_to:
             body["reply_to"] = reply_to
         self._call("POST", "/api/sendText", body)

@@ -39,7 +39,7 @@ def test_every_call_the_client_can_make_is_on_the_safe_list(server):
     w.send_text(GROUP, "siap", reply_to=f"false_{GROUP}_A1_x")
     w.react(GROUP, f"false_{GROUP}_A1_x", "📝")
     assert set(server.paths()) == SAFE
-    assert server.requests[4][2] == {"session": "Jarvis", "chatId": GROUP, "text": "siap",
+    assert server.requests[4][2] == {"session": "Jarvis", "chatId": GROUP, "text": "siap", "linkPreview": False,
                                      "reply_to": f"false_{GROUP}_A1_x"}
     assert server.requests[5][2] == {"session": "Jarvis", "messageId": f"false_{GROUP}_A1_x", "reaction": "📝"}
 
@@ -106,6 +106,29 @@ def test_websocket_pings_when_idle_and_gives_up_on_a_dead_line(server):
     sock.close()
 
 
+def test_websocket_gives_up_on_a_line_that_stays_silent():
+    import socket
+    quiet = socket.socket()
+    quiet.bind(("127.0.0.1", 0))
+    quiet.listen(1)
+    client_side = socket.create_connection(quiet.getsockname(), timeout=0.05)
+    sock = ws.WebSocket(client_side, max_idle_timeouts=2)
+    with pytest.raises(ws.WsError, match="silent"):
+        sock.recv()
+    quiet.close()
+
+
+def test_the_key_goes_in_a_header_and_only_into_the_address_when_waha_insists(server):
+    from jarvis.whatsapp.connection import open_events
+    cfg = make_config(waha_url=server.url, api_key=KEY, session="Jarvis", listen_groups=[GROUP])
+    open_events(cfg, ["message.any"], timeout=2).close()
+    assert len(server.ws_queries) == 2, "this pretend WAHA only takes the key in the address"
+    assert KEY not in server.ws_queries[0] and KEY in server.ws_queries[1]
+    server.ws_header_ok = True
+    open_events(cfg, ["message.any"], timeout=2).close()
+    assert KEY not in server.ws_queries[2] and len(server.ws_queries) == 3
+
+
 def test_websocket_refused_without_the_key(server):
     with pytest.raises(ws.WsError):
         ws.connect(server.url.replace("http", "ws") + "/ws?session=Jarvis", timeout=2)
@@ -130,15 +153,16 @@ def test_the_listener_stores_listed_messages_reconnects_and_never_changes_waha(s
     server.events.put({"event": "session.status", "session": "Jarvis", "payload": {"status": "WORKING"}})
     server.events.put(None)  # WAHA drops the line...
     deadline = time.time() + 5
-    while len(server.ws_queries) < 2 and time.time() < deadline:
+    while len(server.ws_queries) < 4 and time.time() < deadline:  # two tries per connect: header, then address
         time.sleep(0.02)
     server.events.put(message_event("A2", "lagi"))  # ...and the listener is back
     while state.waiting_inbox() < 2 and time.time() < deadline:
         time.sleep(0.02)
     stop.set()
     assert state.waiting_inbox() == 2 and state.full_id(GROUP, "B1") is None
+    assert len(state.gaps()) == 1, "the dropped line is written down, however short"
     assert state.status()["listener"] == "connected"
-    assert "events=message.any" in server.ws_queries[0] and "session=Jarvis" in server.ws_queries[0]
+    assert "events=message.any" in server.ws_queries[1] and "session=Jarvis" in server.ws_queries[1]
     assert set(server.paths()) <= {("GET", "/api/sessions/Jarvis")}, "listening only ever reads"
 
 

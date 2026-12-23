@@ -142,3 +142,27 @@ def test_a_failing_model_call_is_loud_in_the_log(tmp_path, caplog):
     with pytest.raises(ModelError):
         client.complete(role="router", system="s", user="u", schema={})
     assert "MODEL CALL FAILED" in caplog.text and "key expired" in caplog.text
+
+
+def test_a_cut_off_model_call_still_counts_against_the_cap_but_a_refused_key_does_not(tmp_path):
+    from jarvis.models import ScriptedClient
+    from jarvis.types import ModelError
+    from jarvis.whatsapp.budget import Budget, BudgetedClient
+    from jarvis.whatsapp.state import State
+    budget = Budget(State(tmp_path / "j.db"), 5)
+    errors = [ModelError("the API key was refused: set ANTHROPIC_API_KEY in the environment"),
+              ModelError("model stopped with stop_reason=max_tokens")]
+    client = BudgetedClient(ScriptedClient(errors), budget, {"assistant": "claude-sonnet-5-6"})
+    for expected in (0.0, 0.08):
+        with pytest.raises(ModelError):
+            client.complete(role="assistant", system="s" * 1000, user="u" * 1000, schema={})
+        assert budget.spent() == pytest.approx(expected, abs=0.01)
+    assert budget.spent() > 0.08
+
+
+def test_everything_jarvis_writes_while_running_is_git_ignored():
+    import subprocess
+    from tests.conftest import REPO
+    for name in ("data/jarvis.db", "data/jarvis.db-wal", "data/jarvis.db-shm", "data/connection.json",
+                 "local/ids.json", "local/whatsapp.json", "local/businesses/x/business.json", ".env"):
+        assert subprocess.run(["git", "check-ignore", "-q", name], cwd=REPO).returncode == 0, name

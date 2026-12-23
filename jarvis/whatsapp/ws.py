@@ -14,6 +14,7 @@ import os
 import socket
 import ssl
 import struct
+import time
 import urllib.parse
 
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -50,6 +51,7 @@ class WebSocket:
     def __init__(self, sock: socket.socket, max_idle_timeouts: int = 3):
         self._sock, self._buffer, self._idle, self._max_idle = sock, b"", 0, max_idle_timeouts
         self.closed = False
+        self.last_heard = time.time()  # when the server last sent anything at all
 
     def _handshake(self, parts: urllib.parse.SplitResult, headers: dict[str, str]) -> None:
         key = base64.b64encode(os.urandom(16)).decode()
@@ -141,6 +143,7 @@ class WebSocket:
         if not chunk:
             raise WsError("the server dropped the WebSocket")
         self._idle = 0
+        self.last_heard = time.time()
         self._buffer += chunk
 
     def _send(self, opcode: int, payload: bytes) -> None:

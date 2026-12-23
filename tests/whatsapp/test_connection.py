@@ -311,11 +311,17 @@ def test_a_stretch_without_listening_is_reported_to_the_owner(lab):
     assert l.attention() == ["connection_gap"], "reported once"
 
 
-def test_a_short_blip_is_not_reported(lab):
+def test_even_a_short_blip_is_reported_and_dated_from_the_last_sign_of_life(lab):
     l = lab([])
-    l.intake.disconnected("x")
+    l.intake.disconnected("the WebSocket went silent", last_heard=l.clock.now - 70)
     l.clock.now += 10
     l.intake.connected("WORKING")
+    l.conn.tick()
+    assert l.attention() == ["connection_gap"] and "for 80 seconds" in l.alpha.attention()[0]["detail"]
+
+
+def test_the_first_start_ever_reports_no_gap(lab):
+    l = lab([])
     l.conn.tick()
     assert l.attention() == []
 
@@ -344,3 +350,97 @@ def test_a_small_file_tells_the_page_whether_jarvis_is_connected(lab):
     assert json.loads((l.db.parent / "connection.json").read_text())["connected"] is True, "rewritten once a minute"
     l.run(40)
     assert json.loads((l.db.parent / "connection.json").read_text())["connected"] is False
+
+
+# --- found by the independent review -----------------------------------------------
+def test_an_outbox_row_that_answers_no_received_message_is_never_sent(lab):
+    l = lab([])
+    now = "2027-01-15T08:00:00+00:00"  # = T0
+    l.alpha.add_outbox(group_id=GROUP, kind="text", text="dari simulator", in_reply_to=None, at=now)
+    l.alpha.add_outbox(group_id=GROUP, kind="text", text="dari simulator", in_reply_to="m1", at=now)
+    l.alpha.add_outbox(group_id=GROUP, kind="reaction", text="📝", in_reply_to="m1", at=now)
+    l.run(120)
+    assert l.waha.calls == [] and [s for _, s in l.outbox()] == ["failed"] * 3
+    assert l.attention() == ["send_failed"] * 3
+
+
+def test_a_text_and_its_reaction_keep_the_gap_even_though_typing_takes_time(lab):
+    l = lab([ANSWER])
+    l.hear("A1", "@Jarvis ada apa?")
+    l.run(8)
+    l.alpha.add_outbox(group_id=GROUP, kind="reaction", text="👍", in_reply_to="A1", at="2027-01-15T08:00:00+00:00")
+    times = []
+    real_send = l.waha._send
+    l.waha._send = lambda call, group: (real_send(call, group), times.append(l.clock.now))
+    l.run(120)
+    assert len(times) == 2 and times[1] - times[0] >= 5
+
+
+def test_a_message_that_breaks_the_brain_does_not_block_the_next_one(lab, monkeypatch):
+    l = lab(SAVE)
+    real = l.jarvis.handle
+    monkeypatch.setattr(l.jarvis, "handle", lambda m: (_ for _ in ()).throw(RuntimeError("boom")) if m.message_id == "A1" else real(m))
+    l.hear("A1", "pesan aneh")
+    l.run(20)
+    l.hear("A2", "nanti aku kirim barangnya")
+    l.run(40)
+    assert [t.name for t in l.alpha.tasks()] == ["Kirim barang"]
+    assert l.attention() == ["message_not_stored"] and l.state.waiting_inbox() == 0
+    assert read_status(l.db, l.clock.now)["state"] == "connected", "the heartbeat kept going"
+
+
+def test_millisecond_and_nonsense_timestamps(lab):
+    l = lab([{"route": "quiet", "reason": "x"}])
+    assert l.hear("A1", "halo", at=int(T0 * 1000)) == "accepted"
+    assert l.hear("A2", "halo", at=10 ** 30) == "ignored" and l.hear("A3", "halo", at=5) == "ignored"
+    l.run(20)
+    assert l.alpha.message(GROUP, "A1")["sent_at"].startswith("2027-01-15T08:00:00")
+
+
+def test_an_event_that_cannot_be_kept_leaves_a_note_and_the_line_stays_up(lab, monkeypatch):
+    import threading
+    from jarvis.whatsapp.connection import listen
+
+    class Line:
+        closed = False
+        frames = ['{"event": "message.any"}', "boom", None]
+        def recv(self):
+            return self.frames.pop(0)
+        def close(self):
+            pass
+
+    l = lab([])
+    stop = threading.Event()
+    def on_event(event):
+        stop.set() if not Line.frames[1:] else None
+        raise RuntimeError("disk full")
+    monkeypatch.setattr(l.intake, "on_event", on_event)
+    Line.frames = ['{"a": 1}', '{"b": 2}', None]
+    listen(l.cfg, l.intake, l.waha, stop, connect=lambda *a, **k: Line())
+    assert len(l.intake.state.gaps()) >= 2, "each lost event is written down"
+
+
+def test_each_person_gets_their_own_decision_in_a_shared_burst(lab):
+    l = lab([ANSWER, {"route": "quiet", "reason": "ok"}])
+    l.hear("A1", "@Jarvis apa yang belum beres?", sender="sim:ana")
+    l.hear("B1", "ok", sender="sim:adi")
+    l.run(40)
+    assert l.waha.sends() == [("text", GROUP, "kosong nih, Bu", f"false_{GROUP}_A1_sim:ana")], "the answer quotes the asker"
+    assert [c["role"] for c in l.model.calls] == ["assistant", "router"]
+
+
+def test_a_trouble_reply_followed_by_a_crash_does_not_lead_to_a_second_answer(lab):
+    from jarvis.types import ModelError
+    from jarvis.whatsapp.connection import Connection
+    l = lab([ModelError("down"), ANSWER])
+    l.hear("A1", "@Jarvis ada apa?")
+    l.clock.now += 10
+    rows = l.state.due_inbox(l.clock.now, 6)
+    l.jarvis.handle(__import__("jarvis.whatsapp.events", fromlist=["x"]).to_incoming(
+        rows[0]["message"], sender_id="sim:ana", mentions_jarvis=True))  # decided with an error, then the program dies
+    again = Connection(l.jarvis, l.cfg, l.waha, l.db, now=l.clock, sleep=l.clock.sleep)
+    l.intake.connected("WORKING")
+    for _ in range(60):
+        again.tick()
+        l.clock.now += 1
+    assert len(l.waha.sends()) == 1 and len(l.model.calls) == 1

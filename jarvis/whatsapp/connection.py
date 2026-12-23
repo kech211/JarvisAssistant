@@ -31,12 +31,11 @@ from jarvis.whatsapp.status import read_status
 
 log = logging.getLogger("jarvis.whatsapp")
 
-GAP_WORTH_A_NOTE = 60  # seconds without listening before the owner is told
 
 
 class Intake:
     """What the listener thread does with what it hears. It only writes to
-    wa_inbox and wa_status, through its own State."""
+    wa_inbox, wa_gaps and wa_status, through its own State."""
 
     def __init__(self, cfg: Config, state: State, now: Callable[[], float] = time.time):
         self.cfg, self.state, self.now = cfg, state, now
@@ -56,29 +55,50 @@ class Intake:
         return "accepted"
 
     def connected(self, session_status: str) -> None:
+        """Listening (again). Any time spent not listening is written down,
+        however short: WAHA does not send again what was missed."""
         now = self.now()
         since = self.state.status().get("deaf_since")
-        if since is not None and now - since >= GAP_WORTH_A_NOTE:
-            self.state.add_gap(since, now)
+        if since is not None:
+            self.state.add_gap(min(since, now), now)
         self.state.set_status(listener="connected", session_status=session_status, deaf_since=None, last_error=None)
 
-    def disconnected(self, why: str) -> None:
-        notes = self.state.status()
-        self.state.set_status(listener="disconnected", last_error=why,
-                              deaf_since=notes.get("deaf_since") or self.now())
+    def disconnected(self, why: str, last_heard: float | None = None) -> None:
+        """`last_heard`: when the line last showed life. The gap starts there,
+        not at the moment the silence was noticed."""
+        earlier = self.state.status().get("deaf_since")
+        since = earlier if earlier is not None else (last_heard if last_heard is not None else self.now())
+        self.state.set_status(listener="disconnected", last_error=why, deaf_since=since)
+
+    def lost_one(self) -> None:
+        """One event arrived but could not be kept."""
+        now = self.now()
+        self.state.add_gap(now, now)
+
+
+def open_events(cfg: Config, kinds: list[str], connect: Callable[..., Any] = ws.connect, **more: Any) -> Any:
+    """Open WAHA's event stream. The key goes in a header first, so that it
+    stays out of the address (addresses end up in server logs). Only when
+    WAHA refuses that is the documented form with the key in the address used."""
+    base = cfg.waha_url.replace("http", "ws", 1) + "/ws?"
+    query = [("session", cfg.session)] + [("events", k) for k in kinds]
+    try:
+        return connect(base + urllib.parse.urlencode(query), headers={"X-Api-Key": cfg.api_key}, **more)
+    except ws.WsError as err:
+        if "refused the WebSocket (401)" not in str(err) and "(403)" not in str(err):
+            raise
+    return connect(base + urllib.parse.urlencode(query + [("x-api-key", cfg.api_key)]),
+                   headers={"X-Api-Key": cfg.api_key}, **more)
 
 
 def listen(cfg: Config, intake: Intake, waha: Any, stop: threading.Event,
            connect: Callable[..., Any] = ws.connect, rng: Any = random) -> None:
     """Keep listening until `stop` is set. Reconnects with growing, uneven pauses."""
-    base = cfg.waha_url.replace("http", "ws", 1) + "/ws?"
-    url = base + urllib.parse.urlencode([("session", cfg.session), ("events", "message.any"),
-                                         ("events", "session.status"), ("x-api-key", cfg.api_key)])
     pause = 2.0
     while not stop.is_set():
         sock = None
         try:
-            sock = connect(url, headers={"X-Api-Key": cfg.api_key})
+            sock = open_events(cfg, ["message.any", "session.status"], connect)
             intake.connected(waha.session_status())
             log.info("listening to WAHA")
             pause = 2.0
@@ -90,11 +110,14 @@ def listen(cfg: Config, intake: Intake, waha: Any, stop: threading.Event,
                     intake.on_event(json.loads(text))
                 except ValueError:
                     continue  # not JSON: nothing we can use
+                except Exception as err:  # one event that cannot be kept must not cost the others
+                    log.error("an event could not be kept (%s)", type(err).__name__)
+                    intake.lost_one()
         except Exception as err:  # the listener must never die for good
-            why = str(err) if isinstance(err, (ws.WsError,)) else type(err).__name__
+            why = str(err) if isinstance(err, ws.WsError) else type(err).__name__
             log.warning("not listening to WAHA: %s", why)
             try:
-                intake.disconnected(why)
+                intake.disconnected(why, getattr(sock, "last_heard", None))
             except Exception:
                 log.exception("could not record the disconnect")
         finally:
@@ -117,7 +140,7 @@ class Connection:
             if found is None:
                 raise ConfigError("a group in listen_groups belongs to no business. Add its id to local/ids.json.")
             self._business[group] = found.business
-        self.sender = Sender(cfg, state, waha, self._attention, sleep, self.rng)
+        self.sender = Sender(cfg, state, waha, self._attention, sleep, self.rng, self.now)
         self._signal_written = float("-inf")
         started = self.now()
         notes = state.status()
@@ -126,18 +149,22 @@ class Connection:
             detail = f"a {row['kind']} may or may not have arrived: the program stopped while sending. It will not be sent again"
             state.finish_send(row["id"], "unknown", started, note=detail)
             self._attention(row["business"], "send_failed", detail, row["in_reply_to"])
-        # Not listening since the last sign of life (the program was off), or since now.
+        # Not listening since the last sign of life (the program was off).
+        # On the very first start there is no such moment and no gap.
+        deaf = notes.get("deaf_since")
         state.set_status(dry_run=cfg.dry_run, started_at=started, heartbeat_at=started, listener="starting",
-                         deaf_since=notes.get("deaf_since") or beat or started)
+                         deaf_since=deaf if deaf is not None else beat)
 
     def tick(self) -> None:
         """One round of work. Safe to call as often as you like."""
         now = self.now()
         self._report_gaps()
-        bursts: dict[str, list[dict[str, Any]]] = {}
+        # One burst = what ONE person wrote in one group since the group's
+        # last pause. Bursts are decided in the order of their last bubble.
+        bursts: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in self.state.due_inbox(now, self.cfg.limits["quiet_seconds"]):
-            bursts.setdefault(row["message"].group_id, []).append(row)
-        for rows in bursts.values():
+            bursts.setdefault((row["message"].group_id, row["message"].sender_id), []).append(row)
+        for rows in sorted(bursts.values(), key=lambda rows: rows[-1]["id"]):
             self._decide_burst(rows)
         self.sender.tick(self.now())
         self.state.set_status(heartbeat_at=self.now())
@@ -190,34 +217,45 @@ class Connection:
         spoken_to = any(events.is_mention(r["message"], business.jarvis_ids, business.jarvis_names) for r in human)
         for row in rows:
             msg: events.WaMessage = row["message"]
-            if own(msg):
-                # Jarvis's own message, echoed by WAHA. Stored so that a quoted
-                # reply to it counts as speaking to Jarvis; never decided.
-                sender = business.jarvis_ids[0] if business.jarvis_ids else msg.sender_id
-                incoming, call = events.to_incoming(msg, sender_id=sender, mentions_jarvis=False), self.jarvis.handle
-            elif row["id"] == trigger:
-                # Spoken to anywhere in the burst = the burst is spoken to.
-                incoming, call = events.to_incoming(msg, sender_id=msg.sender_id, mentions_jarvis=spoken_to), self.jarvis.handle
-            else:
-                # Earlier bubbles, and photos or voice notes without words: history only.
-                mentioned = events.is_mention(msg, business.jarvis_ids, business.jarvis_names)
-                incoming, call = events.to_incoming(msg, sender_id=msg.sender_id, mentions_jarvis=mentioned), self.jarvis.store_only
-            result = call(incoming)
-            if result.status == "error" and result.business is None:
-                # The brain could not even store it. Try again on later rounds.
-                if self.state.bump_inbox(row["id"]) >= 3:
-                    self.state.finish_inbox(row["id"], "failed")
-                    self._attention(business.key, "message_not_stored",
-                                    "a message could not be stored after three tries", msg.short_id)
-                return  # keep the order: nothing later in this burst jumps ahead
+            try:
+                if own(msg):
+                    # Jarvis's own message, echoed by WAHA. Stored so that a quoted
+                    # reply to it counts as speaking to Jarvis; never decided.
+                    sender = business.jarvis_ids[0] if business.jarvis_ids else msg.sender_id
+                    incoming, call = events.to_incoming(msg, sender_id=sender, mentions_jarvis=False), self.jarvis.handle
+                elif row["id"] == trigger and not self.state.answered(msg.group_id, msg.short_id):
+                    # Spoken to anywhere in the burst = the burst is spoken to.
+                    incoming = events.to_incoming(msg, sender_id=msg.sender_id, mentions_jarvis=spoken_to)
+                    call = self.jarvis.handle
+                else:
+                    # Earlier bubbles, photos or voice notes without words, and a
+                    # trigger that already got its answer before a restart: history only.
+                    mentioned = events.is_mention(msg, business.jarvis_ids, business.jarvis_names)
+                    incoming = events.to_incoming(msg, sender_id=msg.sender_id, mentions_jarvis=mentioned)
+                    call = self.jarvis.store_only
+                result = call(incoming)
+                stored = not (result.status == "error" and result.business is None)
+            except Exception:  # one message that breaks must never block the ones after it
+                log.exception("a message could not be handled")
+                stored = False
+            if not stored:
+                # The brain could not even store it. Try again on later rounds, three times.
+                if self.state.bump_inbox(row["id"]) < 3:
+                    return  # keep the order: nothing later in this burst jumps ahead
+                self.state.finish_inbox(row["id"], "failed")
+                self._attention(business.key, "message_not_stored",
+                                "a message could not be stored after three tries", msg.short_id)
+                continue
             self.state.finish_inbox(row["id"], "done")
 
     def _report_gaps(self) -> None:
-        for start, end in self.state.take_gaps():
-            detail = (f"Jarvis was not listening from {_clock(start)} to {_clock(end)} UTC."
-                      " Messages written in that time were not read")
-            for key in {b.key for b in self._business.values()}:
+        for gap in self.state.gaps():
+            seconds = max(0, round(gap["ended"] - gap["started"]))
+            detail = (f"Jarvis was not listening for {seconds} seconds, from {_clock(gap['started'])} to"
+                      f" {_clock(gap['ended'])} UTC. Messages written in that time were not read")
+            for key in sorted({b.key for b in self._business.values()}):
                 self._attention(key, "connection_gap", detail, None)
+            self.state.drop_gap(gap["id"])  # only after the note is written
 
     def _attention(self, business: str, kind: str, detail: str, message_id: str | None) -> None:
         at = datetime.fromtimestamp(self.now(), tz=timezone.utc).isoformat(timespec="seconds")
@@ -225,4 +263,4 @@ class Connection:
 
 
 def _clock(moment: float) -> str:
-    return datetime.fromtimestamp(moment, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+    return datetime.fromtimestamp(moment, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")

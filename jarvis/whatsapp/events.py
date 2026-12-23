@@ -61,6 +61,9 @@ def parse_message(event: Any, session: str, listen_groups: Iterable[str]) -> WaM
     if not isinstance(full_id, str) or not full_id.strip() or isinstance(stamp, bool) \
             or not isinstance(stamp, (int, float)):
         return None
+    stamp = float(stamp) / 1000 if stamp > 1e11 else float(stamp)  # some engines count milliseconds
+    if not 1e9 < stamp < 1e11:
+        return None  # not a believable time
     from_me = p.get("fromMe") is True
     # A message Jarvis sent itself can carry the group in "to" instead of "from".
     group = next((g for g in (p.get("from"), p.get("to")) if isinstance(g, str) and g.endswith("@g.us")), None)
@@ -144,7 +147,9 @@ def _find(data: Any, wanted: tuple[str, ...], depth: int = 6) -> Any:
         for key, value in data.items():
             if isinstance(key, str) and key.lower() in wanted and value:
                 return value
-        for value in data.values():
+        for key, value in data.items():
+            if isinstance(key, str) and key.lower().startswith("quoted"):
+                continue  # tags inside the message being quoted are not tags in this one
             hit = _find(value, wanted, depth - 1)
             if hit:
                 return hit

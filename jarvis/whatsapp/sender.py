@@ -30,8 +30,9 @@ Attention = Callable[[str, str, str, str | None], None]  # business, kind, detai
 
 class Sender:
     def __init__(self, cfg: Config, state: State, waha: Any, attention: Attention, sleep: Callable[[float], None],
-                 rng: Any):
+                 rng: Any, clock: Callable[[], float]):
         self.cfg, self.state, self.waha, self.attention, self.sleep, self.rng = cfg, state, waha, attention, sleep, rng
+        self.clock = clock
 
     def _between(self, key: str) -> float:
         low, high = self.cfg.limits[key]
@@ -73,9 +74,12 @@ class Sender:
 
     def _send(self, row: dict[str, Any], now: float) -> str:
         group, quoted = row["group_id"], self.state.full_id(row["group_id"], row["in_reply_to"])
-        if row["kind"] == "reaction" and not quoted:
+        if not quoted:
+            # Reply only: without a real received message to answer, nothing
+            # goes out. This also stops rows written by a simulator or a test
+            # into the same data file from ever reaching a real group.
             return self._give_up(row, now, "failed", "send_failed",
-                                 "a reaction was not sent: the message it belongs to is not known")
+                                 f"a {row['kind']} was not sent: it answers no message received from WhatsApp")
         if row["kind"] != "reaction":
             self._type(group, row["text"])
         self.state.mark_sending(row["id"])
@@ -95,10 +99,11 @@ class Sender:
         except (WahaRefused, NotAllowed) as err:
             return self._give_up(row, now, "failed", "send_failed", f"a {row['kind']} was not sent: {err}")
         except WahaUnknown as err:
-            return self._give_up(row, now, "unknown", "send_failed",
+            return self._give_up(row, self.clock(), "unknown", "send_failed",
                                  f"a {row['kind']} may or may not have arrived: {err}. It will not be sent again")
-        self.state.finish_send(row["id"], "sent", now)
-        self.state.set_status(last_send_at=now)
+        done = self.clock()  # typing took real time: the gap to the next send counts from now
+        self.state.finish_send(row["id"], "sent", done)
+        self.state.set_status(last_send_at=done)
         return "sent"
 
     def _type(self, group: str, text: str) -> None:

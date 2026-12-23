@@ -75,3 +75,10 @@ def test_session_status_only_for_our_session():
     assert events.session_status(event, "Jarvis") == "WORKING"
     assert events.session_status(event, "Other") is None
     assert events.session_status({"event": "session.status", "session": "Jarvis", "payload": None}, "Jarvis") is None
+
+
+def test_tags_inside_a_quoted_message_do_not_count():
+    raw = {"message": {"extendedTextMessage": {"text": "yang ini?", "contextInfo": {
+        "quotedMessage": {"extendedTextMessage": {"contextInfo": {"mentionedJid": ["77700077@lid"], "isForwarded": True}}}}}}}
+    msg = parse(message_event(text="yang ini?", _data=raw))
+    assert not msg.forwarded and not events.is_mention(msg, ["77700077@lid"], ["Jarvis"])

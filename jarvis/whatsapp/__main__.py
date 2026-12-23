@@ -84,7 +84,7 @@ def run(args: argparse.Namespace) -> int:
     check_model_key()
     jarvis = sim.build(root, args.db, "anthropic", args.businesses or locations.businesses_dir(root))
     budget = Budget(State(args.db), limit)
-    jarvis.model = BudgetedClient(jarvis.model, budget)
+    jarvis.model = BudgetedClient(jarvis.model, budget, jarvis.settings.models)
     jarvis.searcher = BudgetedSearcher(jarvis.searcher, budget)
     waha = Waha(cfg.waha_url, cfg.api_key, cfg.session, cfg.listen_groups)
     print(f"Jarvis is starting. Sending is {'OFF (dry run)' if cfg.dry_run else 'ON'}."
@@ -112,13 +112,19 @@ def serve(args: argparse.Namespace) -> int:
     """Start-up for a server without a terminal. When something is missing
     it says so once and waits, instead of stopping and being restarted in a
     loop: fix the setting and restart the project."""
-    try:
-        return _serve(args)
-    except (ConfigError, WahaError, ws.WsError) as err:
-        print(f"WAITING, not running: {err}\nFix this in the project's settings, then restart the project.", flush=True)
-        while True:
-            time.sleep(600)
-            print(f"Still waiting: {err}", flush=True)
+    from jarvis.whatsapp.waha import WahaDown, WahaUnknown
+    while True:
+        try:
+            return _serve(args)
+        except (WahaDown, WahaUnknown, ws.WsError) as err:
+            # WAHA is not up (yet), for example right after the server restarted: try again by itself.
+            print(f"WAHA is not answering ({err}). Trying again in a minute.", flush=True)
+            time.sleep(60)
+        except (ConfigError, WahaError) as err:
+            print(f"WAITING, not running: {err}\nFix this in the project's settings, then restart the project.", flush=True)
+            while True:
+                time.sleep(600)
+                print(f"Still waiting: {err}", flush=True)
 
 
 def _serve(args: argparse.Namespace) -> int:
@@ -161,6 +167,7 @@ def discover(args: argparse.Namespace) -> int:
     to learn the ids WAHA uses for the group and for each person."""
     from jarvis import locations
     from jarvis.context import Registry
+    from jarvis.whatsapp.connection import open_events
 
     root = Path(args.root)
     local = root / "local"
@@ -185,8 +192,6 @@ def discover(args: argparse.Namespace) -> int:
     print(f"\nIn the test group, each person now writes:  {CODE} <name> @Jarvis   (tag Jarvis for real)")
     print(f"Names: {', '.join(names.values())}. Listening for {args.minutes:g} minutes"
           + (f", or until {len(wanted)} people were heard.\n" if wanted else "; Ctrl+C when everyone is done.\n"), flush=True)
-    url = cfg.waha_url.replace("http", "ws", 1) + "/ws?" + urllib.parse.urlencode(
-        [("session", cfg.session), ("events", "message.any"), ("x-api-key", cfg.api_key)])
     groups: set[str] = set()
     members: dict[str, set[str]] = {}
     sock = None
@@ -195,7 +200,7 @@ def discover(args: argparse.Namespace) -> int:
         while time.time() < end and not (wanted and wanted <= {n.lower() for n in members}):
             try:
                 if sock is None or sock.closed:
-                    sock = ws.connect(url, headers={"X-Api-Key": cfg.api_key}, timeout=5, max_idle_timeouts=24)
+                    sock = open_events(cfg, ["message.any"], timeout=5, max_idle_timeouts=24)
                 text = sock.recv()
             except ws.WsError as err:  # a dropped line is normal over hours: connect again
                 print(f"  listening was interrupted ({err}); trying again", flush=True)

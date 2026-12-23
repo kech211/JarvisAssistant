@@ -5,3 +5,5 @@ local/
 .env
 evals/runs/
 private/
+# everything Jarvis writes while running: database, its side files, connection.json
+data/

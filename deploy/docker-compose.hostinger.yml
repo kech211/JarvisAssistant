@@ -39,9 +39,10 @@ services:
       - sh
       - -c
       - |
-        set -e
-        pip install -q --no-cache-dir anthropic
-        python - <<'PY'
+        fail() { echo "START FAILED: $$1. Trying again in 5 minutes."; sleep 300; exit 1; }
+        [ -n "$$JARVIS_COMMIT" ] || fail "JARVIS_COMMIT is not set"
+        pip install -q --no-cache-dir "anthropic<1" || fail "could not install the anthropic package"
+        python - <<'PY' || fail "could not download the code from GitHub"
         import io, os, tarfile, urllib.request
         url = f"https://codeload.github.com/{os.environ['JARVIS_REPO']}/tar.gz/{os.environ['JARVIS_COMMIT']}"
         with tarfile.open(fileobj=io.BytesIO(urllib.request.urlopen(url, timeout=60).read()), mode="r:gz") as t:
