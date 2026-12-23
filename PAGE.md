@@ -129,9 +129,9 @@ Before real tasks go in: in the Sheet's Share box set "General access" to
 Anyone holding it can read and change the Sheet. If it leaks, delete the key
 in Google Cloud Console and make a new one.
 
-Not yet done against a real Sheet: `jarvis/page/google_sheet.py` is tested
-against a pretend Google only. The first `check` and `sync --once` on a real
-Sheet are the real test; expect small fixes there.
+Proven on a real Sheet so far (23 Dec 2026): signing in, drawing all four
+tabs, and the "page checked" time moving each round. Not yet proven there:
+an edit made in the Sheet reaching the task store.
 
 ## Connection status
 
@@ -146,6 +146,11 @@ that from a small file the WhatsApp side keeps fresh, named with
 The WhatsApp connection writes this file itself, as `connection.json` next
 to the task store (`data/connection.json` for `--db data/jarvis.db`). Extra
 keys in it are ignored.
+
+For two minutes after a restart the page says "just started" instead of
+"not connected". With `"state": "listening_only"` it says connected, reading
+only. The sync writes one log line when it first works and again after any
+trouble has passed, so a quiet log means all is well.
 
 No file: "not connected yet". A file older than five minutes counts as not
 connected, so a crashed connection never looks healthy.

@@ -107,3 +107,14 @@ def test_every_note_kind_has_words_in_both_languages():
     from jarvis.page.config import WORDS
     assert set(WORDS["id"]["kinds"]) == set(WORDS["en"]["kinds"])
     assert {"send_failed", "reply_not_sent", "connection_gap", "message_not_stored"} <= set(WORDS["id"]["kinds"])
+
+
+def test_last_message_time_comes_from_people_not_from_jarvis(world):
+    from tests.conftest import msg
+    world.alpha.save_message(msg("halo", mid="m1", minute=-30), "Ana")
+    world.alpha.save_message(msg("siap", mid="m2", minute=-5), "Jarvis")
+    assert "Last message | 5 Jan 09:30" in world_text(world)
+
+
+def world_text(world):
+    return "\n".join(" | ".join(str(c.value) for c in row[1:]) for row in page(world)[0].rows)

@@ -31,6 +31,8 @@ class Connection:
     """What the WhatsApp side reports. None of it known: Connection()."""
 
     connected: bool | None = None
+    starting: bool = False  # Jarvis was started moments ago: "not connected" would be a false alarm
+    listening_only: bool = False  # connected and reading, but sending is switched off
 
 
 def when(text: str | None) -> datetime | None:
@@ -189,14 +191,8 @@ def _summary(business: Business, history: list[dict], lines: list[_Line], day: d
 
 
 def _last_message(store: Store, business: Business) -> datetime | None:
-    newest = None
-    bs = store.for_business(business.key)
-    for group_id, _ in business.groups:
-        for row in bs.recent_messages(group_id, None, None, 1):
-            moment = when(row.get("sent_at"))
-            if moment and (newest is None or moment > newest):
-                newest = moment
-    return newest
+    """When a person last wrote in any group of this business."""
+    return when(store.for_business(business.key).latest_message_at())
 
 
 def _note_rows(notes: list[tuple[Business, dict]], w: dict) -> list[list[Cell]]:
@@ -246,7 +242,12 @@ def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *,
 
     notes.sort(key=lambda pair: pair[1].get("at") or "", reverse=True)
     first_tz = businesses[0].tz if businesses else None
-    state = w["connected"] if connection.connected else w["unknown"] if connection.connected is None else w["disconnected"]
+    if connection.connected:
+        state = w["listening_only"] if connection.listening_only else w["connected"]
+    elif connection.starting:
+        state = w["starting"]
+    else:
+        state = w["unknown"] if connection.connected is None else w["disconnected"]
 
     # --- tab 1: what needs the owner today ---
     today_rows = [

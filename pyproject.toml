@@ -7,7 +7,6 @@ dependencies = ["anthropic"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
-whatsapp = ["websockets>=12"]
 page = ["google-auth", "requests"]  # only for the real Google Sheet (see PAGE.md)
 
 [tool.setuptools.packages.find]

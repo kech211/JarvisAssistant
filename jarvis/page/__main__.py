@@ -30,21 +30,28 @@ from jarvis.store import Store
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 STALE_AFTER = timedelta(minutes=5)
+STARTING_FOR = timedelta(minutes=2)
 idle = time.sleep  # a name of its own, so a test can stand in for the waiting
 
 
-def read_connection(path: Path | None, now: datetime) -> Connection:
-    """The WhatsApp side may keep a small file up to date:
-    {"connected": true, "at": "2027-01-05T10:00:00+07:00"}.
-    No file: unknown. A file that stopped being refreshed: not connected."""
+def read_connection(path: Path | None, now: datetime, started: datetime | None = None) -> Connection:
+    """The WhatsApp side keeps a small file up to date:
+    {"connected": true, "state": "connected", "at": "2027-01-05T10:00:00+07:00"}.
+    No file: unknown. A file that stopped being refreshed: not connected.
+    `started` is when this program started: for the first two minutes after
+    a restart, "not connected" is shown as "just started" instead, because
+    the WhatsApp side restarts at the same time and needs a moment."""
+    starting = started is not None and now - started <= STARTING_FOR
     if path is None or not path.exists():
-        return Connection()
+        return Connection(starting=starting)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         seen = when(data.get("at"))
-        return Connection(bool(data.get("connected")) and seen is not None and now - seen <= STALE_AFTER)
+        connected = bool(data.get("connected")) and seen is not None and now - seen <= STALE_AFTER
+        return Connection(connected, starting=starting and not connected,
+                          listening_only=connected and data.get("state") == "listening_only")
     except (ValueError, OSError, AttributeError, TypeError):
-        return Connection(False)
+        return Connection(False, starting=starting)
 
 
 def missing_settings() -> list[str]:
@@ -109,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Sheet problem: {problem}")
         return 1
     run_forever(registry, store, sheet, config, every_seconds=args.every,
-                connection=lambda: read_connection(status_file, datetime.now(timezone.utc)))
+                connection=lambda: read_connection(status_file, datetime.now(timezone.utc), started=now))
     return 0
 
 
