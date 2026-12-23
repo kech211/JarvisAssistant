@@ -4,12 +4,13 @@ import json
 
 import pytest
 
-from jarvis import pipeline
+from jarvis import pipeline, reply_policy
 from jarvis.settings import load_settings
 from jarvis.specialists import researcher
-from jarvis.types import ModelReply
+from jarvis.types import ModelError, ModelReply
 from jarvis.websearch import FixedSearcher, NoSearcher
 from tests.conftest import ask, make_example, new_task, reply
+from tests.test_websearch import response, searcher as real_searcher
 
 TO_RESEARCH = {"route": "researcher", "reason": "asked to look up"}
 RESULTS = [{"source": "kurs-a.example", "says": "USD/IDR Rp 16.250"}, {"source": "kurs-b.example", "says": "Rp 16.310"}]
@@ -184,44 +185,77 @@ class PaidSearcher(FixedSearcher):
     last_usage = {"model": "test-search-model", "input_tokens": 700, "output_tokens": 90, "web_searches": 1}
 
 
+FOUND = '{"results": [{"source": "kurs-a.example", "says": "USD/IDR Rp 16.250"}]}'
+
+
 def with_daily_limit(root, limit):
     settings = load_settings(root)
     settings.caps["max_web_lookups_per_day"] = limit
     return settings
 
 
+def lookups_today(j, at=None):
+    """How many of today's lookups are used, as the Researcher counts them."""
+    limit = int(j.settings.caps["max_web_lookups_per_day"])
+    return limit - researcher.lookups_left(j.store.for_business("example-toko"), j.registry.all()[0], j.settings,
+                                           at or ask("x").sent_at)
+
+
 def test_after_the_daily_limit_nothing_is_searched_and_jarvis_says_so(root):
-    searcher = PaidSearcher(RESULTS)
-    script = [TO_RESEARCH, query(), said()] * 2 + [TO_RESEARCH] * 2 + [TO_RESEARCH, query(), said()]
-    j, client = make_example(root, script, searcher=searcher, settings=with_daily_limit(root, 2))
+    """With the real searcher on a fake SDK: one lookup that works, one that fails, then the limit of 2 bites."""
+    web, sdk = real_searcher(response(FOUND, web_searches=1), response("not json", web_searches=1),
+                             response(FOUND, web_searches=1))
+    script = [TO_RESEARCH, query(), said()] + [TO_RESEARCH, query()] + [TO_RESEARCH] * 2 + [TO_RESEARCH, query(), said()]
+    j, client = make_example(root, script, searcher=web, settings=with_daily_limit(root, 2))
     bs = j.store.for_business("example-toko")
-    for n in (1, 2):  # 10:00 and 10:01: allowed
-        assert j.handle(ask("@Jarvis cariin kurs dolar", mid=f"a{n}", minute=n)).reply.text != researcher.SEARCH_LIMIT_REACHED
+    res = j.handle(ask("@Jarvis cariin kurs dolar", mid="a1", minute=1))
+    assert (res.status, res.reply.text) == ("handled", "dari internet: Rp 16.250 sampai Rp 16.310 Bu")
+    res = j.handle(ask("@Jarvis cariin kurs yen", mid="a2", minute=2))  # the search answers with nothing usable
+    assert (res.status, res.reply.text) == ("error", reply_policy.TROUBLE)
+    assert lookups_today(j) == 2  # the failed lookup was paid for, so it counts
     calls = len(client.calls)
     for n in (3, 4):  # the limit of 2 is used up
         res = j.handle(ask("@Jarvis cariin kurs euro", mid=f"a{n}", minute=n))
         assert (res.status, res.reply.kind, res.reply.text) == ("handled", "answer", researcher.SEARCH_LIMIT_REACHED)
-    assert len(searcher.queries) == 2 and len(client.calls) == calls + 2  # only the router ran: no query, no search, no answer
+    assert len(sdk.requests) == 2 and len(client.calls) == calls + 2  # only the router ran: no query, no search, no answer
     assert bs.outbox()[-1]["text"] == researcher.SEARCH_LIMIT_REACHED
     notes = [n for n in bs.attention() if n["kind"] == "search_limit_reached"]
     assert len(notes) == 1 and "2027-01-05" in notes[0]["detail"]  # once per day, not once per question
     # 14 hours later it is 00:04 the next day in the business's timezone: lookups work again
     res = j.handle(ask("@Jarvis cariin kurs dolar", mid="b1", minute=14 * 60 + 4))
-    assert res.reply.text != researcher.SEARCH_LIMIT_REACHED and len(searcher.queries) == 3
+    assert (res.status, res.reply.text) == ("handled", "dari internet: Rp 16.250 sampai Rp 16.310 Bu")
+    assert len(sdk.requests) == 3
+
+
+def test_a_message_delivered_again_after_a_failed_answer_uses_a_new_lookup_each_time(root):
+    web, sdk = real_searcher(response(FOUND, web_searches=1), response(FOUND, web_searches=1))
+    broken = ModelError("the answer step broke")
+    script = [TO_RESEARCH, query(), broken] * 2 + [TO_RESEARCH]
+    j, _ = make_example(root, script, searcher=web, settings=with_daily_limit(root, 2))
+    for used in (1, 2):  # the same message, searched (and paid) for again on each delivery
+        assert j.handle(ask("@Jarvis cariin kurs dolar")).status == "error"
+        assert len(sdk.requests) == used and lookups_today(j) == used
+    res = j.handle(ask("@Jarvis cariin kurs dolar"))  # third delivery: the day's 2 lookups are gone
+    assert (res.status, res.reply.text) == ("handled", researcher.SEARCH_LIMIT_REACHED) and len(sdk.requests) == 2
 
 
 def test_the_days_lookups_are_counted_in_the_business_timezone_from_the_message_time(root):
-    j, _ = make_example(root, [TO_RESEARCH], searcher=PaidSearcher(RESULTS), settings=with_daily_limit(root, 1))
+    j, _ = make_example(root, [TO_RESEARCH], searcher=PaidSearcher(RESULTS), settings=with_daily_limit(root, 3))
     bs = j.store.for_business("example-toko")
 
     def log(mid, at):
         bs.log_model_call(message_id=mid, role="searcher", model="x", input_tokens=1, output_tokens=1, cached_tokens=0, at=at)
 
     log("old", "2027-01-04T23:50:00+07:00")  # yesterday in Jakarta: does not count
-    assert researcher.lookups_left(bs, j.registry.all()[0], j.settings, ask("x").sent_at) == 1
+    log("late", "2027-01-06T00:05:00+07:00")  # tomorrow in Jakarta (a message stamped ahead): does not count either
+    assert lookups_today(j) == 0
     log("new", "2027-01-04T17:05:00+00:00")  # 00:05 today in Jakarta
-    assert researcher.lookups_left(bs, j.registry.all()[0], j.settings, ask("x").sent_at) == 0
-    assert j.handle(ask("@Jarvis cariin kurs dolar")).reply.text == researcher.SEARCH_LIMIT_REACHED
+    assert lookups_today(j) == 1
+    log("new", "2027-01-05T09:00:00+07:00")  # the same message id again (another group, or a resumed search)
+    log("end", "2027-01-05T23:59:59+07:00")
+    assert lookups_today(j) == 3  # rows are counted, not messages
+    res = j.handle(ask("@Jarvis cariin kurs dolar"))
+    assert (res.status, res.reply.text) == ("handled", researcher.SEARCH_LIMIT_REACHED)
 
 
 def test_a_daily_limit_of_zero_switches_web_lookups_off(root):

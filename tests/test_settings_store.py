@@ -70,11 +70,13 @@ def test_web_lookups_are_counted_per_business_since_a_moment():
 
     log(alpha, "y1", "2027-01-04T23:59:00+07:00")  # yesterday
     log(alpha, "m1", "2027-01-05T00:00:00+07:00")
-    log(alpha, "m1", "2027-01-05T00:00:00+07:00")  # one lookup that took two requests is one lookup
+    log(alpha, "m1", "2027-01-05T00:00:00+07:00")  # every searcher row counts: a resumed lookup is 2
     log(alpha, "m2", "2027-01-04T18:30:00+00:00")  # the same day, written in another timezone
     log(alpha, "m3", "2027-01-05T09:00:00+07:00", role="researcher")  # not a search
     log(beta, "b1", "2027-01-05T09:00:00+07:00")  # another business
-    assert alpha.web_lookups_since(midnight) == 2 and beta.web_lookups_since(midnight) == 1
+    log(alpha, "t1", "2027-01-06T00:00:00+07:00")  # tomorrow
+    day = (midnight, midnight + timedelta(days=1))
+    assert alpha.web_lookups_between(*day) == 3 and beta.web_lookups_between(*day) == 1
 
 
 def test_the_real_settings_file_names_a_model_per_role_and_every_cap():

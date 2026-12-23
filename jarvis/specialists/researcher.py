@@ -14,7 +14,7 @@ settings.json). When it is used up nothing runs: a fixed line is the reply.
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from jarvis import privacy, prompt_parts, websearch
@@ -104,10 +104,12 @@ class Researcher:
 
 def lookups_left(store: BusinessStore, business: Business, settings: Settings, now: datetime) -> int:
     """How many web lookups this business may still make today. The day
-    starts at midnight in the business's own timezone; `now` is the time
-    of the message being answered, never the computer's clock."""
+    runs from midnight to the next midnight in the business's own timezone;
+    `now` is the time of the message being answered, never the computer's
+    clock."""
     midnight = now.astimezone(business.tz).replace(hour=0, minute=0, second=0, microsecond=0)
-    return int(settings.caps["max_web_lookups_per_day"]) - store.web_lookups_since(midnight)
+    used = store.web_lookups_between(midnight, midnight + timedelta(days=1))
+    return int(settings.caps["max_web_lookups_per_day"]) - used
 
 
 def _one_line(text: str) -> str:

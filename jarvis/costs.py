@@ -32,7 +32,8 @@ def price_for(model: str, prices: dict[str, dict[str, float]]) -> dict[str, floa
 
 
 def cost_of(call: dict[str, Any], settings: Settings) -> float | None:
-    """Estimated USD for one logged call, or None when its model has no price."""
+    """Estimated USD for the tokens of one logged call, or None when its
+    model has no price. The fee for web searches is apart: search_fee."""
     price = price_for(call["model"] or "", settings.prices)
     if price is None:
         return None
@@ -43,7 +44,13 @@ def cost_of(call: dict[str, Any], settings: Settings) -> float | None:
         write_price = price.get("cache_write_1h", 2 * price["input"])
     return (parts["input"] * price["input"] + parts["output"] * price["output"]
             + parts["cache_read"] * price.get("cache_read", price["input"])
-            + parts["cache_write"] * write_price) / 1_000_000 + parts["web_searches"] * settings.web_search_per_use
+            + parts["cache_write"] * write_price) / 1_000_000
+
+
+def search_fee(call: dict[str, Any], settings: Settings) -> float:
+    """USD for the web searches of one logged call. The fee is the same for
+    every model, so it is known also when the model has no token price."""
+    return (call.get("web_searches") or 0) * settings.web_search_per_use
 
 
 def _parts(call: dict[str, Any]) -> dict[str, int]:
@@ -76,6 +83,7 @@ def summarize(store: Store, settings: Settings, days: float | None = None, now: 
         row = roles.setdefault(call["role"] or "?", {**dict.fromkeys(COUNTED, 0), "usd": 0.0})
         for name, amount in _parts(call).items():
             row[name] += amount
+        row["usd"] += search_fee(call, settings)
         usd = cost_of(call, settings)
         if usd is None:
             unpriced.add(call["model"] or "(no model name)")
@@ -108,7 +116,7 @@ def report(summary: dict[str, Any], title: str) -> str:
     if summary["per_message"] is not None:
         lines.append(f"Average cost per incoming message: ${summary['per_message']:.4f}")
     if summary["unpriced"]:
-        lines.append("NOT in the cost (no price in settings.json for): " + ", ".join(summary["unpriced"]))
+        lines.append("Tokens NOT in the cost (no price in settings.json for): " + ", ".join(summary["unpriced"]))
     lines.append('This is an estimate. The prices are typed into settings.json ("prices"): check current prices.')
     return "\n".join(lines)
 

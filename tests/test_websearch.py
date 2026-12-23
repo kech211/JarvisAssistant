@@ -77,13 +77,25 @@ def test_the_number_of_searches_per_lookup_comes_from_settings_and_the_model_is_
 
 def test_paid_web_searches_are_counted_from_the_usage_of_every_request():
     paused = response("", stop="pause_turn", tokens=(30, 5), web_searches=1)
-    s, _ = searcher(paused, response(tokens=(50, 7), web_searches=2))
+    s, _ = searcher(paused, response(tokens=(50, 7), web_searches=2), max_web_searches_per_lookup=3)
     s.search("q")
     assert s.last_usage["web_searches"] == 3
     assert s.last_usage["requests"] == [used(30, 5, web_searches=1), used(50, 7, web_searches=2)]
     s, _ = searcher(response())  # no such field in the usage: counted as none
     s.search("q")
     assert s.last_usage["web_searches"] == 0
+
+
+def test_a_resumed_search_may_only_use_what_is_left_of_the_cap():
+    paused = response("", stop="pause_turn", tokens=(30, 5), web_searches=1)
+    s, sdk = searcher(paused, response(tokens=(50, 7), web_searches=2), max_web_searches_per_lookup=3)
+    s.search("q")
+    assert [r["tools"][0]["max_uses"] for r in sdk.requests] == [3, 2]  # 1 of the 3 was used before the pause
+    s, sdk = searcher(paused, response())  # the cap of 1 is used up: no second request
+    with pytest.raises(ModelError, match="no web searches left"):
+        s.search("q")
+    assert len(sdk.requests) == 1
+    assert s.last_usage["web_searches"] == 1 and s.last_usage["requests"] == [used(30, 5, ok=False, web_searches=1)]
 
 
 def test_a_paused_search_is_resumed_once_in_the_same_container():
@@ -129,7 +141,8 @@ def test_a_search_that_fails_is_a_model_error_and_its_cost_is_still_known():
 def test_failed_search_requests_show_in_the_result_and_the_call_log(root):
     from tests.conftest import ask, make_example
 
-    web, sdk = searcher(response("", stop="pause_turn", tokens=(30, 5), web_searches=1), response("", stop="pause_turn", tokens=(50, 7)))
+    web, sdk = searcher(response("", stop="pause_turn", tokens=(30, 5), web_searches=1),
+                        response("", stop="pause_turn", tokens=(50, 7)), max_web_searches_per_lookup=2)
     j, client = make_example(root, [{"route": "researcher", "reason": ""},
                                     {"search_query": "kurs dolar ke rupiah hari ini", "refuse_reason": None}], searcher=web)
     res = j.handle(ask("@Jarvis cariin kurs dolar"))

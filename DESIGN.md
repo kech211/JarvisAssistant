@@ -270,8 +270,8 @@ Another program (the WhatsApp connection) writes to the same file, so:
   whole prompt; `cached_tokens` (read from the prompt cache) and
   `cache_write_tokens` (written to it) are parts of it. `web_searches` is
   how many web searches the server ran for that call (only `searcher` rows
-  have any). `BusinessStore.web_lookups_since(moment) -> int` counts the
-  messages of the business that had a `searcher` call at or after a moment.
+  have any). `BusinessStore.web_lookups_between(start, end) -> int` counts
+  the business's `searcher` rows from `start` up to, not including, `end`.
 
 ## Cost
 
@@ -282,7 +282,8 @@ per incoming message (messages written by people, whether or not a model
 was called for them). Prices are in `settings.json` under `prices`: per
 model id, USD per million tokens for `input`, `output`, `cache_read`,
 `cache_write`. They are typed in by hand, so the result is an estimate. A
-model without a price is named in the report and left out of the sum. A
+model without a price is named in the report and its tokens are left out of
+the sum (the fee for its web searches is still counted). A
 model id the API reports with a suffix finds the price of the id it starts
 with.
 
@@ -295,11 +296,15 @@ and the API charges a fee per search on top. So:
 - `caps.max_web_searches_per_lookup` (default 1, a whole number from 1 to
   3, checked when settings are loaded): how often the search model may
   search the web in one lookup (the tool's `max_uses`).
-- `caps.max_web_lookups_per_day` (default 10): per business. The day starts
-  at midnight in the business's timezone; "now" is the time of the message
-  being answered (`sent_at`), never the computer's clock. Counted from the
-  business's `searcher` rows in `model_calls` (a failed lookup counts: it
-  was paid for). At the limit no query is written and nothing is searched:
+- `caps.max_web_lookups_per_day` (default 10): per business. The day runs
+  from midnight to the next midnight in the business's timezone; "now" is
+  the time of the message being answered (`sent_at`), never the computer's
+  clock. What is counted is the business's `searcher` rows in `model_calls`
+  for that day, one per API request of the search step. So a failed lookup
+  counts (it was paid for); a message delivered again after a failure, and
+  searched for again, counts again; and a lookup the server paused and
+  resumed uses 2 of the day's allowance. At the limit no query is written
+  and nothing is searched:
   Jarvis answers with one fixed honest line (today's lookups are used up,
   it can check again tomorrow) and an `attention` row
   `search_limit_reached` is written once that day. `0` switches web
@@ -310,7 +315,8 @@ and the API charges a fee per search on top. So:
   web_search_requests`; a response without that field counts as 0), the
   count is stored in `model_calls.web_searches`, and the report shows it in
   a "Web searches" column and adds count x fee to the `searcher` row and
-  the total. A searcher that reports no usage (`FixedSearcher`) leaves no
+  the total, also when the search model has no token price. A searcher
+  that reports no usage (`FixedSearcher`) leaves no
   rows, so it is neither priced nor counted against the daily limit.
 
 `settings.json` may set `cache_ttl` per role: `"5m"` (the default when left
@@ -474,7 +480,10 @@ up: other brands' market prices, opening hours, an exchange rate.
    search: when the server answers `pause_turn` it is resumed once, in the
    same container (`container=` the paused response's `container.id`), and
    a second pause is a `ModelError`; inside one lookup the model may
-   search the web `max_web_searches_per_lookup` times, default 1). Results
+   search the web `max_web_searches_per_lookup` times, default 1. The
+   resume gets only what the first request left of that number as its
+   `max_uses`; when nothing is left the search is not resumed and is a
+   `ModelError`, with its cost still logged). Results
    are capped: `max_search_results` (4), `max_search_result_chars` (300
    each). Before step 1, the daily limit is checked
    (`max_web_lookups_per_day`, see "Cost"): at the limit steps 1 to 4 are

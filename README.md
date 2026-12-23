@@ -142,7 +142,9 @@ does, so `settings.json` has two more limits under `caps`:
 - `max_web_lookups_per_day` (10): how many lookups one business gets per
   day, counted from midnight in its own timezone. After that Jarvis says
   honestly that today's lookups are used up and that it can check again
-  tomorrow, and leaves one note for the owner. `0` switches lookups off.
+  tomorrow, and leaves one note for the owner. A lookup that fails counts
+  too, and one the search service pauses and resumes counts as 2. `0`
+  switches lookups off.
 - `max_web_searches_per_lookup` (1, at most 3): how many times the search
   model may search the web for one lookup. More searches find more, and
   cost more.
@@ -206,7 +208,7 @@ The estimate uses the `prices` table in `settings.json` (USD per million
 tokens, per model). **Check current prices**: the numbers in that file were
 typed in by hand and are not kept up to date, so compare them with the
 provider's price list before trusting the result. A model that has no price
-in the table is named in the report and left out of the sum.
+in the table is named in the report and its tokens are left out of the sum.
 
 Optional, in `settings.json`: `"cache_ttl": {"assistant": "1h"}` keeps a
 role's fixed instructions cached for an hour instead of 5 minutes (`"5m"`,

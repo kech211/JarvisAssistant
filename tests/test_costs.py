@@ -46,7 +46,18 @@ def test_totals_per_role_and_the_estimated_cost():
 def test_a_model_without_a_price_is_named_and_not_guessed():
     s = costs.summarize(filled(), Settings(prices={"small": PRICES["small"]}))
     assert s["unpriced"] == ["big", "big-20261001"] and s["roles"]["assistant"]["usd"] == 0
-    assert "NOT in the cost" in costs.report(s, "t") and "big-20261001" in costs.report(s, "t")
+    assert "Tokens NOT in the cost" in costs.report(s, "t") and "big-20261001" in costs.report(s, "t")
+
+
+def test_a_web_search_by_a_model_without_a_price_still_has_its_fee_counted():
+    store = filled()
+    store.for_business("alpha").log_model_call(message_id="m2", role="searcher", model="unknown-search", input_tokens=1_000_000,
+                                               output_tokens=0, cached_tokens=0, web_searches=3, at=AT)
+    before = costs.summarize(filled(), Settings(prices=PRICES))["total"]["usd"]
+    s = costs.summarize(store, Settings(prices=PRICES, web_search_per_use=0.01))
+    assert s["unpriced"] == ["unknown-search"]
+    assert s["roles"]["searcher"]["usd"] == pytest.approx(0.03) and s["total"]["usd"] == pytest.approx(before + 0.03)
+    assert "Tokens NOT in the cost (no price in settings.json for): unknown-search" in costs.report(s, "t")
 
 
 def test_an_hour_long_cache_is_priced_at_twice_the_input_price_for_writing():

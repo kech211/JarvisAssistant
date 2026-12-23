@@ -94,11 +94,12 @@ class AnthropicWebSearcher:
         if self._sdk is None:
             import anthropic
             self._sdk = anthropic.Anthropic()  # takes the key from the environment
+        cap = int(self._settings.caps["max_web_searches_per_lookup"])
         request: dict[str, Any] = dict(
             model=model,
             max_tokens=self._settings.max_output_tokens.get("searcher", DEFAULT_MAX_TOKENS),
             system=SEARCH_SYSTEM,
-            tools=[{**SEARCH_TOOL, "max_uses": self._settings.caps["max_web_searches_per_lookup"]}],
+            tools=[{**SEARCH_TOOL, "max_uses": cap}],
             output_config={"format": {"type": "json_schema", "schema": RESULTS_SCHEMA}},
         )
         messages: list[dict[str, Any]] = [{"role": "user", "content": query}]  # the query and nothing else
@@ -113,8 +114,16 @@ class AnthropicWebSearcher:
                 made[-1] = {**usage_of(response), "web_searches": web_searches_of(response), "ok": True}
                 if response.stop_reason != "pause_turn":
                     break
-                # The server paused a long search: hand its answer back unchanged,
-                # in the same container, and it goes on where it stopped.
+                # The server paused a long search. The resume may only use the web
+                # searches the first request left over, so a lookup never runs more
+                # than the cap; with none left it is not resumed at all.
+                left = cap - made[-1]["web_searches"]
+                if left <= 0:
+                    made[-1]["ok"] = False  # paid for, but it gave no answer
+                    raise ModelError("the web search paused with no web searches left to resume it")
+                request["tools"] = [{**SEARCH_TOOL, "max_uses": left}]
+                # Hand its answer back unchanged, in the same container, and it
+                # goes on where it stopped.
                 messages = messages + [{"role": "assistant", "content": response.content}]
                 container = getattr(getattr(response, "container", None), "id", None)
                 if container:
@@ -126,6 +135,9 @@ class AnthropicWebSearcher:
                 raise
             return results if isinstance(results, list) else []
         finally:  # also when the search raised: what it cost stays on record
+            # Not verified: whether a resumed response reports only its own usage or
+            # the running total. It is read as its own and added up; if it is the
+            # total, a resumed lookup is counted too high, never too low.
             self.last_usage = {"model": model, "input_tokens": sum(r["input_tokens"] for r in made),
                                "output_tokens": sum(r["output_tokens"] for r in made),
                                "web_searches": sum(r["web_searches"] for r in made), "requests": made}

@@ -337,13 +337,15 @@ class BusinessStore:
                   (self._business, message_id, role, model, input_tokens, output_tokens, cached_tokens, at,
                    cache_write_tokens, int(ok), web_searches))
 
-    def web_lookups_since(self, moment: datetime) -> int:
-        """How many messages of this business had a web lookup made for them
-        at or after `moment`, read from the call log (role "searcher"). A
-        lookup that took two requests is one lookup; a failed one counts,
-        because it was paid for."""
-        return self._rows("SELECT COUNT(DISTINCT message_id) AS n FROM model_calls WHERE business=?"
-                          " AND role='searcher' AND datetime(at)>=datetime(?)", (self._business, _utc(moment)))[0]["n"]
+    def web_lookups_between(self, start: datetime, end: datetime) -> int:
+        """How many web lookups this business made from `start` up to, not
+        including, `end`: the "searcher" rows of the call log. Every request
+        counts, so a lookup the server paused and resumed counts as 2, a
+        message that is searched for again after a failure counts again,
+        and a failed lookup counts too, because it was paid for."""
+        return self._rows("SELECT COUNT(*) AS n FROM model_calls WHERE business=? AND role='searcher'"
+                          " AND datetime(at)>=datetime(?) AND datetime(at)<datetime(?)",
+                          (self._business, _utc(start), _utc(end)))[0]["n"]
 
     def model_calls(self) -> list[dict[str, Any]]:
         return self._rows("SELECT * FROM model_calls WHERE business=? ORDER BY id", (self._business,))
