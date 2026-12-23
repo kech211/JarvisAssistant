@@ -136,6 +136,17 @@ Each incoming message costs at most 3 model calls and 1 web search
 the true ceiling is 5 requests per message. Every request is counted and
 logged, also when it fails.
 
+Looking something up on the internet is the most expensive thing Jarvis
+does, so `settings.json` has two more limits under `caps`:
+
+- `max_web_lookups_per_day` (10): how many lookups one business gets per
+  day, counted from midnight in its own timezone. After that Jarvis says
+  honestly that today's lookups are used up and that it can check again
+  tomorrow, and leaves one note for the owner. `0` switches lookups off.
+- `max_web_searches_per_lookup` (1, at most 3): how many times the search
+  model may search the web for one lookup. More searches find more, and
+  cost more.
+
 ## Add a business
 
 A new business is a new folder, never new code.
@@ -187,7 +198,9 @@ python -m jarvis.costs --db other.db   # another database file
 Prints, per role and in total, how many model calls were made, how many
 tokens they used (input, cache read, cache write, output), an estimated cost
 in USD, and the average cost per incoming message. Failed calls are counted
-too.
+too. Web searches have a fee each on top of their tokens
+(`web_search_per_use` in the `prices` table, in dollars); the report counts
+them in their own column and includes the fee.
 
 The estimate uses the `prices` table in `settings.json` (USD per million
 tokens, per model). **Check current prices**: the numbers in that file were

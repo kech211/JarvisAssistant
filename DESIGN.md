@@ -17,17 +17,21 @@ standard library first, comments that say why.
    are private and live outside the tracked tree (see "Private data").
 4. **Cost is capped.** At most `max_model_calls_per_message` calls per incoming
    message (3: the router plus up to 2 for the specialist; only the Researcher
-   needs both), plus at most `max_search_calls_per_message` web searches (1),
+   needs both), plus at most `max_search_calls_per_message` web lookups (1),
    and bounded context (see "Prompt-size caps"). With the real model one web
-   search is at most 2 API requests (the search, and one resume when the
-   server pauses it), so the true ceiling is 3 model calls + 1 search of at
+   lookup is at most 2 API requests (the search, and one resume when the
+   server pauses it), so the true ceiling is 3 model calls + 1 lookup of at
    most 2 requests = 5 requests per message. A meter in code counts the
    calls and stops at the cap; every request is logged, also a failed one.
+   Web lookups are the dearest thing Jarvis does, so they have two caps of
+   their own: `max_web_searches_per_lookup` (1) and
+   `max_web_lookups_per_day` (10 per business); see "Cost".
 5. **Nothing is dropped silently.** Every incoming message is stored before
    anything else. Anything Jarvis could not do (model error, invalid action,
    unknown sender, budget hit) becomes a row in `attention`, which the owner's
    page will show. Notes a specialist gathered before a failure
-   (`search_blocked`, `search_not_configured`, `knowledge_too_large`) are
+   (`search_blocked`, `search_not_configured`, `search_limit_reached`,
+   `knowledge_too_large`) are
    kept on the turn and written after the rollback, so they survive it.
 6. **Any wrong save can be fixed with one message.** Every change to a task is
    written to `task_history` with before/after, and `reopen_task`,
@@ -253,15 +257,21 @@ Another program (the WhatsApp connection) writes to the same file, so:
   at, kind (`unknown_sender` | `model_error` | `rejected_action` |
   `budget_exceeded` | `internal_error` | `knowledge_gap` |
   `knowledge_too_large` | `knowledge_unreadable` | `search_blocked` |
-  `search_not_configured`), detail, message_id. `knowledge_too_large` and
-  `knowledge_unreadable` describe the business's files, not one message:
-  each distinct detail is written once per business, not on every message.
+  `search_not_configured` | `search_limit_reached`), detail, message_id.
+  `knowledge_too_large` and `knowledge_unreadable` describe the business's
+  files, not one message: each distinct detail is written once per
+  business, not on every message. `search_limit_reached` has the date in
+  its detail and is written the same way, so once per day.
 - `model_calls`: business, message_id, role, model, input_tokens,
-  output_tokens, cached_tokens, at, cache_write_tokens, ok. One row per
+  output_tokens, cached_tokens, at, cache_write_tokens, ok, web_searches.
+  One row per
   model call, also a failed one (`ok` = 0; its tokens are 0 unless the
   model did answer and the answer was unusable). `input_tokens` is the
   whole prompt; `cached_tokens` (read from the prompt cache) and
-  `cache_write_tokens` (written to it) are parts of it.
+  `cache_write_tokens` (written to it) are parts of it. `web_searches` is
+  how many web searches the server ran for that call (only `searcher` rows
+  have any). `BusinessStore.web_lookups_since(moment) -> int` counts the
+  messages of the business that had a `searcher` call at or after a moment.
 
 ## Cost
 
@@ -275,6 +285,33 @@ model id, USD per million tokens for `input`, `output`, `cache_read`,
 model without a price is named in the report and left out of the sum. A
 model id the API reports with a suffix finds the price of the id it starts
 with.
+
+Web lookups. A lookup costs far more than anything else Jarvis does: every
+web search pours the text of several pages into the search model as input,
+and the API charges a fee per search on top. So:
+
+- The search step runs on the small model (role `searcher`) with a low
+  output ceiling, and is told to search once and report at most 4 findings.
+- `caps.max_web_searches_per_lookup` (default 1, a whole number from 1 to
+  3, checked when settings are loaded): how often the search model may
+  search the web in one lookup (the tool's `max_uses`).
+- `caps.max_web_lookups_per_day` (default 10): per business. The day starts
+  at midnight in the business's timezone; "now" is the time of the message
+  being answered (`sent_at`), never the computer's clock. Counted from the
+  business's `searcher` rows in `model_calls` (a failed lookup counts: it
+  was paid for). At the limit no query is written and nothing is searched:
+  Jarvis answers with one fixed honest line (today's lookups are used up,
+  it can check again tomorrow) and an `attention` row
+  `search_limit_reached` is written once that day. `0` switches web
+  lookups off: Jarvis then behaves as when no web search is set up.
+- The fee: `prices.web_search_per_use` in `settings.json` (USD per search,
+  typed in by hand like the token prices). The real searcher reads how
+  many searches ran from each response (`usage.server_tool_use.
+  web_search_requests`; a response without that field counts as 0), the
+  count is stored in `model_calls.web_searches`, and the report shows it in
+  a "Web searches" column and adds count x fee to the `searcher` row and
+  the total. A searcher that reports no usage (`FixedSearcher`) leaves no
+  rows, so it is neither priced nor counted against the daily limit.
 
 `settings.json` may set `cache_ttl` per role: `"5m"` (the default when left
 out: `cache_control: {"type": "ephemeral"}`), `"1h"` (`{"type":
@@ -436,8 +473,12 @@ up: other brands' market prices, opening hours, an exchange rate.
    tool; model from the settings role `searcher`; at most 2 API requests per
    search: when the server answers `pause_turn` it is resumed once, in the
    same container (`container=` the paused response's `container.id`), and
-   a second pause is a `ModelError`). Results are capped:
-   `max_search_results` (5), `max_search_result_chars` (500 each).
+   a second pause is a `ModelError`; inside one lookup the model may
+   search the web `max_web_searches_per_lookup` times, default 1). Results
+   are capped: `max_search_results` (4), `max_search_result_chars` (300
+   each). Before step 1, the daily limit is checked
+   (`max_web_lookups_per_day`, see "Cost"): at the limit steps 1 to 4 are
+   all skipped and a fixed line is the reply.
 4. Model (`researcher`): writes the reply from the results only: names the
    sources, says it is from the internet and not the company's own figure,
    gives a range when sources differ, says it found nothing reliable when
@@ -454,7 +495,7 @@ request made inside `AnthropicWebSearcher` (one or two per search) counts as
 one more model call: it shows in `Result.model_calls` and as a `searcher`
 row in the `model_calls` table, also when the search failed (usage is
 recorded in a `finally`). Searches have their own budget,
-`max_search_calls_per_message`.
+`max_search_calls_per_message`, and a daily one, `max_web_lookups_per_day`.
 
 ### What code validates (actions.py)
 - `task_id` must exist in this business. `done/cancel/update` need a task
@@ -558,7 +599,8 @@ only the prompt is.
 - `max_user_prompt_chars`: when the user part is still too long, the oldest
   chat lines are left out first (never the trigger), then fewer tasks.
 - `max_knowledge_chars`: knowledge documents, left out whole (see SOP expert).
-- `max_search_results`, `max_search_result_chars`: web results.
+- `max_search_results`, `max_search_result_chars`: web results shown to
+  the answer step.
 
 For ordinary input the prompt text does not change by one byte; two tests pin
 it by hash (`tests/test_prompt_caps.py`), because stored replay replies are
@@ -606,6 +648,13 @@ The connection is a thin adapter around the two calls above. Its contract:
   and Jarvis never reads or changes them.
 - `BusinessStore.latest_message_at()` tells when a person last wrote in the
   business's groups, for example to decide whether a group is active.
+- **`sent_at` is Jarvis's clock.** The daily web lookup limit
+  (`caps.max_web_lookups_per_day`, default 10 per business; with
+  `caps.max_web_searches_per_lookup`, default 1) counts the day from the
+  `sent_at` of the message, in the business's timezone. Pass the real time
+  of each message, with its timezone.
+- `log_model_call(...)` took a new optional argument, `web_searches=0`;
+  calling it without still works.
 
 ## For the owner's page
 

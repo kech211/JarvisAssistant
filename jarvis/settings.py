@@ -14,7 +14,9 @@ from typing import Any
 # Used when settings.json leaves a cap out, so a short file still works.
 DEFAULT_CAPS = {
     "max_model_calls_per_message": 3,  # the router plus up to 2 (the Researcher needs 2)
-    "max_search_calls_per_message": 1,  # web searches, counted apart from the calls above
+    "max_search_calls_per_message": 1,  # web lookups, counted apart from the calls above
+    "max_web_searches_per_lookup": 1,  # how often the search model may search the web in one lookup (1 to 3)
+    "max_web_lookups_per_day": 10,  # per business, counted from its local midnight; 0 switches lookups off
     "max_recent_messages": 30,
     "recent_window_hours": 12,
     "max_open_tasks": 60,
@@ -25,8 +27,8 @@ DEFAULT_CAPS = {
     "max_notes_shown_per_task": 3,  # the latest ones
     "max_user_prompt_chars": 24000,  # over this, the oldest chat lines are left out
     "max_knowledge_chars": 60000,  # knowledge documents in a prompt; over this, later documents are left out whole
-    "max_search_results": 5,  # web results shown to the Researcher
-    "max_search_result_chars": 500,  # each of them is cut at this length
+    "max_search_results": 4,  # web results shown to the Researcher
+    "max_search_result_chars": 300,  # each of them is cut at this length
     "sqlite_busy_timeout_ms": 5000,  # how long a write waits when another program holds the database
 }
 CACHE_TTLS = ("5m", "1h", "off")
@@ -42,6 +44,8 @@ class Settings:
     cache_ttl: dict[str, str] = field(default_factory=dict)
     # model id -> USD per million tokens: input, output, cache_read, cache_write. Only the cost report reads it.
     prices: dict[str, dict[str, float]] = field(default_factory=dict)
+    # USD for each web search the search step makes ("web_search_per_use" in the prices table), on top of its tokens.
+    web_search_per_use: float = 0.0
 
 
 def load_settings(root: Path | str) -> Settings:
@@ -52,11 +56,23 @@ def load_settings(root: Path | str) -> Settings:
     for role, ttl in cache_ttl.items():
         if ttl not in CACHE_TTLS:
             raise ValueError(f"settings.json: cache_ttl for '{role}' is {ttl!r}; use one of {', '.join(CACHE_TTLS)}")
+    caps = {**DEFAULT_CAPS, **data.get("caps", {})}
+    _check_whole_number(caps, "max_web_searches_per_lookup", 1, 3)
+    _check_whole_number(caps, "max_web_lookups_per_day", 0, None)
+    prices = dict(data.get("prices", {}))
     return Settings(
         cache_ttl=cache_ttl,
-        prices={model: dict(price) for model, price in data.get("prices", {}).items()},
+        web_search_per_use=float(prices.pop("web_search_per_use", 0)),  # a fee per search, not a model
+        prices={model: dict(price) for model, price in prices.items()},
         models=dict(data.get("models", {})),
         effort=dict(data.get("effort", {})),
         max_output_tokens=dict(data.get("max_output_tokens", {})),
-        caps={**DEFAULT_CAPS, **data.get("caps", {})},
+        caps=caps,
     )
+
+
+def _check_whole_number(caps: dict[str, Any], name: str, lowest: int, highest: int | None) -> None:
+    value = caps[name]
+    if type(value) is not int or value < lowest or (highest is not None and value > highest):
+        allowed = f"{lowest} to {highest}" if highest is not None else f"{lowest} or more"
+        raise ValueError(f"settings.json: caps.{name} is {value!r}; use a whole number, {allowed}")

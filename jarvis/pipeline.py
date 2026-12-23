@@ -31,7 +31,8 @@ log = logging.getLogger("jarvis")
 
 
 # Notes that describe the business's files, not one message: written once per distinct text.
-ONCE_PER_DETAIL = ("knowledge_too_large", "knowledge_unreadable")
+# ("search_limit_reached" has the date in its text, so it is written once per day.)
+ONCE_PER_DETAIL = ("knowledge_too_large", "knowledge_unreadable", "search_limit_reached")
 
 
 class BudgetExceeded(ModelError):
@@ -105,7 +106,8 @@ class _SearchMeter:
                                        input_tokens=request["input_tokens"], output_tokens=request["output_tokens"],
                                        cached_tokens=request.get("cached_tokens", 0),
                                        cache_write_tokens=request.get("cache_write_tokens", 0),
-                                       ok=request.get("ok", True), at=self._at)
+                                       ok=request.get("ok", True), web_searches=request.get("web_searches", 0),
+                                       at=self._at)
 
 
 class Jarvis:
