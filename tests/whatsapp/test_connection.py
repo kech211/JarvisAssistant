@@ -317,7 +317,7 @@ def test_even_a_short_blip_is_reported_and_dated_from_the_last_sign_of_life(lab)
     l.clock.now += 10
     l.intake.connected("WORKING")
     l.conn.tick()
-    assert l.attention() == ["connection_gap"] and "for 80 seconds" in l.alpha.attention()[0]["detail"]
+    assert l.attention() == ["connection_gap"] and "selama 80 detik, 15-01-2027 14:58:50 sampai 15:00:10 WIB" in l.alpha.attention()[0]["detail"]
 
 
 def test_the_first_start_ever_reports_no_gap(lab):

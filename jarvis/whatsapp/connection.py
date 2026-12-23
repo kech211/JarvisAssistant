@@ -274,16 +274,15 @@ class Connection:
     def _report_gaps(self) -> None:
         for gap in self.state.gaps():
             seconds = max(0, round(gap["ended"] - gap["started"]))
-            detail = (f"Jarvis was not listening for {seconds} seconds, from {_clock(gap['started'])} to"
-                      f" {_clock(gap['ended'])} UTC. Messages written in that time were not read")
-            for key in sorted({b.key for b in self._business.values()}):
-                self._attention(key, "connection_gap", detail, None)
+            # The owner reads this on the page: their language, their clock.
+            for business in sorted({b.key: b for b in self._business.values()}.values(), key=lambda b: b.key):
+                start, end = (datetime.fromtimestamp(gap[k], tz=business.tz) for k in ("started", "ended"))
+                detail = (f"Jarvis tidak mendengarkan selama {seconds} detik, {start:%d-%m-%Y %H:%M:%S} sampai"
+                          f" {end:%H:%M:%S} {end:%Z}. Pesan yang ditulis saat itu tidak terbaca")
+                self._attention(business.key, "connection_gap", detail, None)
             self.state.drop_gap(gap["id"])  # only after the note is written
 
     def _attention(self, business: str, kind: str, detail: str, message_id: str | None) -> None:
         at = datetime.fromtimestamp(self.now(), tz=timezone.utc).isoformat(timespec="seconds")
         self.jarvis.store.for_business(business).add_attention(kind=kind, detail=detail, message_id=message_id, at=at)
 
-
-def _clock(moment: float) -> str:
-    return datetime.fromtimestamp(moment, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")

@@ -19,19 +19,18 @@ WAHA_URL and WAHA_API_KEY come from the environment, like ANTHROPIC_API_KEY.
 from __future__ import annotations
 
 import argparse
-import base64
-import io
 import json
 import logging
 import os
 import re
 import sys
-import tarfile
+import threading
 import time
 import urllib.parse
 from pathlib import Path
+from typing import Any, Callable
 
-from jarvis.whatsapp import events, ws
+from jarvis.whatsapp import bundle, events, ws
 from jarvis.whatsapp.config import ConfigError, load_config, make_config
 from jarvis.whatsapp.status import read_status
 from jarvis.whatsapp.waha import Waha, WahaError
@@ -41,7 +40,7 @@ CODE = "halo lab"
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m jarvis.whatsapp")
-    parser.add_argument("command", choices=["run", "status", "discover", "serve"])
+    parser.add_argument("command", choices=["run", "status", "discover", "serve", "seal"])
     parser.add_argument("--root", default=".", help="folder with prompts/, settings.json and local/")
     parser.add_argument("--db", default="data/jarvis.db")
     parser.add_argument("--businesses", default=None, help="folder with the business folders")
@@ -51,6 +50,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--minutes", type=float, default=5, help="discover: how long to listen")
     parser.add_argument("--names", default="", help="discover: stop as soon as these people were heard (a,b,c)")
     parser.add_argument("--force", action="store_true", help="discover: overwrite existing local files")
+    parser.add_argument("--from", dest="source", default=None, help="seal: folder that holds the business folders")
+    parser.add_argument("--out", default=bundle.SEALED_FILE, help="seal: where the sealed file goes")
+    parser.add_argument("--key-file", default=None, help="seal: private file that keeps the key (made when missing)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     try:
@@ -63,6 +65,8 @@ def main(argv: list[str] | None = None) -> int:
             return discover(args)
         if args.command == "serve":
             return serve(args)
+        if args.command == "seal":
+            return seal(args)
         return run(args)
     except (ConfigError, WahaError, ws.WsError) as err:
         print(f"Stopped: {err}", file=sys.stderr)
@@ -89,8 +93,50 @@ def run(args: argparse.Namespace) -> int:
     waha = Waha(cfg.waha_url, cfg.api_key, cfg.session, cfg.listen_groups)
     print(f"Jarvis is starting. Sending is {'OFF (dry run)' if cfg.dry_run else 'ON'}."
           f" Model spending so far ${budget.spent():.2f} of ${limit:.2f}.", flush=True)
+    threading.Thread(target=_log_costs_daily, args=(root, args.db), daemon=True, name="cost-log").start()
     Connection(jarvis, cfg, waha, args.db).run_forever()
     return 0
+
+
+def seal(args: argparse.Namespace) -> int:
+    """Encrypt the private business folders into one file that may travel
+    with the code. The key goes to a private file, never to the screen."""
+    if not args.source or not args.key_file:
+        raise ConfigError("seal needs --from <folder with the business folders> and --key-file <private file>")
+    key_file, out = Path(args.key_file), Path(args.out)
+    key = key_file.read_text().strip() if key_file.is_file() else None
+    sealed, key = bundle.seal(Path(args.source), key)
+    for path in (key_file, out):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    key_file.write_text(key + "\n")
+    out.write_bytes(sealed + b"\n")
+    print(f"Sealed file written: {out} ({len(sealed):,} bytes). The key is in {key_file}: it goes into the"
+          " server setting JARVIS_BUNDLE_KEY and nowhere else.")
+    return 0
+
+
+def cost_report(root: Path, db: str) -> str:
+    """What the model calls have cost so far: numbers per role only, no
+    message text and no names."""
+    from jarvis import costs
+    from jarvis.settings import load_settings
+    from jarvis.store import Store
+
+    settings = load_settings(root)
+    store = Store(db, busy_timeout_ms=int(settings.caps["sqlite_busy_timeout_ms"]))
+    try:
+        return costs.report(costs.summarize(store, settings), "Jarvis model costs, all time")
+    finally:
+        store.close()
+
+
+def _log_costs_daily(root: Path, db: str, wait: Callable[[float], Any] = time.sleep) -> None:
+    while True:
+        try:
+            print(cost_report(root, db), flush=True)
+        except Exception as err:  # the cost log must never stop Jarvis
+            print(f"The cost summary could not be made ({type(err).__name__}).", flush=True)
+        wait(24 * 3600)
 
 
 def check_model_key() -> None:
@@ -129,19 +175,11 @@ def serve(args: argparse.Namespace) -> int:
 
 def _serve(args: argparse.Namespace) -> int:
     env, root = os.environ, Path(args.root)
-    bundle, target = env.get("JARVIS_BUSINESS_BUNDLE", "").strip(), root / "local" / "businesses"
-    if bundle and not target.exists():
-        # The private business folders, handed over as a base64 tar archive
-        # so they never have to sit in the repository or in an image.
-        try:
-            archive = tarfile.open(fileobj=io.BytesIO(base64.b64decode(bundle)), mode="r:*")
-        except Exception:
-            raise ConfigError("JARVIS_BUSINESS_BUNDLE is not a base64 tar archive") from None
-        staging = target.with_name("businesses.unpacking")
-        with archive:
-            archive.extractall(staging, filter="data")
-        staging.rename(target)  # all or nothing: a half-unpacked folder is never used
-        print("Private business folders unpacked.", flush=True)
+    target = root / "local" / "businesses"
+    done = bundle.install(root, env)
+    if done in ("unpacked", "updated"):
+        print(f"Private business folders {done}." + (" Ids, tasks and spending are kept." if done == "updated" else ""),
+              flush=True)
     if target.exists() and not args.businesses:
         args.businesses = str(target)
     session = env.get("WAHA_SESSION") or args.session

@@ -55,10 +55,34 @@ and writes the two local files with sending off.
 
 `serve` is for a server without a terminal (see
 `deploy/docker-compose.hostinger.yml`): it unpacks the private business
-folders from `JARVIS_BUSINESS_BUNDLE` when given, runs `discover` when the
+folders (see below), runs `discover` when the
 local files are missing, checks the Claude key, then runs. When a setting is
 missing or refused it prints `WAITING, not running: ...` and waits instead
 of restarting in a loop.
+
+## The private business folders on a server
+
+People, persona and knowledge documents never sit in the repository in
+readable form. `jarvis/whatsapp/bundle.py` brings them to `local/businesses`
+in one of two ways:
+
+- `JARVIS_BUSINESS_BUNDLE`: a base64 tar archive in a setting, for small
+  folders (panels cap the size of settings).
+- a sealed file, `deploy/business-bundle.sealed`, that travels with the
+  code and is opened with the setting `JARVIS_BUNDLE_KEY`. It is encrypted
+  and signed (Fernet); without the key it cannot be read. Make it with
+  `python -m jarvis.whatsapp seal --from <folder> --key-file <private file>`.
+  The key goes into the server setting and nowhere else. Sealing again with
+  the same key file keeps the key.
+
+When the bundle differs from the one unpacked before, `local/businesses` is
+replaced as a whole on the next start (`Private business folders updated.`).
+The learned ids, `local/whatsapp.json` and the database are not touched. A
+bundle that cannot be opened or unpacked changes nothing and shows as
+`WAITING, not running: ...`.
+
+At start and once a day the log also prints the model costs per role
+(numbers only), the same table as `python -m jarvis.costs`.
 
 ## The spending cap
 

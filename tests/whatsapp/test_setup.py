@@ -166,3 +166,20 @@ def test_everything_jarvis_writes_while_running_is_git_ignored():
     for name in ("data/jarvis.db", "data/jarvis.db-wal", "data/jarvis.db-shm", "data/connection.json",
                  "local/ids.json", "local/whatsapp.json", "local/businesses/x/business.json", ".env"):
         assert subprocess.run(["git", "check-ignore", "-q", name], cwd=REPO).returncode == 0, name
+
+
+def test_the_cost_summary_for_the_log_has_numbers_only(tmp_path):
+    from jarvis.store import Store
+    shutil.copy(FIXTURES.parent.parent.parent / "settings.json", tmp_path / "settings.json")
+    db = str(tmp_path / "j.db")
+    assert "No model calls are on record" in cli.cost_report(tmp_path, db)
+    Store(db).close()
+    waits = []
+
+    def stop_after_first(seconds):
+        waits.append(seconds)
+        raise Stop
+
+    with pytest.raises(Stop):
+        cli._log_costs_daily(tmp_path, db, wait=stop_after_first)
+    assert waits == [24 * 3600]

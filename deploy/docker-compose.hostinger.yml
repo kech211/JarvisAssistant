@@ -10,7 +10,8 @@
 #   JARVIS_COMMIT             the commit to run (full hash)
 #   ANTHROPIC_API_KEY, WAHA_URL, WAHA_API_KEY, WAHA_SESSION
 #   JARVIS_SETUP_BUSINESS, JARVIS_SETUP_GROUP_NAME, JARVIS_SETUP_NAMES   first start only
-#   JARVIS_BUSINESS_BUNDLE    base64 tar of the private business folders, first start only
+#   JARVIS_BUSINESS_BUNDLE    base64 tar of the private business folders (small ones)
+#   JARVIS_BUNDLE_KEY         opens deploy/business-bundle.sealed, which then replaces the line above
 #   JARVIS_DRY_RUN            true = listen only, false = may answer
 #   JARVIS_SPEND_LIMIT_USD    hard cap on model spending, in dollars (default 5)
 #   JARVIS_SHEET_ID, JARVIS_SHEET_KEY_JSON   the owner's page; leave empty to keep it off
@@ -26,7 +27,7 @@ x-start: &start
     - |
       fail() { echo "START FAILED: $$1. Trying again in 5 minutes."; sleep 300; exit 1; }
       [ -n "$$JARVIS_COMMIT" ] || fail "JARVIS_COMMIT is not set"
-      pip install -q --no-cache-dir "anthropic<1" google-auth requests || fail "could not install the Python packages"
+      pip install -q --no-cache-dir "anthropic<1" google-auth requests cryptography || fail "could not install the Python packages"
       python - <<'PY' || fail "could not download the code from GitHub"
       import io, os, tarfile, urllib.request
       url = f"https://codeload.github.com/{os.environ['JARVIS_REPO']}/tar.gz/{os.environ['JARVIS_COMMIT']}"
@@ -54,6 +55,7 @@ services:
       JARVIS_SETUP_GROUP_NAME: ${JARVIS_SETUP_GROUP_NAME:-}
       JARVIS_SETUP_NAMES: ${JARVIS_SETUP_NAMES:-}
       JARVIS_BUSINESS_BUNDLE: ${JARVIS_BUSINESS_BUNDLE:-}
+      JARVIS_BUNDLE_KEY: ${JARVIS_BUNDLE_KEY:-}
       JARVIS_DRY_RUN: ${JARVIS_DRY_RUN:-true}
       JARVIS_SPEND_LIMIT_USD: ${JARVIS_SPEND_LIMIT_USD:-5}
     volumes:
