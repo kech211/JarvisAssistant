@@ -84,3 +84,20 @@ def test_a_question_is_kept_even_when_an_action_was_rejected():
 def test_mentioned_and_rejected_still_gets_the_honest_fallback():
     r = decide(True, [act("new_task")], kind="ack", text="sip semua beres", rejected=[{"reason": "bad date"}])
     assert r.kind == "answer" and "Antar cat Bu Mega" in r.text and reply_policy.SOMETHING_FAILED in r.text
+
+
+def test_an_answer_of_the_sop_expert_or_researcher_survives_a_rejected_save():
+    bad = [{"type": "new_task", "reason": "bad date"}]
+    for kind in ("answer", "ack"):
+        r = reply_policy.apply(mentioned=True, applied=[], rejected=bad, max_chars=600, keep_answer=True,
+                               proposed={"kind": kind, "text": "retur bisa 14 hari Mbak, aku catat ya"})
+        assert r.kind == "answer" and r.text == "retur bisa 14 hari Mbak, aku catat ya\n" + reply_policy.SAVE_FAILED
+    # The Assistant's line is still not trusted, and with no answer there is nothing to keep.
+    assert "14 hari" not in decide(True, kind="ack", text="retur 14 hari, aku catat", rejected=bad).text
+    empty = reply_policy.apply(mentioned=True, applied=[], rejected=bad, max_chars=600, keep_answer=True,
+                               proposed={"kind": "none", "text": ""})
+    assert empty.text == reply_policy.SOMETHING_FAILED
+    # A long answer is cut so that the line about the save still fits.
+    long = reply_policy.apply(mentioned=True, applied=[], rejected=bad, max_chars=100, keep_answer=True,
+                              proposed={"kind": "answer", "text": "a" * 500})
+    assert len(long.text) == 100 and long.text.endswith(reply_policy.SAVE_FAILED)

@@ -24,12 +24,13 @@ class FakeSDK:
         return answer
 
 
-def response(text='{"results": []}', stop="end_turn", tokens=(40, 9)):
+def response(text='{"results": []}', stop="end_turn", tokens=(40, 9), container=None):
     usage = SimpleNamespace(input_tokens=tokens[0], output_tokens=tokens[1], cache_read_input_tokens=0,
                             cache_creation_input_tokens=0)
     content = [SimpleNamespace(type="server_tool_use", name="web_search"),
                SimpleNamespace(type="web_search_tool_result"), SimpleNamespace(type="text", text=text)]
-    return SimpleNamespace(stop_reason=stop, content=content, usage=usage, model="model-the-api-reports")
+    return SimpleNamespace(stop_reason=stop, content=content, usage=usage, model="model-the-api-reports",
+                           container=SimpleNamespace(id=container) if container else None)
 
 
 def searcher(*responses):
@@ -53,32 +54,64 @@ def test_the_real_search_sends_only_the_query_and_uses_the_server_side_tool():
     assert request["tools"] == [{"type": "web_search_20260318", "name": "web_search", "max_uses": 3}]
     assert request["output_config"]["format"]["type"] == "json_schema"
     assert isinstance(request["system"], str) and "search query" in request["system"]  # fixed text, no business in it
-    assert s.last_usage == {"model": "model-the-api-reports", "input_tokens": 40, "output_tokens": 9}
+    assert "container" not in request
+    assert s.last_usage == {"model": "model-the-api-reports", "input_tokens": 40, "output_tokens": 9,
+                            "requests": [{"input_tokens": 40, "output_tokens": 9}]}
 
 
-def test_a_paused_search_is_resumed_with_the_answer_handed_back_unchanged():
-    paused = response("", stop="pause_turn", tokens=(30, 5))
+def test_a_paused_search_is_resumed_once_in_the_same_container():
+    paused = response("", stop="pause_turn", tokens=(30, 5), container="cont_1")
     s, sdk = searcher(paused, response('{"results": [{"source": "b.example", "says": "buka 08.00"}]}', tokens=(50, 7)))
     assert s.search("jam buka kantor pajak sabtu") == [{"source": "b.example", "says": "buka 08.00"}]
     assert len(sdk.requests) == 2
     assert sdk.requests[1]["messages"] == [{"role": "user", "content": "jam buka kantor pajak sabtu"},
                                            {"role": "assistant", "content": paused.content}]
+    assert sdk.requests[1]["container"] == "cont_1"  # the server goes on where it paused
     assert s.last_usage["input_tokens"] == 80 and s.last_usage["output_tokens"] == 12
+    assert s.last_usage["requests"] == [{"input_tokens": 30, "output_tokens": 5}, {"input_tokens": 50, "output_tokens": 7}]
 
 
-def test_a_search_that_never_finishes_or_fails_is_a_model_error():
-    s, sdk = searcher(*[response("", stop="pause_turn")] * 4)
+def test_one_search_is_at_most_two_requests_and_every_one_is_counted():
+    s, sdk = searcher(*[response("", stop="pause_turn", tokens=(30, 5))] * 4)
     with pytest.raises(ModelError, match="pause_turn"):
         s.search("q")
-    assert len(sdk.requests) == 4  # the first try and three resumes, then it gives up
-    s, _ = searcher(response("not json"))
+    assert len(sdk.requests) == 2  # the first try and one resume, then it gives up
+    assert len(s.last_usage["requests"]) == 2 and s.last_usage["input_tokens"] == 60  # recorded although it failed
+
+
+def test_a_search_that_fails_is_a_model_error_and_its_cost_is_still_known():
+    s, _ = searcher(response("not json", tokens=(40, 9)))
     with pytest.raises(ModelError, match="JSON"):
         s.search("q")
+    assert s.last_usage["requests"] == [{"input_tokens": 40, "output_tokens": 9}]
     s, _ = searcher(anthropic.APIConnectionError(request=None))
     with pytest.raises(ModelError, match="connection"):
         s.search("q")
+    assert s.last_usage == {"model": "test-search-model", "input_tokens": 0, "output_tokens": 0,
+                            "requests": [{"input_tokens": 0, "output_tokens": 0}]}  # the request was made
+    s, _ = searcher(response("", stop="pause_turn", tokens=(30, 5)), RuntimeError("boom"))
+    with pytest.raises(RuntimeError):
+        s.search("q")
+    assert [r["input_tokens"] for r in s.last_usage["requests"]] == [30, 0]
+    broken = AnthropicWebSearcher(Settings(), sdk=FakeSDK())
     with pytest.raises(ModelError, match="searcher"):
-        AnthropicWebSearcher(Settings(), sdk=FakeSDK()).search("q")
+        broken.search("q")
+    assert broken.last_usage is None  # nothing was sent
+
+
+def test_failed_search_requests_show_in_the_result_and_the_call_log(root):
+    from tests.conftest import ask, make_example
+
+    web, sdk = searcher(response("", stop="pause_turn", tokens=(30, 5)), response("", stop="pause_turn", tokens=(50, 7)))
+    j, client = make_example(root, [{"route": "researcher", "reason": ""},
+                                    {"search_query": "kurs dolar ke rupiah hari ini", "refuse_reason": None}], searcher=web)
+    res = j.handle(ask("@Jarvis cariin kurs dolar"))
+    bs = j.store.for_business("example-toko")
+    assert res.status == "error" and len(sdk.requests) == 2
+    assert res.model_calls == 4 and (res.input_tokens, res.output_tokens) == (80, 12)  # 2 model calls + 2 search requests
+    assert [(c["role"], c["input_tokens"]) for c in bs.model_calls()] == [
+        ("router", 0), ("researcher_query", 0), ("searcher", 30), ("searcher", 50)]
+    assert [n["kind"] for n in bs.attention()] == ["model_error"]
 
 
 def test_tidy_keeps_few_short_well_formed_results():

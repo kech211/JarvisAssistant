@@ -12,6 +12,7 @@ from typing import Any
 from jarvis.settings import Settings
 from jarvis.types import ModelError, ModelReply
 
+NO_KEY = "the API key is missing or was refused: set ANTHROPIC_API_KEY in the environment"
 DEFAULT_MAX_TOKENS = 8000  # these models think before answering; leave room for that
 
 
@@ -22,8 +23,14 @@ def create_message(client: Any, **request: Any) -> Any:
 
     try:
         return client.messages.create(**request)
+    except TypeError as err:
+        # With no key at all the SDK raises a bare TypeError ("Could not
+        # resolve authentication method"). Any other TypeError is a real bug.
+        if "authentication method" not in str(err):
+            raise
+        raise ModelError(NO_KEY) from err
     except anthropic.AuthenticationError as err:
-        raise ModelError("the API key was refused: set ANTHROPIC_API_KEY in the environment") from err
+        raise ModelError(NO_KEY) from err
     except anthropic.RateLimitError as err:
         raise ModelError("rate limit reached even after the SDK's retries") from err
     except anthropic.BadRequestError as err:

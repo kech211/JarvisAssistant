@@ -153,9 +153,36 @@ class BusinessStore:
         self._run("UPDATE messages SET handled_note=? WHERE business=? AND group_id=? AND message_id=?",
                   (f"{old}; {note}" if old else note, self._business, group_id, message_id))
 
+    def latest_message_at(self) -> str | None:
+        """When the newest message of this business arrived (any group), as
+        the stored UTC text, or None when there is none. Jarvis's own
+        messages are not counted: this says when a person last wrote."""
+        row = self._rows("SELECT MAX(sent_at) AS at FROM messages WHERE business=? AND"
+                         " (sender IS NULL OR sender<>'Jarvis')", (self._business,))[0]
+        return row["at"]
+
+    def waiting_before(self, group_id: str, message_id: str, since: datetime | None = None) -> list[dict[str, Any]]:
+        """The earlier bubbles of a burst: messages of this group that
+        arrived before `message_id` and after the last decided message, and
+        were stored without being decided. Only messages of known members
+        (not Jarvis, not an outsider), and only those sent at or after `since`."""
+        sql = ("SELECT * FROM messages WHERE business=? AND group_id=? AND decided=0"
+               " AND sender IS NOT NULL AND sender<>'Jarvis'"
+               " AND id < (SELECT id FROM messages WHERE business=? AND group_id=? AND message_id=?)"
+               " AND id > COALESCE((SELECT MAX(id) FROM messages WHERE business=? AND group_id=? AND decided=1), 0)")
+        args: list[Any] = [self._business, group_id] * 3
+        args.insert(4, message_id)
+        if since is not None:
+            sql, args = sql + " AND sent_at>=?", args + [_utc(since)]
+        return self._rows(sql + " ORDER BY id", args)
+
     def mark_decided(self, group_id: str, message_id: str) -> None:
-        self._run("UPDATE messages SET decided=1 WHERE business=? AND group_id=? AND message_id=?",
-                  (self._business, group_id, message_id))
+        """This message is dealt with, and so is everything that arrived in
+        the group before it (the earlier bubbles of its burst): none of them
+        is decided again when it is delivered a second time."""
+        self._run("UPDATE messages SET decided=1 WHERE business=? AND group_id=? AND decided=0 AND id <="
+                  " (SELECT id FROM messages WHERE business=? AND group_id=? AND message_id=?)",
+                  (self._business, group_id, self._business, group_id, message_id))
 
     # --- tasks ---------------------------------------------------------
     def tasks(self, status: str | list[str] | None = None) -> list[Task]:
@@ -245,6 +272,12 @@ class BusinessStore:
         """Something Jarvis could not do. The owner's page will list these."""
         self._run("INSERT INTO attention (business, at, kind, detail, message_id) VALUES (?,?,?,?,?)",
                   (self._business, at, kind, detail, message_id))
+
+    def has_attention(self, kind: str, detail: str) -> bool:
+        """Is this very note already on the list? (For notes that would
+        otherwise be written again on every message.)"""
+        return bool(self._rows("SELECT 1 FROM attention WHERE business=? AND kind=? AND detail=? LIMIT 1",
+                               (self._business, kind, detail)))
 
     def attention(self) -> list[dict[str, Any]]:
         return self._rows("SELECT * FROM attention WHERE business=? ORDER BY id", (self._business,))

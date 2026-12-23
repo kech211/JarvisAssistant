@@ -103,6 +103,9 @@ class Registry:
         """
         root = Path(root)
         folder = Path(businesses_dir) if businesses_dir else root / "businesses"
+        if not folder.is_dir():
+            raise RegistryError(f"business folder not found: {folder} (check the --businesses option and the "
+                                "JARVIS_BUSINESSES_DIR environment variable)")
         overlay = _read_overlay(root)
         found = []
         for path in sorted(folder.glob("*/business.json")):

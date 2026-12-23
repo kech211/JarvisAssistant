@@ -59,6 +59,8 @@ def write_business(root: Path, data: dict, secret: str) -> None:
     (folder / "business.json").write_text(json.dumps(data), encoding="utf-8")
     (folder / "persona.md").write_text(f"Voice of {data['name']}.", encoding="utf-8")
     (folder / "knowledge" / "rules.md").write_text(f"# Rules\n{secret}\n", encoding="utf-8")
+    # The Assistant is only shown the people document, so the secret sits there too.
+    (folder / "knowledge" / "people.md").write_text(f"# People\n{secret}\n", encoding="utf-8")
 
 
 ALPHA = _business("alpha", "Alpha", "sim:alpha-group", [

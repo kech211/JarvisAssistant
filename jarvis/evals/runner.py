@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from jarvis import locations
+from jarvis.context import RegistryError
 from jarvis.evals import adapter, grader, report
 from jarvis.types import MissingReply, ModelClient, ModelReply, Result
 
@@ -352,6 +353,19 @@ def run_cases(
     return records
 
 
+def new_run_folder(parent: Path, now: datetime) -> Path:
+    """A fresh folder named after the time. Two runs started in the same
+    second get "-2", "-3", ... so neither overwrites the other's report."""
+    stamp, number = now.strftime("%Y%m%d-%H%M%S"), 1
+    while True:
+        folder = parent / (stamp if number == 1 else f"{stamp}-{number}")
+        try:
+            folder.mkdir(parents=True)  # fails when it exists: whoever makes it first owns it
+            return folder
+        except FileExistsError:
+            number += 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m jarvis.evals", description="Run Jarvis's understanding test.")
     parser.add_argument("--cases", default=str(locations.cases_file(adapter.REPO_ROOT)), help="the test file")
@@ -373,7 +387,16 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     cases = load_cases(Path(args.cases))
     business_key = cases[0].get("business_key", "") if cases else ""
-    enabled = adapter.enabled_handlers(business_key, args.businesses or None)
+    try:
+        enabled = adapter.enabled_handlers(business_key, args.businesses or None)
+    except RegistryError as problem:  # for example a mistyped folder
+        print(f"Could not load the businesses: {problem}", file=sys.stderr)
+        return 2
+    if enabled is None and not business_key:
+        print("The test file names no business (no 'business_key'), and there is not exactly one business folder "
+              "to pick. Add \"business_key\" to the file, or point --businesses at a folder with one business.",
+              file=sys.stderr)
+        return 2
     if enabled is None:
         # Real business folders are private and may not be in this copy of the code.
         print(f"The test file is written for the business '{business_key}', and no such business folder was found. "
@@ -389,7 +412,7 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, ImportError) as exc:
         print(f"Could not set up the model: {exc}", file=sys.stderr)
         return 2
-    out = Path(args.out) if args.out else Path("evals/runs") / datetime.now().strftime("%Y%m%d-%H%M%S")
+    out = Path(args.out) if args.out else new_run_folder(Path("evals/runs"), datetime.now())
 
     records = run_cases(cases, model, handlers=handlers, only=only, judge=args.judge,
                         make_jarvis=adapter.make_jarvis_from(args.businesses or None),

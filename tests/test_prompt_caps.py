@@ -107,8 +107,8 @@ def test_prompts_for_an_ordinary_chat_are_byte_for_byte_unchanged(root):
     j.store_only(m("a2", "sim:tia", "ini nota nya", 1, kind="photo", image_shows="nota toko bangunan"))
     j.handle(m("a9", "sim:yoga", "ak belikan nanti", 5))
     assert _hashes(client.calls) == {
-        "router": "363e7b72b070c48762671de27a43884a2324a55638284e487d0d426b3b5f5897",
-        "assistant": "446db836794221adb254669d213143d7509a8900506b83eb413f0dadcb60945a",
+        "router": "414a3c24bc7154c3227bdc16582b411bebb174fa5cb3e1bb7d5915cbcb7789e2",
+        "assistant": "d941075609f3d8f6b9392fb0cc649cad04b3a7bd24ecddc7c252cbee96d4a177",
     }
 
 
@@ -123,8 +123,8 @@ def test_prompts_for_one_example_eval_case_are_byte_for_byte_unchanged():
     client = ScriptedClient(_brain)
     adapter.play_case(case, client, _repo_jarvis)
     assert _hashes(client.calls) == {
-        "router": "a88bf9f4fa3474c434507e6ab55323ea8694243745747356c411964ceb0ff449",
-        "assistant": "1d041220abb977d4cc6c09b6e050a7841f0d4ac2ca2096a77898589e670ebbdd",
+        "router": "d09804d473e92504c23afb0a29ed1a6bd9b04c59820aa340043bc8dafe0dbc4d",
+        "assistant": "22bcb71b99ab0466c85afff333c904064be641a78697c9e0bb8b6905b37bc241",
     }
 
 

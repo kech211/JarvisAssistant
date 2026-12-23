@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from jarvis import locations
+from jarvis.context import RegistryError
 from jarvis.models import ReplayClient, ScriptedClient
 from jarvis.pipeline import Jarvis
 from jarvis.settings import load_settings
@@ -195,7 +196,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     root = Path(args.root)
-    j = build(root, args.db or root / "data" / "jarvis.db", args.model, args.businesses)
+    try:
+        j = build(root, args.db or root / "data" / "jarvis.db", args.model, args.businesses)
+    except RegistryError as problem:  # a wrong folder or a broken business.json: one clear line, no traceback
+        raise SystemExit(f"Could not load the businesses: {problem}") from None
     if not (args.script or args.interactive or args.tasks):
         parser.print_help()
         return 0

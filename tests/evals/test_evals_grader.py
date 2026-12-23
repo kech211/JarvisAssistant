@@ -303,9 +303,9 @@ def test_handler_quiet_means_null_and_sop_expert_matches(case_by_id, helpers):
 # ------------------------------------------------------------ loose matching
 
 def test_loose_name_matching():
-    assert names_match("Mata bor besi 3mm", "mata bor besi 3 mm")
-    assert names_match("Mata PH2", "mata ph-2")
-    assert names_match("Lem epoxy", "Lem Epoxy 2 komponen")
+    assert names_match("Sekrup gipsum 6mm", "sekrup gipsum 6 mm")
+    assert names_match("Kuas K3", "kuas k-3")
+    assert names_match("Selotip kertas", "Selotip Kertas 2 inci")
     assert not names_match("Dempul Sand", "Dempul Stone")
     assert not names_match("Amplas 240", "Masking tape")
     assert not names_match("", "")
@@ -331,7 +331,7 @@ def test_names_of_different_items_do_not_match(a, b):
 
 
 def test_a_shorter_name_matches_its_longer_form_both_ways():
-    assert names_match("lem epoxy 2 komponen", "Lem epoxy") and names_match("Paku", "paku 7cm")
+    assert names_match("selotip kertas 2 inci", "Selotip kertas") and names_match("Paku", "paku 7cm")
     assert names_match("Cat putih 5 kg", "cat  PUTIH 5kg")
 
 

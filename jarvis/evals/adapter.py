@@ -122,13 +122,38 @@ def default_make_jarvis(model: ModelClient) -> Any:
 def enabled_handlers(business_key: str, businesses_dir: Path | str | None = None) -> list[str] | None:
     """The specialists switched on for a business, or None when no loaded
     business folder has that key (private folders may be missing from a copy
-    of the code)."""
+    of the code). A case file that names no business ("") means the only
+    business there is; with several loaded that is None too."""
     from jarvis import locations
     from jarvis.context import Registry
 
-    registry = Registry.load(REPO_ROOT, businesses_dir or locations.businesses_dir(REPO_ROOT))
-    found = next((b for b in registry.all() if b.key == business_key), None)
-    return list(dict.fromkeys(found.specialists)) if found else None
+    businesses = Registry.load(REPO_ROOT, businesses_dir or locations.businesses_dir(REPO_ROOT)).all()
+    if business_key:
+        businesses = [b for b in businesses if b.key == business_key]
+    return list(dict.fromkeys(businesses[0].specialists)) if len(businesses) == 1 else None
+
+
+def check_senders(case: dict[str, Any], business: Any) -> None:
+    """Every history line must come from a member or from Jarvis. A typo in
+    a name would otherwise arrive as an unknown sender and quietly change
+    what the case tests. (The last line may be from a stranger: that is
+    reported as "Jarvis did not get to decide".)"""
+    jarvis_names = {n.lower() for n in business.jarvis_names}
+    for entry in case["chat"][:-1]:
+        name = str(entry.get("from") or "")
+        if name.lower() not in jarvis_names and business.find_member(name) is None:
+            raise ValueError(f"chat line from '{name}', who is not on the roster of '{business.key}' "
+                             "(a typo in the case file?)")
+
+
+def mark_answered_history(store: Any, messages: list[IncomingMessage], business: Any) -> None:
+    """History up to Jarvis's last own line counts as decided, as it would be
+    in live use: Jarvis answered there, so those messages were handled.
+    What comes after it is still open and forms one burst with the trigger
+    (see DESIGN.md, "Bursts")."""
+    spoke = [n for n, m in enumerate(messages[:-1]) if m.sender_id in business.jarvis_ids]
+    if spoke:
+        store.mark_decided(messages[0].group_id, messages[spoke[-1]].message_id)
 
 
 def play_case(
@@ -143,8 +168,10 @@ def play_case(
     # No network in a test: the "web" answers with what the case file says.
     jarvis.searcher = FixedSearcher(case.get("web_results") or [])
     business = business_for(jarvis, case)
+    check_senders(case, business)
     seed_tasks(jarvis, case, business.key)
     messages = case_to_messages(case, business)
     for message in messages[:-1]:
         jarvis.store_only(message)
+    mark_answered_history(jarvis.store.for_business(business.key), messages, business)
     return jarvis.handle(messages[-1])

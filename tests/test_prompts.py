@@ -71,8 +71,9 @@ def test_system_part_is_stable_and_has_persona_people_and_knowledge(root):
     s1, u1 = toko_prompt(root)
     s2, u2 = toko_prompt(root, trigger_kw={"forwarded": True})
     assert s1 == s2 and u1 != u2
-    for needle in ("Hadi", "Pak", "Tia", "kak tia", "Yoga", "yog", "Demo Toko Cat", "Cat Contoh", "Dempul", "aku"):
+    for needle in ("Hadi", "Pak", "Tia", "kak tia", "Yoga", "yog", "Demo Toko Cat", '<document name="people.md">', "aku"):
         assert needle in s1
+    assert "Dempul" not in s1 and "rules.md" not in s1  # the Assistant gets the people document only
     assert "2027" not in s1 and "T1" not in s1.replace("T12", "")  # nothing that changes lives in the system part
 
 
@@ -122,7 +123,8 @@ def test_router_prompt_is_short_and_lists_routes(root):
     assert len(call["system"]) < 6000
 
 
-PROMPTS = ("router", "assistant", "sop_expert", "researcher_query", "researcher_answer")
+PROMPTS = ("router", "router_mentioned", "assistant", "sop_expert", "researcher_query", "researcher_answer")
+PARTS = ("task_actions", "shared_rules")
 
 
 def _prompt_texts():
@@ -130,7 +132,7 @@ def _prompt_texts():
 
 
 def test_every_prompt_file_is_known_to_these_tests():
-    assert set(_prompt_texts()) == {f"{name}.md" for name in PROMPTS} | {"task_actions.md"}
+    assert set(_prompt_texts()) == {f"{name}.md" for name in PROMPTS + PARTS}
 
 
 def test_prompt_files_do_not_shout():
@@ -160,7 +162,7 @@ def test_prompt_files_name_no_business():
     """The prompt files are shared by every business, so nothing of one business may sit in them.
     Checked for the example business, for the private business folders when they are there, and
     for the pretend bakery. (The pretend paint shop is left out: the prompt examples use the same
-    invented people.)"""
+    invented people in their own chats.)"""
     folders = [REPO / "businesses"] + [f for f in [REPO / "private" / "businesses"] if f.is_dir()]
     for name, text in _prompt_texts().items():
         for word in _private_words(folders) | {"bakery", "Rina", "Budi", "Demo Toko Cat", "Cat Contoh"}:
@@ -180,3 +182,56 @@ def test_a_business_folder_holds_no_names_of_another_business():
             others = _private_words([folder]) - {b.name, *(m.name for m in b.members)}
             for word in others:
                 assert word not in text, (b.key, word)
+
+
+# --- the router's two prompts -----------------------------------------------------
+def _router_system(root, specialists, mentioned):
+    import json, shutil
+    shutil.copytree(FIXTURES / "demo-toko", root / "one" / "demo-toko")
+    path = root / "one" / "demo-toko" / "business.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["specialists"] = specialists
+    path.write_text(json.dumps(data), encoding="utf-8")
+    j, client = make(root, [{"route": specialists[0], "reason": ""}, {**reply(kind="answer", text="ok"), "knowledge_gap": None}],
+                     businesses_dir=root / "one")
+    j.handle(msg("@Jarvis halo" if mentioned else "halo", sender="sim:hadi", group=TOKO_GROUP, mentions_jarvis=mentioned))
+    assert client.calls[0]["role"] == "router"
+    return client.calls[0]["system"], client.calls[0]["schema"]["properties"]["route"]["enum"]
+
+
+def test_the_router_prompt_for_someone_waiting_never_offers_quiet(root):
+    system, routes = _router_system(root, ["assistant", "sop_expert", "researcher"], mentioned=True)
+    assert routes == ["assistant", "sop_expert", "researcher"]
+    assert "quiet" not in system.lower() and "is waiting for an answer" in system
+    assert all(f"- {name}: " in system for name in routes)
+
+
+def test_the_router_prompt_names_no_specialist_the_business_does_not_have(root):
+    system, routes = _router_system(root, ["sop_expert", "researcher"], mentioned=True)
+    assert routes == ["sop_expert", "researcher"] and "assistant" not in system.lower()
+    assert "{{" not in system
+
+
+def test_the_router_prompt_for_unaddressed_chat_offers_quiet_and_only_the_listed_names(root):
+    system, routes = _router_system(root, ["assistant", "sop_expert"], mentioned=False)
+    assert routes == ["quiet", "assistant"] and "- quiet: " in system and "- assistant: " in system
+    assert "sop_expert" not in system
+    template = (REPO / "prompts" / "router.md").read_text(encoding="utf-8")
+    assert "assistant" not in template.lower()  # the name only ever comes from the list of routes
+
+
+def test_every_task_saving_prompt_takes_the_shared_rules_from_the_one_parts_file():
+    texts = _prompt_texts()
+    shared = texts["shared_rules.md"]
+    for rule in ("handled_note", "Customer details stay in the chat", "sebelum", "AI assistant"):
+        assert rule in shared
+    reg = Registry.load(REPO, FIXTURES)
+    b = reg.get("demo-toko")
+    for name in ("assistant", "sop_expert", "researcher_answer"):
+        assert "{{shared_rules}}" in texts[f"{name}.md"] and "{{task_actions}}" in texts[f"{name}.md"]
+        assert "handled_note" not in texts[f"{name}.md"] and "AI assistant" not in texts[f"{name}.md"]  # used, not copied
+        assert shared.strip() in prompt_parts.system_prompt(REPO, name, b, Knowledge(b))
+
+
+def test_the_researcher_example_does_not_claim_a_price_list_exists():
+    assert "daftar harga" not in _prompt_texts()["researcher_answer.md"]

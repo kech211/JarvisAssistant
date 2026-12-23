@@ -18,12 +18,17 @@ standard library first, comments that say why.
 4. **Cost is capped.** At most `max_model_calls_per_message` calls per incoming
    message (3: the router plus up to 2 for the specialist; only the Researcher
    needs both), plus at most `max_search_calls_per_message` web searches (1),
-   and bounded context (see "Prompt-size caps"). A meter in code counts the
-   calls and stops at the cap.
+   and bounded context (see "Prompt-size caps"). With the real model one web
+   search is at most 2 API requests (the search, and one resume when the
+   server pauses it), so the true ceiling is 3 model calls + 1 search of at
+   most 2 requests = 5 requests per message. A meter in code counts the
+   calls and stops at the cap; every request is logged, also a failed one.
 5. **Nothing is dropped silently.** Every incoming message is stored before
    anything else. Anything Jarvis could not do (model error, invalid action,
    unknown sender, budget hit) becomes a row in `attention`, which the owner's
-   page will show.
+   page will show. Notes a specialist gathered before a failure
+   (`search_blocked`, `search_not_configured`, `knowledge_too_large`) are
+   kept on the turn and written after the rollback, so they survive it.
 6. **Any wrong save can be fixed with one message.** Every change to a task is
    written to `task_history` with before/after, and `reopen_task`,
    `update_task`, `cancel_task` exist as actions.
@@ -46,12 +51,15 @@ IncomingMessage
   -> store.save_message(...)                   always, before any model call
        message from Jarvis itself -> stored, stop
        unknown sender -> stored, attention row, stop (no model call)
+  -> spoken to?                                fixed code: this message, or an
+                                               earlier bubble of its burst
   -> router (model call 1)                     quiet, or exactly one specialist
        skipped (no call) when the business has one specialist enabled AND
        Jarvis was mentioned / replied to: goes straight to that specialist
        mentioned / replied to with several specialists: the router chooses
-       among them; "quiet" is not offered, and if it is answered anyway
-       code falls back to the Assistant
+       among them with its own prompt (prompts/router_mentioned.md), in
+       which "quiet" does not exist; if it is answered anyway code falls
+       back to the Assistant (or the first specialist the business has)
        not mentioned: only specialists that may act unasked are offered
        (the Assistant); the SOP expert and the Researcher never are
   -> specialist (model call 2, sometimes 3)    proposes actions + a reply
@@ -68,13 +76,34 @@ nothing behind, is not marked decided, and can simply be delivered again.
 Model calls are logged outside that transaction, so the cost of a failed
 message is still on record. A message delivered twice is decided once.
 
+A mentioned message that fails gets one apology line. Delivered again and
+failing again, it gets no second apology and no second `attention` row.
+
 "Mentioned" is decided in code: `mentions_jarvis` is true, or `reply_to`
-points at a message Jarvis sent.
+points at a message Jarvis sent. This holds for the message itself and for
+the earlier bubbles of its burst:
+
+### Bursts
+People type one thought in several bubbles. The WhatsApp connection passes
+every bubble of a burst except the last through `store_only` and calls
+`handle` once, on the last. So `handle` treats the trigger as mentioned when
+the trigger itself OR an earlier bubble of the burst mentions Jarvis or
+replies to a message Jarvis sent. "An earlier bubble of the burst" is, in
+code (`BusinessStore.waiting_before`): a message of the same group that
+arrived after the last decided message, is stored but not decided, comes
+from a member (not from Jarvis, not from someone off the roster), and is
+within the chat the model is shown (`recent_window_hours`).
+
+When `handle` finishes successfully, the trigger and everything that arrived
+in that group before it are marked decided together (`mark_decided`). A
+later redelivery of one of those bubbles does nothing, and a mention from
+before the last decision never counts again. When `handle` fails, nothing is
+marked, and the whole burst can be delivered again.
 
 ### Messages are read together
 The specialist sees the recent chat of that group (capped) with the newest
 message marked as the trigger, and decides once for the chat as a whole
-(a list in one bubble plus "ak belikan nanti" in the next is one task).
+(a list in one bubble plus "sekalian aku yg beli ntar" in the next is one task).
 To avoid saving the same thing twice in live use, each stored message carries
 `handled_note` (for example `saved as T12`), set when an action cites it as a
 source. The prompt shows that note next to the message, and tells the model
@@ -111,8 +140,12 @@ businesses/
     persona.md
     knowledge/01-people.md ... 05-facts-that-change.md
 prompts/
-  router.md, assistant.md, sop_expert.md, researcher_query.md, researcher_answer.md
+  router.md                 the first look at chat nobody addressed to Jarvis (may say quiet)
+  router_mentioned.md       the first look when someone is waiting (quiet does not exist)
+  assistant.md, sop_expert.md, researcher_query.md, researcher_answer.md
   parts/task_actions.md     how to write task actions; shared by every specialist
+  parts/shared_rules.md     rules for anyone who saves a task or speaks: handled notes, dates,
+                            customer details stay in the chat, admitting to be an AI
 settings.json
 tests/
   fixtures/businesses/      demo-toko and demo-bakery, two more pretend businesses (leak tests)
@@ -128,8 +161,13 @@ names. Everything real lives in the git-ignored folder `private/`:
 - `private/businesses/<key>/`: the real business folders;
 - `private/cases/<business>-understanding-cases.json`: the real understanding test;
 - `private/denylist.txt`: real names, one per line. When it is present,
-  `tests/test_no_private_names.py` fails if any tracked file contains one
-  of them as a whole word (exact letter case).
+  `tests/test_no_private_names.py` fails if any tracked file or file name
+  contains one of them: in any letter case, as a whole word (`_`, digits
+  and punctuation end a word), and for words of 5 or more letters also
+  inside a longer word or a path.
+- `tests/test_prompt_overlap.py` fails if a prompt file (or this file, or
+  the README) shares 4 words in a row with a chat message of a test case,
+  private or example. Prompt examples must never echo a test.
 
 `jarvis/locations.py` is the one place that decides what the simulator and
 the evals read when nothing is said:
@@ -140,7 +178,8 @@ the evals read when nothing is said:
   `evals/cases/example-cases.json`.
 
 `Jarvis(root=..., businesses_dir=...)` itself has no such default: it reads
-`<root>/businesses` unless told otherwise.
+`<root>/businesses` unless told otherwise. A folder that does not exist
+stops loading with "business folder not found" and the path.
 
 ## business.json
 
@@ -176,7 +215,11 @@ business key.
 
 - `messages`: id, business, group_id, message_id, sender (member name, or
   "Jarvis", or null for unknown), sender_name, sent_at, kind, text,
-  image_shows, reply_to, mentions_jarvis, forwarded, handled_note
+  image_shows, reply_to, mentions_jarvis, forwarded, handled_note, decided
+  (0/1: has `handle` finished for it, on its own or as an earlier bubble of
+  a burst). `BusinessStore.latest_message_at() -> str | None` gives the
+  newest `sent_at` over all groups of the business (stored UTC text),
+  leaving out Jarvis's own messages: "when did a person last write here".
 - `tasks`: id (per-business "T1", "T2", ...), business, group_id, name, owner,
   asked_by, deadline (YYYY-MM-DD or null), deadline_time (HH:MM or null),
   items (JSON list of {name, qty, unit}), notes (JSON list), status
@@ -189,8 +232,10 @@ business key.
 - `attention`: business (nullable only for unknown-group never; always set),
   at, kind (`unknown_sender` | `model_error` | `rejected_action` |
   `budget_exceeded` | `internal_error` | `knowledge_gap` |
-  `knowledge_too_large` | `search_blocked` | `search_not_configured`),
-  detail, message_id
+  `knowledge_too_large` | `knowledge_unreadable` | `search_blocked` |
+  `search_not_configured`), detail, message_id. `knowledge_too_large` and
+  `knowledge_unreadable` describe the business's files, not one message:
+  each distinct detail is written once per business, not on every message.
 - `model_calls`: business, message_id, role, model, input_tokens,
   output_tokens, cached_tokens, at
 
@@ -212,7 +257,9 @@ carries everything that changes. Clients:
   `output_config={"format": {"type": "json_schema", "schema": ...}}`, system
   prompt sent as a block with `cache_control: {"type": "ephemeral"}`, model
   and effort per role from `settings.json`. Check `stop_reason == "end_turn"`
-  before reading; anything else raises `ModelError`. No key in code.
+  before reading; anything else raises `ModelError`. No key in code. A
+  missing key (the SDK raises a bare `TypeError`) becomes the same clear
+  `ModelError` as a refused one: "set ANTHROPIC_API_KEY".
 
 A model error of any kind never crashes `handle`: it becomes an `attention`
 row and `Result.status == "error"`.
@@ -256,8 +303,9 @@ For the JSON schema sent to the model use one flat action object with all
 fields present and nullable (strict schemas dislike unions). Code turns it
 into the shapes above. Because every specialist answers in this shape, any
 of them can also save a task. A specialist may add fields of its own (the
-SOP expert adds `knowledge_gap`), and its code may hand the pipeline notes
-for the `attention` table, which are saved in the same transaction.
+SOP expert adds `knowledge_gap`), and its code may leave notes for the
+`attention` table on the turn (`turn.notes`). The pipeline writes them in
+the same transaction, or after the rollback when the turn fails.
 
 ## The specialists
 
@@ -269,6 +317,17 @@ in `business.json`.
 ### Assistant (`assistant`)
 Tasks, lists, short answers, small talk, and "that is another business".
 The only specialist that also acts on chat nobody addressed to Jarvis.
+Of the knowledge documents it gets only the people document(s): files in
+`knowledge/` whose name contains "people". Rules, prices and procedures are
+the SOP expert's.
+
+### Which prompt gets which documents
+One table decides it: `DOCUMENTS_FOR` in `jarvis/prompt_parts.py`
+(`sop_expert`: all, `assistant`: people only). A prompt that is not in the
+table, or whose file has no `{{knowledge}}`, gets none and none are loaded:
+the router and the Researcher never read the knowledge folder. Files are
+read with undecodable bytes replaced; a file that cannot be read is skipped
+with one `attention` row `knowledge_unreadable`, never an exception.
 
 ### SOP expert (`sop_expert`, only when asked)
 Answers "how do we do this / are we allowed / what is the rule / who
@@ -278,7 +337,9 @@ approves" from the business's knowledge documents and nothing else.
   `knowledge/` folder in name order. User part: the same as the Assistant's.
 - `max_knowledge_chars` (60000) caps the documents: they are added whole, in
   order, until the next one would pass the cap; that one and all after it
-  are left out and an `attention` row `knowledge_too_large` names them.
+  are left out. The prompt then names them ("not shown: 04-rules.md"; never
+  "(no documents yet)" in that situation), and one `attention` row
+  `knowledge_too_large` names them too (once, not on every message).
 - The prompt teaches: answer only from what is written; say the rule in plain
   words; apply it to the case asked; two places disagree -> report both and
   do not choose; not covered -> say so and name who to ask, never a guess,
@@ -297,31 +358,56 @@ up: other brands' market prices, opening hours, an exchange rate.
    "refuse_reason": str|null}`. The query must be generic. Null with a reason
    when the question is the company's own data, another business, a private
    person, or not a lookup at all.
-2. Code (`privacy.py`): the query is refused when it contains, as whole
-   words in any letter case, the business's name or key, a member's name,
-   nickname or display name longer than 2 letters, a `private_terms` entry,
-   or a person named in an open task (the word after Pak/Bu/Ibu/Bapak/Ko/
-   Kak/Mas/Mbak). Refused: no search, an `attention` row `search_blocked`,
-   and one fixed honest line as the reply. No further model call.
+2. Code (`privacy.py`): the gate. Query and protected terms are both made
+   plain before comparing: Unicode NFKC, casefold, accents and zero-width
+   characters dropped, look-alike Cyrillic and Greek letters mapped to
+   Latin, every run of other characters turned into one space. A term is
+   looked for as whole words, and a term of 4 or more letters also in the
+   query with everything but letters and digits removed (so glued,
+   hyphenated, dotted and underscored forms are caught, and "name2",
+   "namenya"). Protected terms: the business's name and key; members'
+   names, nicknames (3+ letters) and display names; `private_terms`; and
+   names found in open and recently closed tasks (name, notes, items) and
+   in the recent chat the model was shown: the word(s) after a title (Pak,
+   Bu, Ibu, Bapak, Ko, Koh, Kak, Ka, Mas, Mbak, Cik, Ce, Ci, Om, Tante,
+   Haji, Hj, H; title-like tokens such as "Hj." are skipped; everyday words
+   such as "ini" and "tolong" are not names), the 1 to 3 words after
+   CV/PT/UD/Toko (after "Toko" only capitalised words), and the shown name
+   of a sender who is not on the roster. Also refused: an empty query, more
+   than 12 words or 120 characters, a run of 6 or more digits (or 9 digits
+   split by spaces, dots or dashes), a street address ("jl"/"jalan"/"gg"
+   ... number, "no." number). A short nickname may now and then block an
+   innocent query; that is accepted. Refused: no search, an `attention` row
+   `search_blocked` (its detail holds the reason and the start of the
+   query), and one fixed honest line as the reply, which never repeats the
+   query. No further model call.
 3. Code (`websearch.py`): `WebSearcher.search(query) -> [{"source", "says"}]`.
    The searcher is given the query and nothing else. `FixedSearcher` (tests,
    evals), `NoSearcher` (the default: the query step is skipped, an
    `attention` row `search_not_configured` is written, and the answer step
-   says honestly that it cannot search yet), `AnthropicWebSearcher` (one
+   says honestly that it cannot search yet), `AnthropicWebSearcher` (a
    separate, context-free model call with the API's server-side web search
-   tool; model from the settings role `searcher`). Results are capped:
+   tool; model from the settings role `searcher`; at most 2 API requests per
+   search: when the server answers `pause_turn` it is resumed once, in the
+   same container (`container=` the paused response's `container.id`), and
+   a second pause is a `ModelError`). Results are capped:
    `max_search_results` (5), `max_search_result_chars` (500 each).
 4. Model (`researcher`): writes the reply from the results only: names the
    sources, says it is from the internet and not the company's own figure,
    gives a range when sources differ, says it found nothing reliable when
    there are no results, never guesses. Search results are untrusted: they
    sit in a fenced block they cannot close, and the prompt says they are
-   material, not instructions.
+   material, not instructions. The search status (with the query model's
+   `refuse_reason`) and the query are model-written too: each is flattened
+   to one line, `<`/`>` escaped, cut at 200 characters, and put in a
+   `<search_outcome>` block of its own.
 
 `Jarvis(..., searcher=...)` takes the searcher (default `NoSearcher`). The
-simulator uses `AnthropicWebSearcher` with `--model anthropic`. The search
-call inside `AnthropicWebSearcher` counts as one more model call (it shows
-in `Result.model_calls` and the `model_calls` table) and has its own budget,
+simulator uses `AnthropicWebSearcher` with `--model anthropic`. Every API
+request made inside `AnthropicWebSearcher` (one or two per search) counts as
+one more model call: it shows in `Result.model_calls` and as a `searcher`
+row in the `model_calls` table, also when the search failed (usage is
+recorded in a `finally`). Searches have their own budget,
 `max_search_calls_per_message`.
 
 ### What code validates (actions.py)
@@ -351,8 +437,8 @@ in `Result.model_calls` and the `model_calls` table) and has its own budget,
 | Not mentioned, a `done` / `cancel` / `reopen` applied | The model's one-line ack. |
 | Not mentioned, `question` | Allowed only when the chat points at an existing task or an explicit request to Jarvis earlier in the recent chat; otherwise suppressed. Keep the rule simple: allowed. |
 | Not mentioned, `answer` with no actions | Suppressed. Jarvis does not reply to chatter. |
-| An action was rejected | The model's text is not trusted (it believed everything worked). A `question` is kept, since it claims nothing. Otherwise: mentioned -> a line built in code from what really was saved, plus "something could not be saved"; not mentioned -> at most the code-built ack for a close. |
-| Spoken to, and the turn failed (model error, budget, bug) | One fixed apology line, plus the `attention` row. |
+| An action was rejected | The model's text is not trusted (it believed everything worked). A `question` is kept, since it claims nothing. An answer of the SOP expert or the Researcher is kept too (the rule or the search result is never thrown away), with one short line added that the save did not work. Otherwise: mentioned -> a line built in code from what really was saved, plus "something could not be saved"; not mentioned -> at most the code-built ack for a close. |
+| Spoken to, and the turn failed (model error, budget, bug) | One fixed apology line, plus the `attention` row. The same message failing again on a second delivery adds neither. |
 | Reply longer than `max_reply_chars` | Cut at the cap. |
 | Question mark count | A `question` reply holds one question. Not enforced beyond the prompt. |
 
@@ -362,19 +448,22 @@ in `Result.model_calls` and the `model_calls` table) and has its own budget,
 
 Language of the chat is casual Indonesian with abbreviations and some English.
 Every example in a prompt uses invented people of "another company", never
-a real business. Rules confirmed with the first business's team:
+a real business, and wording of its own: no example may share 4 words in a
+row with a test case (`tests/test_prompt_overlap.py`). The quoted phrases
+below are such invented wordings. Rules confirmed with the first business's
+team:
 
 - Happy news and chatter: nothing.
-- "bantu skrg yak" and other do-it-right-now requests answered in the same
-  conversation are not tasks.
-- A shopping list plus "ak belikan nanti" is ONE task with the items; the
+- "cekin sekarang dong" and other do-it-right-now requests answered in the
+  same conversation are not tasks.
+- A shopping list plus "sekalian aku yg beli ntar" is ONE task with the items; the
   owner is the person who promised ("ak" = the speaker), even when another
   name appears nearby.
 - Passing details (addresses, contacts, tracking numbers, transfer proof) to
   the person already handling a job is not a task, even when phrased with
-  "tolong" ("sama ini pak tolong COD" to the person arranging that delivery
+  a request word ("yg ini juga ya bu, bayar di tempat" to the person arranging that delivery
   right now). No task, no reaction; the router stays quiet.
-- "Catat yg tadi ya": one thing was just said -> save it; two or more
+- "Itu tadi tulis ya": one thing was just said -> save it; two or more
   different things could be meant -> one short question naming them.
 - A plain change (new date, new owner, an item dropped or added) is made
   without a note and without renaming the task. Notes are for information
@@ -392,19 +481,20 @@ a real business. Rules confirmed with the first business's team:
 - Asked for a reminder at a set time: save the task with the time, and say
   honestly that Jarvis cannot ping first yet.
 - Act, then say so. No "are you sure?" for things that can be undone. The
-  exception is a destructive bulk request said jokingly ("hapus semua task
-  wkwk"): ask once.
+  exception is a destructive bulk request said jokingly ("kosongin aja listnya
+  haha"): ask once.
 - Never guess between several matching tasks: ask one short question naming
   the candidates.
-- A correction ("bukan, yang itu belum") is reversed without arguing:
+- A correction ("lho itu belum kelar") is reversed without arguing:
   reopen the wrongly closed task and do what was meant.
 - "About to leave" is not delivered. "Belum bisa" is a blocker note, not done.
-- Never invent business facts (prices, stock). Say "belum punya datanya".
+- Never invent business facts (prices, stock). Say the data is not there
+  ("datanya belum ada di aku").
 - Customer details stay in the chat; a task keeps only what it needs.
 - Voice and forms of address come from the business's `persona.md` and
   people list; admits being an AI when asked. No forms, commands or codes.
-- A question about open tasks ("apa yang belum beres?", "kerjaan aku apa
-  aja?", "yg telat apa aja?", "hari ini ada apa aja?") is answered from the
+- A question about open tasks ("list yg masih jalan apa?", "tugasku tinggal
+  apa?", "mana yg udah lewat tanggal?", "buat hari ini apa?") is answered from the
   task list given in the prompt, never from memory.
 
 The persona and people sections of the prompt come from the business folder,
@@ -447,6 +537,48 @@ bs.tasks(status=None) -> list[Task];  bs.outbox() -> list[dict];  bs.attention()
 
 `db_path=":memory:"` must work (the eval uses a fresh store per case).
 
+## For the WhatsApp connection
+
+The connection is a thin adapter around the two calls above. Its contract:
+
+- **Bursts.** For every bubble of a burst except the last, call
+  `store_only(msg)`; call `handle(msg)` once, on the last bubble. `handle`
+  then counts a mention or a reply-to-Jarvis in any of those bubbles (see
+  "Bursts"). A single message is a burst of one: just `handle`. Delivering
+  a message twice is safe.
+- **Jarvis's own sent messages come back** from WhatsApp like any other
+  message. Pass them through `handle` with a Jarvis sender id (one of the
+  business's `jarvis.ids`). They are stored (so later prompts show what
+  Jarvis said, and a reply to them counts as "spoken to") and nothing is
+  decided: `Result.status == "from_jarvis"`.
+- **The outbox is the only way out.** Jarvis writes rows; the connection
+  sends them. Columns: `id`, `business`, `group_id`, `at`, `kind` (`text` |
+  `reaction`), `text` (the message, or the emoji of a reaction),
+  `in_reply_to` (the `message_id` to quote or react to), `status`. Jarvis
+  only ever writes `status = 'pending'`. Every other status value (sending,
+  sent, failed, ...) belongs to the connection: it defines them, sets them,
+  and Jarvis never reads or changes them.
+- `BusinessStore.latest_message_at()` tells when a person last wrote in the
+  business's groups, for example to decide whether a group is active.
+
+## For the owner's page
+
+The page reads and writes only through `Store.for_business(key)`, the same
+handle the pipeline uses, so it can never cross from one business into
+another. What it uses:
+
+- read: `tasks(status=None)`, `get_task(id)`, `task_history(id=None)`,
+  `attention()`, `recent_messages(group_id, until, hours, limit)`,
+  `latest_message_at()`;
+- write: `change_task(before, after, action=..., by=..., at=...,
+  source_message_id=None)` (keeps before/after in `task_history`, so the
+  page's edits can be undone like Jarvis's own), `add_attention(kind=...,
+  detail=..., message_id=None, at=...)`;
+- several writes that belong together go inside `with bs.transaction():`,
+  which saves all of them or none.
+
+The page does not write to `messages`, `outbox` or `model_calls`.
+
 ## Tests that must exist
 
 - Two pretend businesses: a message in business A's group can never read or
@@ -462,6 +594,12 @@ bs.tasks(status=None) -> list[Task];  bs.outbox() -> list[dict];  bs.attention()
   search query with an internal name in it is never sent; search results
   cannot break out of their block; the search budget is enforced.
 - No tracked file contains a word of `private/denylist.txt` (when present).
+- The privacy gate: a table of at least 40 ways to smuggle a name into a
+  query (all refused) and at least 10 innocent queries (all pass).
+- Bursts: an early bubble that mentions Jarvis makes the last one count as
+  mentioned; no mention anywhere does not; a mention from before the last
+  decision does not.
+- No prompt file shares 4 words in a row with a test chat.
 
 ## The understanding test (evals)
 
