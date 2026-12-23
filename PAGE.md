@@ -114,6 +114,14 @@ account"). It can only open Sheets that were shared with it.
 Set the Sheet's language and region to Indonesia (File, Settings), so a
 typed "31/1" is read as 31 January and not as a month and day swapped.
 
+On a server that is set up through environment variables only (no terminal,
+no files), paste the whole contents of the key file into
+`JARVIS_SHEET_KEY_JSON` instead of naming a file. `JARVIS_SHEET_ID` may be
+the Sheet's whole web address.
+
+Before real tasks go in: in the Sheet's Share box set "General access" to
+**Restricted**, with only the owner and the service account as editors.
+
 **The key file is a secret.** Never paste it into a chat, never commit it.
 Anyone holding it can read and change the Sheet. If it leaks, delete the key
 in Google Cloud Console and make a new one.

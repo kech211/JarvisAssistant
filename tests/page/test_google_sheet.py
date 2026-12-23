@@ -100,5 +100,26 @@ def test_missing_settings_are_said_plainly(monkeypatch):
     monkeypatch.delenv("JARVIS_SHEET_KEY_FILE", raising=False)
     with pytest.raises(SheetError, match="JARVIS_SHEET_ID"):
         GoogleSheet()
+    monkeypatch.delenv("JARVIS_SHEET_KEY_JSON", raising=False)
     with pytest.raises(SheetError, match="JARVIS_SHEET_KEY_FILE"):
         GoogleSheet("sheet-id")
+
+
+def test_the_key_can_be_pasted_into_the_environment(monkeypatch):
+    import base64
+    from jarvis.page.google_sheet import key_from_env
+    pretend = {"client_email": "robot@example.iam.gserviceaccount.com", "private_key": "not-a-real-key"}
+    pretty = json.dumps(pretend, indent=2)
+    for pasted in (pretty, pretty.replace("\n", " "), base64.b64encode(pretty.encode()).decode()):
+        monkeypatch.setenv("JARVIS_SHEET_KEY_JSON", pasted)
+        assert key_from_env() == pretend
+    monkeypatch.setenv("JARVIS_SHEET_KEY_JSON", '{"private_key": "half a file')
+    with pytest.raises(SheetError) as refused:
+        key_from_env()
+    assert "half a file" not in str(refused.value)  # the secret is never echoed
+
+
+def test_the_sheet_can_be_named_by_its_web_address():
+    google = PretendGoogle()
+    GoogleSheet("https://docs.google.com/spreadsheets/d/abc123_-x/edit?usp=sharing", google).read()
+    assert "/spreadsheets/abc123_-x?" in google.calls[0][1]

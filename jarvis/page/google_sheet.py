@@ -5,8 +5,9 @@ and a key file. The owner shares the Sheet with that address as an editor.
 The key file is a secret: it lives outside the repository and only its
 path is given to Jarvis, in the environment.
 
-  JARVIS_SHEET_ID        the long id in the Sheet's web address
-  JARVIS_SHEET_KEY_FILE  path of the service-account key file (JSON)
+  JARVIS_SHEET_ID        the Sheet's web address, or the long id inside it
+  JARVIS_SHEET_KEY_FILE  path of the service-account key file (JSON), or
+  JARVIS_SHEET_KEY_JSON  the contents of that file, where no file can be placed
 
 This file only translates: grid in, Google requests out. What to draw and
 what an edit means is decided elsewhere, and tested with the stand-in.
@@ -14,6 +15,8 @@ what an edit means is decided elsewhere, and tested with the stand-in.
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 from datetime import date
 from typing import Any, Callable
@@ -45,17 +48,50 @@ LOOKS: dict[str, dict] = {
 EDITABLE = _color(0.91, 0.94, 1.0)
 
 
-def env_transport() -> Transport:
-    """A transport that signs in with the key file named in the environment."""
+def key_from_env() -> dict | str:
+    """The robot account's key: its contents from JARVIS_SHEET_KEY_JSON (for a
+    server set up through environment variables only), else the path in
+    JARVIS_SHEET_KEY_FILE. The contents may be pasted as they are in the
+    downloaded file, or base64-encoded."""
+    pasted = os.environ.get("JARVIS_SHEET_KEY_JSON", "").strip()
+    if pasted:
+        try:
+            text = pasted if pasted.startswith("{") else base64.b64decode(pasted, validate=True).decode("utf-8")
+            info = json.loads(text, strict=False)  # strict=False: line breaks inside the pasted key are fine
+        except (ValueError, UnicodeDecodeError):
+            info = None
+        if not isinstance(info, dict) or not {"client_email", "private_key"} <= set(info):
+            # Never show any part of the value: it is a secret.
+            raise SheetError("JARVIS_SHEET_KEY_JSON is not a service-account key file (paste the whole file)")
+        return info
     key_file = os.environ.get("JARVIS_SHEET_KEY_FILE", "").strip()
     if not key_file:
-        raise SheetError("JARVIS_SHEET_KEY_FILE is not set (path of the service-account key file)")
+        raise SheetError("neither JARVIS_SHEET_KEY_JSON (the key file's contents) nor JARVIS_SHEET_KEY_FILE "
+                         "(its path) is set")
+    return key_file
+
+
+def sheet_id_from(text: str) -> str:
+    """The Sheet's id, also when the whole web address was given."""
+    text = text.strip()
+    return text.split("/d/", 1)[1].split("/", 1)[0] if "/d/" in text else text
+
+
+def env_transport() -> Transport:
+    """A transport that signs in with the key named in the environment."""
+    key = key_from_env()
     try:
         from google.auth.transport.requests import AuthorizedSession
         from google.oauth2 import service_account
     except ImportError:
         raise SheetError('the Google sign-in package is missing: pip install -e ".[page]"') from None
-    session = AuthorizedSession(service_account.Credentials.from_service_account_file(key_file, scopes=[SCOPE]))
+    try:
+        made = service_account.Credentials
+        signed_in = (made.from_service_account_info(key, scopes=[SCOPE]) if isinstance(key, dict)
+                     else made.from_service_account_file(key, scopes=[SCOPE]))
+    except Exception as problem:
+        raise SheetError(f"the service-account key could not be used ({type(problem).__name__})") from None
+    session = AuthorizedSession(signed_in)
 
     def call(method: str, url: str, body: dict | None) -> dict:
         try:
@@ -122,7 +158,7 @@ def cell_data(cell: Cell, col: int) -> dict:
 
 class GoogleSheet:
     def __init__(self, spreadsheet_id: str | None = None, transport: Transport | None = None):
-        self._id = spreadsheet_id or os.environ.get("JARVIS_SHEET_ID", "").strip()
+        self._id = sheet_id_from(spreadsheet_id or os.environ.get("JARVIS_SHEET_ID", ""))
         if not self._id:
             raise SheetError("JARVIS_SHEET_ID is not set (the id in the Sheet's web address)")
         self._call = transport or env_transport()
