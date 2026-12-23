@@ -108,7 +108,7 @@ def test_prompts_for_an_ordinary_chat_are_byte_for_byte_unchanged(root):
     j.handle(m("a9", "sim:yoga", "ak belikan nanti", 5))
     assert _hashes(client.calls) == {
         "router": "414a3c24bc7154c3227bdc16582b411bebb174fa5cb3e1bb7d5915cbcb7789e2",
-        "assistant": "cb50d707725812ba727958c3ede2a1089c794d60d2a9ad690b2043a55d368a3e",
+        "assistant": "d26a8411d21688725c3f72af3d37287f668c226ccd7e619197080a473181f814",
     }
 
 
@@ -124,7 +124,7 @@ def test_prompts_for_one_example_eval_case_are_byte_for_byte_unchanged():
     adapter.play_case(case, client, _repo_jarvis)
     assert _hashes(client.calls) == {
         "router": "d09804d473e92504c23afb0a29ed1a6bd9b04c59820aa340043bc8dafe0dbc4d",
-        "assistant": "3c21b9973c062f95a7730d0115f3e85f10b793be50a0cd0526aabda599fc6dc8",
+        "assistant": "b94686895b05d551c48c4d40170a1a8614534e17e4b029d51e88b9c866a00abf",
     }
 
 

@@ -52,6 +52,8 @@ Not tasks; do nothing:
 - Sounds finished but is not ("ini baru mau jalan"): about to leave is not delivered, started is not finished. Leave it open; note only what is worth knowing later.
 - Blocked or partly done ("barangnya habis", "baru masuk separuh, kurangnya jumat"): update_task with a short note, and the new date if given; not done_task.
 - Postponed, handed over, an item added or dropped: update_task with only that change; no note, no new name. One item dropped keeps the task; "batal aja semuanya" is cancel_task, for the task called off only, not other work for the same customer.
+- Progress report on an open task (part done, rest to follow): update with a short note only.
+- Never change a deadline, owner or name unless the chat says it changes; "tomorrow" in a progress report moves no deadline.
 - Finished plus new work in one message ("sudah diterima, cuma orangnya pesan 3 dus lagi buat senin"): close the old task and create a new one; do not edit the finished one into the new job.
 
 Which task? A quoted message (`reply_to`) points at the request it answers; the speaker's own tasks are the likely ones; an answer to your earlier question settles it. Exactly one fits: act. Two or more fit equally and nothing settles it: do not guess; change nothing, ask one short question naming them.
