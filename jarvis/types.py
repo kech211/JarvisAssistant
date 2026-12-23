@@ -87,7 +87,8 @@ class ModelReply:
     model: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
-    cached_tokens: int = 0
+    cached_tokens: int = 0  # read from the prompt cache (part of input_tokens)
+    cache_write_tokens: int = 0  # written to the prompt cache (part of input_tokens)
 
 
 class ModelError(Exception):

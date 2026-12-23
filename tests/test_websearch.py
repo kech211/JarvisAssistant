@@ -56,7 +56,13 @@ def test_the_real_search_sends_only_the_query_and_uses_the_server_side_tool():
     assert isinstance(request["system"], str) and "search query" in request["system"]  # fixed text, no business in it
     assert "container" not in request
     assert s.last_usage == {"model": "model-the-api-reports", "input_tokens": 40, "output_tokens": 9,
-                            "requests": [{"input_tokens": 40, "output_tokens": 9}]}
+                            "requests": [used(40, 9)]}
+
+
+def used(input_tokens, output_tokens, ok=True):
+    """One API request as the searcher records it for the call log."""
+    return {"input_tokens": input_tokens, "output_tokens": output_tokens, "cached_tokens": 0,
+            "cache_write_tokens": 0, "ok": ok}
 
 
 def test_a_paused_search_is_resumed_once_in_the_same_container():
@@ -68,7 +74,7 @@ def test_a_paused_search_is_resumed_once_in_the_same_container():
                                            {"role": "assistant", "content": paused.content}]
     assert sdk.requests[1]["container"] == "cont_1"  # the server goes on where it paused
     assert s.last_usage["input_tokens"] == 80 and s.last_usage["output_tokens"] == 12
-    assert s.last_usage["requests"] == [{"input_tokens": 30, "output_tokens": 5}, {"input_tokens": 50, "output_tokens": 7}]
+    assert s.last_usage["requests"] == [used(30, 5), used(50, 7)]
 
 
 def test_one_search_is_at_most_two_requests_and_every_one_is_counted():
@@ -83,16 +89,16 @@ def test_a_search_that_fails_is_a_model_error_and_its_cost_is_still_known():
     s, _ = searcher(response("not json", tokens=(40, 9)))
     with pytest.raises(ModelError, match="JSON"):
         s.search("q")
-    assert s.last_usage["requests"] == [{"input_tokens": 40, "output_tokens": 9}]
+    assert s.last_usage["requests"] == [used(40, 9, ok=False)]  # answered and paid for, but unusable
     s, _ = searcher(anthropic.APIConnectionError(request=None))
     with pytest.raises(ModelError, match="connection"):
         s.search("q")
     assert s.last_usage == {"model": "test-search-model", "input_tokens": 0, "output_tokens": 0,
-                            "requests": [{"input_tokens": 0, "output_tokens": 0}]}  # the request was made
+                            "requests": [used(0, 0, ok=False)]}  # the request was made
     s, _ = searcher(response("", stop="pause_turn", tokens=(30, 5)), RuntimeError("boom"))
     with pytest.raises(RuntimeError):
         s.search("q")
-    assert [r["input_tokens"] for r in s.last_usage["requests"]] == [30, 0]
+    assert [(r["input_tokens"], r["ok"]) for r in s.last_usage["requests"]] == [(30, True), (0, False)]
     broken = AnthropicWebSearcher(Settings(), sdk=FakeSDK())
     with pytest.raises(ModelError, match="searcher"):
         broken.search("q")

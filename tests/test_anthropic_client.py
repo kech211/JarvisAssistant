@@ -55,6 +55,39 @@ def test_request_shape_follows_the_current_api(client):
     assert (out.input_tokens, out.output_tokens, out.cached_tokens) == (100, 5, 90)
 
 
+def test_cache_writes_are_reported_too(client):
+    answer = response()
+    answer.usage = SimpleNamespace(input_tokens=10, output_tokens=5, cache_read_input_tokens=0,
+                                   cache_creation_input_tokens=700)
+    out = client(FakeSDK(answer)).complete(role="router", system="SYS", user="USR", schema=SCHEMA)
+    assert (out.input_tokens, out.cached_tokens, out.cache_write_tokens) == (710, 0, 700)
+
+
+@pytest.mark.parametrize("ttl, block", [
+    (None, {"type": "text", "text": "SYS", "cache_control": {"type": "ephemeral"}}),  # left out: as before
+    ("5m", {"type": "text", "text": "SYS", "cache_control": {"type": "ephemeral"}}),
+    ("1h", {"type": "text", "text": "SYS", "cache_control": {"type": "ephemeral", "ttl": "1h"}}),
+    ("off", {"type": "text", "text": "SYS"}),
+])
+def test_cache_lifetime_comes_from_settings_per_role(tmp_path, ttl, block):
+    settings = load_settings(write_settings(tmp_path))
+    if ttl:
+        settings.cache_ttl["router"] = ttl
+    sdk = FakeSDK(response())
+    c = AnthropicClient(settings, sdk=sdk)
+    c.complete(role="router", system="SYS", user="USR", schema=SCHEMA)
+    c.complete(role="assistant", system="SYS", user="USR", schema=SCHEMA)
+    assert sdk.sent[0]["system"] == [block]
+    assert sdk.sent[1]["system"][0]["cache_control"] == {"type": "ephemeral"}  # another role keeps the default
+
+
+def test_an_unusable_answer_carries_what_it_cost(client):
+    with pytest.raises(ModelError) as caught:
+        client(FakeSDK(response(stop="max_tokens"))).complete(role="router", system="s", user="u", schema=SCHEMA)
+    used = caught.value.usage
+    assert (used.model, used.input_tokens, used.output_tokens, used.cached_tokens) == ("model-the-api-reports", 100, 5, 90)
+
+
 def test_model_and_effort_come_from_settings_per_role(client):
     sdk = FakeSDK(response())
     c = client(sdk)

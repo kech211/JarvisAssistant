@@ -75,6 +75,10 @@ decided) is one database transaction. A message that fails half-way leaves
 nothing behind, is not marked decided, and can simply be delivered again.
 Model calls are logged outside that transaction, so the cost of a failed
 message is still on record. A message delivered twice is decided once.
+When the database stays locked by another program for longer than the busy
+timeout (see "Storage"), the decide step fails like any other: nothing is
+saved, the message stays undecided, and an `internal_error` row is written
+to `attention` as soon as the database can be written again.
 
 A mentioned message that fails gets one apology line. Delivered again and
 failing again, it gets no second apology and no second `attention` row.
@@ -114,7 +118,7 @@ that messages with a note are already dealt with.
 ```
 jarvis/
   types.py          the dataclasses below (written by the planner, do not change shape)
-  settings.py       loads settings.json (models, caps)
+  settings.py       loads settings.json (models, caps, cache lifetimes, prices)
   locations.py      where business folders and eval cases are read from
   context.py        business registry: group -> business, sender -> member
   store.py          SQLite. Store (admin) and BusinessStore (bound to one business)
@@ -133,6 +137,7 @@ jarvis/
   reply_policy.py   what Jarvis may say, decided in code
   pipeline.py       Jarvis.handle(msg) -> Result
   sim.py            command-line chat simulator
+  costs.py          command-line cost report, read from the `model_calls` table
   evals/            adapter, grader, runner, report
 businesses/
   example-toko/     an invented template business: copy it to add a real one
@@ -213,6 +218,21 @@ its groups. `BusinessStore` is the only handle the router, specialists,
 actions and reply policy ever receive. There is no method on it that takes a
 business key.
 
+Another program (the WhatsApp connection) writes to the same file, so:
+
+- A file database runs in WAL mode (`PRAGMA journal_mode=WAL`): readers and
+  the one writer do not block each other. `":memory:"` is left as it is.
+- The connection has a busy timeout, `caps.sqlite_busy_timeout_ms` (default
+  5000): a write that finds the file locked waits that long before it fails
+  with "database is locked". This also holds for single writes outside a
+  transaction (storing the message, the call log, an `attention` row).
+- The outermost `BusinessStore.transaction()` block starts with
+  `BEGIN IMMEDIATE`: it takes the write lock at once, waiting if it must. (A
+  block that reads first and asks for the lock later can fail without
+  waiting.) Nested blocks are savepoints, as before.
+- Columns added later (`ADDED_COLUMNS` in store.py) are added to an
+  older file when it is opened.
+
 - `messages`: id, business, group_id, message_id, sender (member name, or
   "Jarvis", or null for unknown), sender_name, sent_at, kind, text,
   image_shows, reply_to, mentions_jarvis, forwarded, handled_note, decided
@@ -237,7 +257,32 @@ business key.
   `knowledge_unreadable` describe the business's files, not one message:
   each distinct detail is written once per business, not on every message.
 - `model_calls`: business, message_id, role, model, input_tokens,
-  output_tokens, cached_tokens, at
+  output_tokens, cached_tokens, at, cache_write_tokens, ok. One row per
+  model call, also a failed one (`ok` = 0; its tokens are 0 unless the
+  model did answer and the answer was unusable). `input_tokens` is the
+  whole prompt; `cached_tokens` (read from the prompt cache) and
+  `cache_write_tokens` (written to it) are parts of it.
+
+## Cost
+
+`python -m jarvis.costs [--db path] [--days N]` reads `model_calls` and
+prints, per role and in total: calls, failed calls, input / cache-read /
+cache-write / output tokens, an estimated cost in USD, and the average cost
+per incoming message (messages written by people, whether or not a model
+was called for them). Prices are in `settings.json` under `prices`: per
+model id, USD per million tokens for `input`, `output`, `cache_read`,
+`cache_write`. They are typed in by hand, so the result is an estimate. A
+model without a price is named in the report and left out of the sum. A
+model id the API reports with a suffix finds the price of the id it starts
+with.
+
+`settings.json` may set `cache_ttl` per role: `"5m"` (the default when left
+out: `cache_control: {"type": "ephemeral"}`), `"1h"` (`{"type":
+"ephemeral", "ttl": "1h"}`; writing the cache then costs twice the input
+price, and the report prices it so, or by `cache_write_1h` when the price
+table has it), or `"off"` (no `cache_control`). A system prompt shorter than
+the model's minimum cacheable size is silently not cached: the sign is
+`cache_write_tokens` staying 0.
 
 ## The model contract
 
@@ -255,8 +300,9 @@ carries everything that changes. Clients:
   including one answering the prompt files by hand.
 - `AnthropicClient`: official `anthropic` SDK, `client.messages.create` with
   `output_config={"format": {"type": "json_schema", "schema": ...}}`, system
-  prompt sent as a block with `cache_control: {"type": "ephemeral"}`, model
-  and effort per role from `settings.json`. Check `stop_reason == "end_turn"`
+  prompt sent as a block with `cache_control: {"type": "ephemeral"}` (or as
+  `cache_ttl` says, see "Cost"), model and effort per role from
+  `settings.json`. Check `stop_reason == "end_turn"`
   before reading; anything else raises `ModelError`. No key in code. A
   missing key (the SDK raises a bare `TypeError`) becomes the same clear
   `ModelError` as a refused one: "set ANTHROPIC_API_KEY".

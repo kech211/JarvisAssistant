@@ -176,9 +176,44 @@ Two businesses can never share a group id: loading stops with an error.
 Each business only ever sees its own tasks, chat and documents; that is
 enforced in code (`jarvis/context.py`, `jarvis/store.py`), not by the model.
 
+## What it costs
+
+```
+python -m jarvis.costs                 # everything in data/jarvis.db
+python -m jarvis.costs --days 7        # the last 7 days
+python -m jarvis.costs --db other.db   # another database file
+```
+
+Prints, per role and in total, how many model calls were made, how many
+tokens they used (input, cache read, cache write, output), an estimated cost
+in USD, and the average cost per incoming message. Failed calls are counted
+too.
+
+The estimate uses the `prices` table in `settings.json` (USD per million
+tokens, per model). **Check current prices**: the numbers in that file were
+typed in by hand and are not kept up to date, so compare them with the
+provider's price list before trusting the result. A model that has no price
+in the table is named in the report and left out of the sum.
+
+Optional, in `settings.json`: `"cache_ttl": {"assistant": "1h"}` keeps a
+role's fixed instructions cached for an hour instead of 5 minutes (`"5m"`,
+the default). Worth it when messages usually come 5 to 60 minutes apart;
+writing the cache then costs about double. `"off"` switches caching off for
+that role. Very short instructions are not cached at all, whatever is set
+here; the "Cache write" column then stays 0.
+
+## When another program uses the database
+
+The WhatsApp connection writes to the same database file. Jarvis waits up to
+5 seconds for it (`sqlite_busy_timeout_ms` in `settings.json`) instead of
+failing. If the wait runs out, nothing is half-saved: the message stays
+undecided, a note is left for the owner, and delivering the message again
+works. Everything under `data/` stays on this machine (it is not put in git).
+
 ## Where things are
 
 - `jarvis/pipeline.py`: the one entry point, `Jarvis.handle(message)`.
+- `jarvis/costs.py`: the cost report.
 - `jarvis/actions.py`: checks every change the model proposes.
 - `jarvis/reply_policy.py`: decides in code what Jarvis may say.
 - `jarvis/specialists/`: one small file per specialist.

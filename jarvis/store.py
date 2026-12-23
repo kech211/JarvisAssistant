@@ -46,8 +46,14 @@ CREATE TABLE IF NOT EXISTS attention (
   id INTEGER PRIMARY KEY, business TEXT NOT NULL, at TEXT, kind TEXT, detail TEXT, message_id TEXT);
 CREATE TABLE IF NOT EXISTS model_calls (
   id INTEGER PRIMARY KEY, business TEXT NOT NULL, message_id TEXT, role TEXT, model TEXT,
-  input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, at TEXT);
+  input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, at TEXT,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 1);
 """
+
+# Columns added after the first databases were made: an older file gets them on opening.
+ADDED_COLUMNS = {"model_calls": {"cache_write_tokens": "INTEGER NOT NULL DEFAULT 0",
+                                 "ok": "INTEGER NOT NULL DEFAULT 1"}}
+DEFAULT_BUSY_TIMEOUT_MS = 5000
 
 
 CLOSING_ACTIONS = ("done_task", "cancel_task")
@@ -65,17 +71,40 @@ def _utc(moment: datetime) -> str:
 
 
 class Store:
-    def __init__(self, db_path: Path | str):
-        if str(db_path) != ":memory:":
+    def __init__(self, db_path: Path | str, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS):
+        in_memory = str(db_path) == ":memory:"
+        if not in_memory:
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         # isolation_level=None: every statement is saved at once, except
         # inside BusinessStore.transaction(), where all of them are saved together.
-        self._conn = sqlite3.connect(str(db_path), isolation_level=None)
+        # timeout: another program (the WhatsApp connection) writes to the same
+        # file; a write that finds the file locked waits this long before failing.
+        self._conn = sqlite3.connect(str(db_path), isolation_level=None, timeout=busy_timeout_ms / 1000)
         self._conn.row_factory = sqlite3.Row
+        if not in_memory:
+            # WAL: readers and the one writer do not block each other. It is a
+            # property of the file and stays on. (Memory databases cannot use it.)
+            self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
+        for table, columns in ADDED_COLUMNS.items():
+            have = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+            for name, kind in columns.items():
+                if name not in have:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
     def for_business(self, key: str) -> "BusinessStore":
         return BusinessStore(self._conn, key)
+
+    def all_model_calls(self) -> list[dict[str, Any]]:
+        """Every logged model call of every business. Only for the cost
+        report (jarvis/costs.py); Jarvis itself never reads across businesses."""
+        return [dict(r) for r in self._conn.execute("SELECT * FROM model_calls ORDER BY id")]
+
+    def incoming_message_times(self) -> list[str]:
+        """When each message written by a person arrived (stored UTC text),
+        over all businesses. Only for the cost report."""
+        return [r["sent_at"] for r in self._conn.execute(
+            "SELECT sent_at FROM messages WHERE sender IS NULL OR sender<>'Jarvis'")]
 
     def close(self) -> None:
         self._conn.close()
@@ -95,7 +124,19 @@ class BusinessStore:
         """Everything written inside is saved together, or not at all: an
         error inside undoes every write made inside. May be nested; an inner
         block that fails undoes only its own writes."""
-        # SQLite savepoints nest; "block" always means the innermost open one.
+        if not self._conn.in_transaction:
+            # The outermost block takes the write lock at once (waiting up to
+            # the busy timeout for another writer). Starting with a read and
+            # asking for the lock later is what fails with "database is locked".
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
+            return
+        # An inner block. SQLite savepoints nest; "block" always means the innermost open one.
         self._conn.execute("SAVEPOINT block")
         try:
             yield
@@ -283,10 +324,14 @@ class BusinessStore:
         return self._rows("SELECT * FROM attention WHERE business=? ORDER BY id", (self._business,))
 
     def log_model_call(self, *, message_id: str, role: str, model: str, input_tokens: int, output_tokens: int,
-                       cached_tokens: int, at: str) -> None:
+                       cached_tokens: int, at: str, cache_write_tokens: int = 0, ok: bool = True) -> None:
+        """One model call, for the cost report. `input_tokens` is the whole
+        prompt; `cached_tokens` (read from the cache) and `cache_write_tokens`
+        (written to it) are parts of it. `ok` is False for a call that failed."""
         self._run("INSERT INTO model_calls (business, message_id, role, model, input_tokens, output_tokens,"
-                  " cached_tokens, at) VALUES (?,?,?,?,?,?,?,?)",
-                  (self._business, message_id, role, model, input_tokens, output_tokens, cached_tokens, at))
+                  " cached_tokens, at, cache_write_tokens, ok) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                  (self._business, message_id, role, model, input_tokens, output_tokens, cached_tokens, at,
+                   cache_write_tokens, int(ok)))
 
     def model_calls(self) -> list[dict[str, Any]]:
         return self._rows("SELECT * FROM model_calls WHERE business=? ORDER BY id", (self._business,))

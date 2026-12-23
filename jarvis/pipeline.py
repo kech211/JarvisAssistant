@@ -42,23 +42,38 @@ class _Meter:
     """Stands between Jarvis and the model for ONE message: counts calls,
     stops at the cap, and writes every call to the store."""
 
-    def __init__(self, model: ModelClient, store: BusinessStore, message_id: str, cap: int, at: str):
+    def __init__(self, model: ModelClient, store: BusinessStore, message_id: str, cap: int, at: str,
+                 models: dict[str, str] | None = None):
         self._model, self._store, self._message_id, self._cap, self._at = model, store, message_id, cap, at
+        self._models = models or {}  # role -> model id, to name the model of a call that failed
         self.calls = self.input_tokens = self.output_tokens = 0
 
     def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
         if self.calls >= self._cap:
             raise BudgetExceeded(f"call budget of {self._cap} per message reached before '{role}'")
         self.calls += 1
-        answer = self._model.complete(role=role, system=system, user=user, schema=schema)
+        try:
+            answer = self._model.complete(role=role, system=system, user=user, schema=schema)
+        except Exception as err:
+            # A failed call is logged too. When the model did answer (cut off,
+            # not JSON) the client hangs what it cost on the error as `usage`.
+            self._log(role, getattr(err, "usage", None), ok=False)
+            raise
         if not isinstance(answer, ModelReply) or not isinstance(answer.data, dict):
+            self._log(role, answer if isinstance(answer, ModelReply) else None, ok=False)
             raise ModelError(f"'{role}' returned something that is not a JSON object")
-        self.input_tokens += answer.input_tokens
-        self.output_tokens += answer.output_tokens
-        self._store.log_model_call(message_id=self._message_id, role=role, model=answer.model,
-                                   input_tokens=answer.input_tokens, output_tokens=answer.output_tokens,
-                                   cached_tokens=answer.cached_tokens, at=self._at)
+        self._log(role, answer, ok=True)
         return answer
+
+    def _log(self, role: str, used: ModelReply | None, ok: bool) -> None:
+        used = used if isinstance(used, ModelReply) else ModelReply(data={})
+        self.input_tokens += used.input_tokens
+        self.output_tokens += used.output_tokens
+        self._store.log_model_call(message_id=self._message_id, role=role,
+                                   model=used.model or self._models.get(role, ""),
+                                   input_tokens=used.input_tokens, output_tokens=used.output_tokens,
+                                   cached_tokens=used.cached_tokens, cache_write_tokens=used.cache_write_tokens,
+                                   ok=ok, at=self._at)
 
 
 class _SearchMeter:
@@ -88,7 +103,9 @@ class _SearchMeter:
             self.output_tokens += request["output_tokens"]
             self._store.log_model_call(message_id=self._message_id, role="searcher", model=used["model"],
                                        input_tokens=request["input_tokens"], output_tokens=request["output_tokens"],
-                                       cached_tokens=0, at=self._at)
+                                       cached_tokens=request.get("cached_tokens", 0),
+                                       cache_write_tokens=request.get("cache_write_tokens", 0),
+                                       ok=request.get("ok", True), at=self._at)
 
 
 class Jarvis:
@@ -102,7 +119,7 @@ class Jarvis:
         self.root = Path(root)
         self.settings = settings or load_settings(self.root)
         self.registry = Registry.load(self.root, businesses_dir)
-        self.store = Store(db_path)
+        self.store = Store(db_path, busy_timeout_ms=int(self.settings.caps["sqlite_busy_timeout_ms"]))
         self.model = model
         self.ignored_unknown_groups = 0
         for business in self.registry.all():
@@ -122,7 +139,8 @@ class Jarvis:
         result.status = "quiet"
         at = msg.sent_at.isoformat(timespec="seconds")
         caps = self.settings.caps
-        meter = _Meter(self.model, bs, msg.message_id, int(caps["max_model_calls_per_message"]), at)
+        meter = _Meter(self.model, bs, msg.message_id, int(caps["max_model_calls_per_message"]), at,
+                       self.settings.models)
         searches = _SearchMeter(self.searcher, bs, msg.message_id, int(caps["max_search_calls_per_message"]), at)
         mentioned = False
         notes: list[dict[str, str]] = []  # what a specialist leaves for the owner's page; kept even when the turn fails

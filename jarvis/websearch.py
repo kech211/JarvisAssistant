@@ -83,7 +83,7 @@ class AnthropicWebSearcher:
         self.last_usage: dict[str, Any] | None = None
 
     def search(self, query: str) -> list[dict[str, str]]:
-        from jarvis.anthropic_client import create_message, json_object_from, tokens_of
+        from jarvis.anthropic_client import create_message, json_object_from, usage_of
 
         self.last_usage = None
         model = self._settings.models.get("searcher")
@@ -100,13 +100,15 @@ class AnthropicWebSearcher:
             output_config={"format": {"type": "json_schema", "schema": RESULTS_SCHEMA}},
         )
         messages: list[dict[str, Any]] = [{"role": "user", "content": query}]  # the query and nothing else
-        made: list[dict[str, int]] = []
+        made: list[dict[str, Any]] = []
         try:
             for _ in range(MAX_REQUESTS):
-                made.append({"input_tokens": 0, "output_tokens": 0})  # counted before it is sent: a failed request is one too
+                # Counted before it is sent: a failed request is one too.
+                made.append({"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0,
+                             "ok": False})
                 response = create_message(self._sdk, messages=messages, **request)
                 model = getattr(response, "model", model) or model
-                made[-1]["input_tokens"], made[-1]["output_tokens"], _cached = tokens_of(response)
+                made[-1] = {**usage_of(response), "ok": True}
                 if response.stop_reason != "pause_turn":
                     break
                 # The server paused a long search: hand its answer back unchanged,
@@ -115,7 +117,11 @@ class AnthropicWebSearcher:
                 container = getattr(getattr(response, "container", None), "id", None)
                 if container:
                     request["container"] = container
-            results = json_object_from(response).get("results")  # still paused after the resume: a ModelError
+            try:
+                results = json_object_from(response).get("results")  # still paused after the resume: a ModelError
+            except ModelError:
+                made[-1]["ok"] = False  # answered, but with nothing usable
+                raise
             return results if isinstance(results, list) else []
         finally:  # also when the search raised: what it cost stays on record
             self.last_usage = {"model": model, "input_tokens": sum(r["input_tokens"] for r in made),

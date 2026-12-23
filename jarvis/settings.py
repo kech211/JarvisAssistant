@@ -27,7 +27,9 @@ DEFAULT_CAPS = {
     "max_knowledge_chars": 60000,  # knowledge documents in a prompt; over this, later documents are left out whole
     "max_search_results": 5,  # web results shown to the Researcher
     "max_search_result_chars": 500,  # each of them is cut at this length
+    "sqlite_busy_timeout_ms": 5000,  # how long a write waits when another program holds the database
 }
+CACHE_TTLS = ("5m", "1h", "off")
 
 
 @dataclass
@@ -36,13 +38,23 @@ class Settings:
     effort: dict[str, str] = field(default_factory=dict)  # role -> "low" | "medium" | ...
     max_output_tokens: dict[str, int] = field(default_factory=dict)  # role -> ceiling per call
     caps: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_CAPS))
+    # role -> how long the system prompt stays cached: "5m" (when left out), "1h", or "off"
+    cache_ttl: dict[str, str] = field(default_factory=dict)
+    # model id -> USD per million tokens: input, output, cache_read, cache_write. Only the cost report reads it.
+    prices: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
 def load_settings(root: Path | str) -> Settings:
     """Read <root>/settings.json. A missing file gives the defaults (no models)."""
     path = Path(root) / "settings.json"
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    cache_ttl = dict(data.get("cache_ttl", {}))
+    for role, ttl in cache_ttl.items():
+        if ttl not in CACHE_TTLS:
+            raise ValueError(f"settings.json: cache_ttl for '{role}' is {ttl!r}; use one of {', '.join(CACHE_TTLS)}")
     return Settings(
+        cache_ttl=cache_ttl,
+        prices={model: dict(price) for model, price in data.get("prices", {}).items()},
         models=dict(data.get("models", {})),
         effort=dict(data.get("effort", {})),
         max_output_tokens=dict(data.get("max_output_tokens", {})),

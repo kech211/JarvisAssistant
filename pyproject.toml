@@ -7,7 +7,6 @@ dependencies = ["anthropic"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
-whatsapp = ["websockets>=12"]
 
 [tool.setuptools.packages.find]
 include = ["jarvis*"]
