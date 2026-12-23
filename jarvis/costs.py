@@ -5,7 +5,7 @@
   python -m jarvis.costs --db other.db    another database file
 
 The prices come from "prices" in settings.json (USD per million tokens, per
-model). They are typed in by hand and prices change: the result is an
+model, and "web_search_per_use": USD for each web search the search step ran). They are typed in by hand and prices change: the result is an
 estimate, not the invoice.
 """
 
@@ -21,7 +21,7 @@ from jarvis.settings import Settings, load_settings
 from jarvis.store import Store
 
 ROOT = Path(__file__).resolve().parent.parent
-COUNTED = ("calls", "failed", "input", "cache_read", "cache_write", "output")
+COUNTED = ("calls", "failed", "input", "cache_read", "cache_write", "output", "web_searches")
 
 
 def price_for(model: str, prices: dict[str, dict[str, float]]) -> dict[str, float] | None:
@@ -32,7 +32,8 @@ def price_for(model: str, prices: dict[str, dict[str, float]]) -> dict[str, floa
 
 
 def cost_of(call: dict[str, Any], settings: Settings) -> float | None:
-    """Estimated USD for one logged call, or None when its model has no price."""
+    """Estimated USD for the tokens of one logged call, or None when its
+    model has no price. The fee for web searches is apart: search_fee."""
     price = price_for(call["model"] or "", settings.prices)
     if price is None:
         return None
@@ -46,12 +47,19 @@ def cost_of(call: dict[str, Any], settings: Settings) -> float | None:
             + parts["cache_write"] * write_price) / 1_000_000
 
 
+def search_fee(call: dict[str, Any], settings: Settings) -> float:
+    """USD for the web searches of one logged call. The fee is the same for
+    every model, so it is known also when the model has no token price."""
+    return (call.get("web_searches") or 0) * settings.web_search_per_use
+
+
 def _parts(call: dict[str, Any]) -> dict[str, int]:
     """The log stores the whole prompt as input_tokens. Take the cached
     parts out, because each of the three has its own price."""
     read, write = call["cached_tokens"] or 0, call["cache_write_tokens"] or 0
     return {"calls": 1, "failed": 0 if call["ok"] else 1, "input": max((call["input_tokens"] or 0) - read - write, 0),
-            "cache_read": read, "cache_write": write, "output": call["output_tokens"] or 0}
+            "cache_read": read, "cache_write": write, "output": call["output_tokens"] or 0,
+            "web_searches": call.get("web_searches") or 0}
 
 
 def _within(stamp: str | None, since: datetime | None) -> bool:
@@ -75,6 +83,7 @@ def summarize(store: Store, settings: Settings, days: float | None = None, now: 
         row = roles.setdefault(call["role"] or "?", {**dict.fromkeys(COUNTED, 0), "usd": 0.0})
         for name, amount in _parts(call).items():
             row[name] += amount
+        row["usd"] += search_fee(call, settings)
         usd = cost_of(call, settings)
         if usd is None:
             unpriced.add(call["model"] or "(no model name)")
@@ -91,7 +100,7 @@ def report(summary: dict[str, Any], title: str) -> str:
     lines = [title, ""]
     if not summary["roles"]:
         return "\n".join(lines + ["No model calls are on record for this period."])
-    head = ("Role", "Calls", "Failed", "Input", "Cache read", "Cache write", "Output", "Est. cost")
+    head = ("Role", "Calls", "Failed", "Input", "Cache read", "Cache write", "Output", "Web searches", "Est. cost")
     rows = [(role, *_cells(row)) for role, row in sorted(summary["roles"].items())]
     rows.append(("TOTAL", *_cells(summary["total"])))
     widths = [max(len(str(line[i])) for line in [head, *rows]) for i in range(len(head))]
@@ -101,12 +110,13 @@ def report(summary: dict[str, Any], title: str) -> str:
         lines.append("  ".join(str(cell).ljust(width) if i == 0 else str(cell).rjust(width)
                                for i, (cell, width) in enumerate(zip(line, widths))))
     lines += ["", "Token columns: Input is the part of the prompts paid at the full price, Cache read the part",
-              "reused cheaply, Cache write the part stored for reuse, Output what the model wrote.", "",
+              "reused cheaply, Cache write the part stored for reuse, Output what the model wrote.",
+              "Web searches are not tokens: each one the search step ran has a fixed fee, included in the cost.", "",
               f"Incoming messages: {summary['messages']:,}"]
     if summary["per_message"] is not None:
         lines.append(f"Average cost per incoming message: ${summary['per_message']:.4f}")
     if summary["unpriced"]:
-        lines.append("NOT in the cost (no price in settings.json for): " + ", ".join(summary["unpriced"]))
+        lines.append("Tokens NOT in the cost (no price in settings.json for): " + ", ".join(summary["unpriced"]))
     lines.append('This is an estimate. The prices are typed into settings.json ("prices"): check current prices.')
     return "\n".join(lines)
 

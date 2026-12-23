@@ -34,7 +34,8 @@ def test_totals_per_role_and_the_estimated_cost():
     s = costs.summarize(filled(), Settings(prices=PRICES))
     router, assistant = s["roles"]["router"], s["roles"]["assistant"]
     assert {k: router[k] for k in costs.COUNTED} == {"calls": 1, "failed": 0, "input": 300_000,
-                                                      "cache_read": 600_000, "cache_write": 100_000, "output": 100_000}
+                                                      "cache_read": 600_000, "cache_write": 100_000, "output": 100_000,
+                                                      "web_searches": 0}
     assert router["usd"] == pytest.approx(0.3 * 1.0 + 0.6 * 0.1 + 0.1 * 1.25 + 0.1 * 5.0)
     assert (assistant["calls"], assistant["failed"]) == (2, 1)  # a failed call is counted
     assert assistant["usd"] == pytest.approx(0.5 * 2.0 + 0.2 * 10.0)  # a dated model id still finds its price
@@ -45,7 +46,18 @@ def test_totals_per_role_and_the_estimated_cost():
 def test_a_model_without_a_price_is_named_and_not_guessed():
     s = costs.summarize(filled(), Settings(prices={"small": PRICES["small"]}))
     assert s["unpriced"] == ["big", "big-20261001"] and s["roles"]["assistant"]["usd"] == 0
-    assert "NOT in the cost" in costs.report(s, "t") and "big-20261001" in costs.report(s, "t")
+    assert "Tokens NOT in the cost" in costs.report(s, "t") and "big-20261001" in costs.report(s, "t")
+
+
+def test_a_web_search_by_a_model_without_a_price_still_has_its_fee_counted():
+    store = filled()
+    store.for_business("alpha").log_model_call(message_id="m2", role="searcher", model="unknown-search", input_tokens=1_000_000,
+                                               output_tokens=0, cached_tokens=0, web_searches=3, at=AT)
+    before = costs.summarize(filled(), Settings(prices=PRICES))["total"]["usd"]
+    s = costs.summarize(store, Settings(prices=PRICES, web_search_per_use=0.01))
+    assert s["unpriced"] == ["unknown-search"]
+    assert s["roles"]["searcher"]["usd"] == pytest.approx(0.03) and s["total"]["usd"] == pytest.approx(before + 0.03)
+    assert "Tokens NOT in the cost (no price in settings.json for): unknown-search" in costs.report(s, "t")
 
 
 def test_an_hour_long_cache_is_priced_at_twice_the_input_price_for_writing():
@@ -84,6 +96,24 @@ def test_no_database_and_an_empty_one_are_said_plainly(tmp_path, capsys):
     assert costs.main(["--db", str(tmp_path / "empty.db"), "--root", str(tmp_path), "--days", "7"]) == 0
     out = capsys.readouterr().out
     assert "last 7 days" in out and "No model calls" in out
+
+
+def test_the_fee_per_web_search_is_added_to_the_searcher_row_and_the_total():
+    store = filled()
+    store.for_business("alpha").log_model_call(message_id="m2", role="searcher", model="small", input_tokens=1_000_000,
+                                               output_tokens=0, cached_tokens=0, web_searches=3, at=AT)
+    before = costs.summarize(filled(), Settings(prices=PRICES))["total"]["usd"]
+    s = costs.summarize(store, Settings(prices=PRICES, web_search_per_use=0.01))
+    assert s["roles"]["searcher"]["web_searches"] == 3 and s["total"]["web_searches"] == 3
+    assert s["roles"]["searcher"]["usd"] == pytest.approx(1.0 + 3 * 0.01)
+    assert s["total"]["usd"] == pytest.approx(before + 1.0 + 0.03)
+    assert "Web searches" in costs.report(s, "t")
+    assert costs.summarize(store, Settings(prices=PRICES))["roles"]["searcher"]["usd"] == pytest.approx(1.0)  # no fee set
+
+
+def test_the_real_settings_file_prices_a_web_search():
+    s = load_settings(REPO)
+    assert s.web_search_per_use == 0.01 and "web_search_per_use" not in s.prices  # a fee, not a model
 
 
 def test_the_real_settings_file_has_a_price_for_every_model_it_uses():

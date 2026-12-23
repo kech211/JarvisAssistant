@@ -70,6 +70,14 @@ def usage_of(response: Any) -> dict[str, int]:
             "cached_tokens": cached, "cache_write_tokens": written}
 
 
+def web_searches_of(response: Any) -> int:
+    """How many web searches the server ran for this response (each has a
+    fee of its own). The API reports it as usage.server_tool_use.web_search_requests;
+    a response without that field counts as none."""
+    tools = getattr(getattr(response, "usage", None), "server_tool_use", None)
+    return int(getattr(tools, "web_search_requests", 0) or 0)
+
+
 def tokens_of(response: Any) -> tuple[int, int, int]:
     """(input, output, cached) tokens of one response."""
     used = usage_of(response)

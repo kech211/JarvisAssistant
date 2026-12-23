@@ -14,13 +14,14 @@ from typing import Any, Protocol
 from jarvis.settings import Settings
 from jarvis.types import ModelError
 
-SEARCH_TOOL = {"type": "web_search_20260318", "name": "web_search", "max_uses": 3}
+# `max_uses` (how often the model may search in one lookup) is added from settings: max_web_searches_per_lookup.
+SEARCH_TOOL = {"type": "web_search_20260318", "name": "web_search"}
 MAX_REQUESTS = 2  # one search is at most two API requests: the first, and one resume when the server pauses
 DEFAULT_MAX_TOKENS = 4000
 
 SEARCH_SYSTEM = (
     "You look one thing up on the web. The user message is a search query and nothing else. "
-    "Search, then report what the pages say as a short list of findings. For each finding give "
+    "Search once, then report what the pages say as a short list of at most 4 findings. For each finding give "
     "`source` (the site's domain name) and `says` (one or two sentences with the facts that page "
     "states: numbers, dates, units). Keep findings from different sites apart; do not merge or "
     "average them, and add no advice of your own. If nothing reliable turns up, return an empty "
@@ -70,7 +71,8 @@ class NoSearcher:
 class AnthropicWebSearcher:
     """The real thing: a separate model call that is given the query only
     and uses the API's server-side web search tool. One search is at most
-    MAX_REQUESTS API requests, and every request is counted."""
+    MAX_REQUESTS API requests, and every request is counted, with the
+    web searches the server ran for it (each has its own fee)."""
 
     available = True
 
@@ -83,7 +85,7 @@ class AnthropicWebSearcher:
         self.last_usage: dict[str, Any] | None = None
 
     def search(self, query: str) -> list[dict[str, str]]:
-        from jarvis.anthropic_client import create_message, json_object_from, usage_of
+        from jarvis.anthropic_client import create_message, json_object_from, usage_of, web_searches_of
 
         self.last_usage = None
         model = self._settings.models.get("searcher")
@@ -92,11 +94,12 @@ class AnthropicWebSearcher:
         if self._sdk is None:
             import anthropic
             self._sdk = anthropic.Anthropic()  # takes the key from the environment
+        cap = int(self._settings.caps["max_web_searches_per_lookup"])
         request: dict[str, Any] = dict(
             model=model,
             max_tokens=self._settings.max_output_tokens.get("searcher", DEFAULT_MAX_TOKENS),
             system=SEARCH_SYSTEM,
-            tools=[SEARCH_TOOL],
+            tools=[{**SEARCH_TOOL, "max_uses": cap}],
             output_config={"format": {"type": "json_schema", "schema": RESULTS_SCHEMA}},
         )
         messages: list[dict[str, Any]] = [{"role": "user", "content": query}]  # the query and nothing else
@@ -105,14 +108,22 @@ class AnthropicWebSearcher:
             for _ in range(MAX_REQUESTS):
                 # Counted before it is sent: a failed request is one too.
                 made.append({"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0,
-                             "ok": False})
+                             "web_searches": 0, "ok": False})
                 response = create_message(self._sdk, messages=messages, **request)
                 model = getattr(response, "model", model) or model
-                made[-1] = {**usage_of(response), "ok": True}
+                made[-1] = {**usage_of(response), "web_searches": web_searches_of(response), "ok": True}
                 if response.stop_reason != "pause_turn":
                     break
-                # The server paused a long search: hand its answer back unchanged,
-                # in the same container, and it goes on where it stopped.
+                # The server paused a long search. The resume may only use the web
+                # searches the first request left over, so a lookup never runs more
+                # than the cap; with none left it is not resumed at all.
+                left = cap - made[-1]["web_searches"]
+                if left <= 0:
+                    made[-1]["ok"] = False  # paid for, but it gave no answer
+                    raise ModelError("the web search paused with no web searches left to resume it")
+                request["tools"] = [{**SEARCH_TOOL, "max_uses": left}]
+                # Hand its answer back unchanged, in the same container, and it
+                # goes on where it stopped.
                 messages = messages + [{"role": "assistant", "content": response.content}]
                 container = getattr(getattr(response, "container", None), "id", None)
                 if container:
@@ -124,8 +135,12 @@ class AnthropicWebSearcher:
                 raise
             return results if isinstance(results, list) else []
         finally:  # also when the search raised: what it cost stays on record
+            # Not verified: whether a resumed response reports only its own usage or
+            # the running total. It is read as its own and added up; if it is the
+            # total, a resumed lookup is counted too high, never too low.
             self.last_usage = {"model": model, "input_tokens": sum(r["input_tokens"] for r in made),
-                               "output_tokens": sum(r["output_tokens"] for r in made), "requests": made}
+                               "output_tokens": sum(r["output_tokens"] for r in made),
+                               "web_searches": sum(r["web_searches"] for r in made), "requests": made}
 
 
 def tidy(results: Any, max_results: int, max_chars: int) -> list[dict[str, str]]:

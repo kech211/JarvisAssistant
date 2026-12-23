@@ -47,12 +47,14 @@ CREATE TABLE IF NOT EXISTS attention (
 CREATE TABLE IF NOT EXISTS model_calls (
   id INTEGER PRIMARY KEY, business TEXT NOT NULL, message_id TEXT, role TEXT, model TEXT,
   input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, at TEXT,
-  cache_write_tokens INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 1);
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 1,
+  web_searches INTEGER NOT NULL DEFAULT 0);
 """
 
 # Columns added after the first databases were made: an older file gets them on opening.
 ADDED_COLUMNS = {"model_calls": {"cache_write_tokens": "INTEGER NOT NULL DEFAULT 0",
-                                 "ok": "INTEGER NOT NULL DEFAULT 1"}}
+                                 "ok": "INTEGER NOT NULL DEFAULT 1",
+                                 "web_searches": "INTEGER NOT NULL DEFAULT 0"}}
 DEFAULT_BUSY_TIMEOUT_MS = 5000
 
 
@@ -324,14 +326,26 @@ class BusinessStore:
         return self._rows("SELECT * FROM attention WHERE business=? ORDER BY id", (self._business,))
 
     def log_model_call(self, *, message_id: str, role: str, model: str, input_tokens: int, output_tokens: int,
-                       cached_tokens: int, at: str, cache_write_tokens: int = 0, ok: bool = True) -> None:
+                       cached_tokens: int, at: str, cache_write_tokens: int = 0, ok: bool = True,
+                       web_searches: int = 0) -> None:
         """One model call, for the cost report. `input_tokens` is the whole
         prompt; `cached_tokens` (read from the cache) and `cache_write_tokens`
-        (written to it) are parts of it. `ok` is False for a call that failed."""
+        (written to it) are parts of it. `ok` is False for a call that failed.
+        `web_searches` is how many web searches the server ran for the call."""
         self._run("INSERT INTO model_calls (business, message_id, role, model, input_tokens, output_tokens,"
-                  " cached_tokens, at, cache_write_tokens, ok) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                  " cached_tokens, at, cache_write_tokens, ok, web_searches) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                   (self._business, message_id, role, model, input_tokens, output_tokens, cached_tokens, at,
-                   cache_write_tokens, int(ok)))
+                   cache_write_tokens, int(ok), web_searches))
+
+    def web_lookups_between(self, start: datetime, end: datetime) -> int:
+        """How many web lookups this business made from `start` up to, not
+        including, `end`: the "searcher" rows of the call log. Every request
+        counts, so a lookup the server paused and resumed counts as 2, a
+        message that is searched for again after a failure counts again,
+        and a failed lookup counts too, because it was paid for."""
+        return self._rows("SELECT COUNT(*) AS n FROM model_calls WHERE business=? AND role='searcher'"
+                          " AND datetime(at)>=datetime(?) AND datetime(at)<datetime(?)",
+                          (self._business, _utc(start), _utc(end)))[0]["n"]
 
     def model_calls(self) -> list[dict[str, Any]]:
         return self._rows("SELECT * FROM model_calls WHERE business=? ORDER BY id", (self._business,))

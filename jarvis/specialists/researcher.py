@@ -6,15 +6,22 @@ Four steps, two of them fixed code:
   2. code   the privacy gate refuses a query with internal details in it
   3. code   the search itself, which is given the query and nothing else
   4. model  writes the reply from the search results only
+
+Before step 1, code checks the day's limit (max_web_lookups_per_day in
+settings.json). When it is used up nothing runs: a fixed line is the reply.
 """
 
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
 from typing import Any
 
 from jarvis import privacy, prompt_parts, websearch
+from jarvis.context import Business
+from jarvis.settings import Settings
 from jarvis.specialists import base
+from jarvis.store import BusinessStore
 
 QUERY_SCHEMA = {
     "type": "object",
@@ -25,6 +32,8 @@ QUERY_SCHEMA = {
 # Said in the group when the gate refuses. It never repeats the query: the
 # query is exactly the thing that may not be shown around.
 SEARCH_BLOCKED = "Maaf, aku nggak bisa cari itu di internet, soalnya ada detail internal di dalamnya 🙏"
+# Said in the group when today's lookups are used up (max_web_lookups_per_day in settings.json).
+SEARCH_LIMIT_REACHED = "Maaf, jatah cari di internet hari ini sudah habis 🙏 besok aku bisa cek lagi ya"
 MAX_SHOWN_CHARS = 200  # how much of a query or a refusal reason is shown on in a prompt or a note
 
 
@@ -42,6 +51,8 @@ class Researcher:
         status, query, results = self._search(turn, user)
         if status == "blocked":
             return {"actions": [], "reply": {"kind": "answer", "text": SEARCH_BLOCKED}}
+        if status == "limit reached":
+            return {"actions": [], "reply": {"kind": "answer", "text": SEARCH_LIMIT_REACHED}}
 
         system = prompt_parts.system_prompt(turn.root, "researcher_answer", turn.business, turn.knowledge,
                                             turn.settings)
@@ -52,10 +63,20 @@ class Researcher:
     def _search(self, turn: base.Turn, user: str) -> tuple[str, str, list[dict[str, str]]]:
         """Steps 1 to 3. Returns (status line for the answer prompt, query, results)."""
         searcher = turn.searcher
-        if searcher is None or not getattr(searcher, "available", True):
+        limit = int(turn.settings.caps["max_web_lookups_per_day"])
+        if searcher is None or not getattr(searcher, "available", True) or limit == 0:
             turn.notes.append({"kind": "search_not_configured",
-                               "detail": "someone asked for a web lookup, but no web search is set up"})
+                               "detail": "someone asked for a web lookup, but " + (
+                                   "web lookups are switched off (max_web_lookups_per_day is 0)" if limit == 0
+                                   else "no web search is set up")})
             return "not searched: web search is not switched on for Jarvis yet", "", []
+        now = turn.trigger.sent_at
+        if lookups_left(turn.store, turn.business, turn.settings, now) <= 0:
+            today = now.astimezone(turn.business.tz).date().isoformat()
+            turn.notes.append({"kind": "search_limit_reached",  # the pipeline writes this note once per day
+                               "detail": f"the limit of {limit} web lookups a day was reached on {today}; "
+                                         "people who asked for more were told to ask again tomorrow"})
+            return "limit reached", "", []
 
         system = prompt_parts.system_prompt(turn.root, "researcher_query", turn.business, turn.knowledge,
                                             turn.settings)
@@ -79,6 +100,16 @@ class Researcher:
         query = " ".join(query.split())
         results = websearch.tidy(searcher.search(query), caps["max_search_results"], caps["max_search_result_chars"])
         return "searched", query, results
+
+
+def lookups_left(store: BusinessStore, business: Business, settings: Settings, now: datetime) -> int:
+    """How many web lookups this business may still make today. The day
+    runs from midnight to the next midnight in the business's own timezone;
+    `now` is the time of the message being answered, never the computer's
+    clock."""
+    midnight = now.astimezone(business.tz).replace(hour=0, minute=0, second=0, microsecond=0)
+    used = store.web_lookups_between(midnight, midnight + timedelta(days=1))
+    return int(settings.caps["max_web_lookups_per_day"]) - used
 
 
 def _one_line(text: str) -> str:
