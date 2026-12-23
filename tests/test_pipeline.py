@@ -117,6 +117,20 @@ def test_model_calls_and_tokens_are_recorded(root):
     row = j.store.for_business("alpha").model_calls()[0]
     assert (res.input_tokens, res.output_tokens) == (100, 7)
     assert (row["role"], row["cached_tokens"], row["message_id"]) == ("assistant", 80, "m1")
+    assert (row["cache_write_tokens"], row["ok"]) == (0, 1)
+
+
+def test_a_failed_call_that_was_paid_for_is_logged_with_its_tokens(root):
+    from jarvis.types import ModelReply
+    cut_off = ModelError("model stopped with stop_reason=max_tokens")
+    cut_off.usage = ModelReply(data={}, model="m", input_tokens=900, output_tokens=50, cached_tokens=100,
+                               cache_write_tokens=700)
+    j, _ = make(root, [cut_off])
+    res = j.handle(msg("@Jarvis hai", mentions_jarvis=True))
+    row = j.store.for_business("alpha").model_calls()[0]
+    assert res.status == "error" and (res.model_calls, res.input_tokens, res.output_tokens) == (1, 900, 50)
+    assert (row["ok"], row["model"], row["input_tokens"], row["cached_tokens"], row["cache_write_tokens"]) == (
+        0, "m", 900, 100, 700)
 
 
 def test_same_message_delivered_twice_is_decided_once(root):
@@ -172,4 +186,7 @@ def test_not_spoken_to_and_the_model_fails_stays_silent(root):
 def test_model_calls_are_logged_even_when_the_message_fails(root):
     j, _ = make(root, [{"route": "assistant", "reason": "task"}, ModelError("boom")])
     j.handle(msg("di antar cat besok ya"))
-    assert [c["role"] for c in j.store.for_business("alpha").model_calls()] == ["router"]
+    calls = j.store.for_business("alpha").model_calls()
+    # The call that failed is on record too, marked not ok, with the model it was meant for.
+    assert [(c["role"], c["ok"], c["model"]) for c in calls] == [("router", 1, "scripted"),
+                                                                 ("assistant", 0, "test-big-model")]

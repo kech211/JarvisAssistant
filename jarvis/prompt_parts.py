@@ -38,15 +38,34 @@ CUT_MARK = "…[dipotong]"  # put where a long text was cut, so the model knows 
 
 
 # --- system part ------------------------------------------------------------
-def documents_shown(knowledge: Knowledge, max_chars: int) -> tuple[list[tuple[str, str]], list[str]]:
-    """The knowledge documents that go into a prompt, in name order, and the
-    names of those left out. Documents are added whole until the next one
-    would pass `max_chars`; from there on they are left out (never cut in
-    the middle: half a rule is worse than no rule)."""
+def _all_documents(file_name: str) -> bool:
+    return True
+
+
+def _people_documents(file_name: str) -> bool:
+    return "people" in file_name.lower()
+
+
+# Which knowledge documents each prompt gets. THE one place that decides it.
+# The SOP expert answers from the documents, so it gets all of them. The
+# Assistant only needs to know who is who (rules and prices are the SOP
+# expert's job), so it gets the people document(s). A prompt that is not
+# listed here gets no documents, and none are loaded for it.
+DOCUMENTS_FOR = {"sop_expert": _all_documents, "assistant": _people_documents}
+
+
+def documents_shown(knowledge: Knowledge, max_chars: int, prompt: str = "sop_expert",
+                    ) -> tuple[list[tuple[str, str]], list[str]]:
+    """The knowledge documents that go into the prompt named `prompt`, in
+    name order, and the names of those left out for size. Documents are
+    added whole until the next one would pass `max_chars`; from there on
+    they are left out (never cut in the middle: half a rule is worse than
+    no rule)."""
+    wanted = DOCUMENTS_FOR.get(prompt)
     kept: list[tuple[str, str]] = []
     left_out: list[str] = []
     used = 0
-    for name, text in knowledge.documents():
+    for name, text in knowledge.documents(wanted) if wanted else []:
         if left_out or used + len(text) > max_chars:
             left_out.append(name)
         else:
@@ -55,24 +74,40 @@ def documents_shown(knowledge: Knowledge, max_chars: int) -> tuple[list[tuple[st
     return kept, left_out
 
 
+def documents_text(kept: list[tuple[str, str]], left_out: list[str]) -> str:
+    """The documents as the prompt shows them. Documents left out for size
+    are named, so the model knows there is more than it can see."""
+    parts = [f'<document name="{name}">\n{text}\n</document>' for name, text in kept]
+    if left_out:
+        parts.append("(not shown: " + ", ".join(left_out) + ")")
+    return "\n\n".join(parts) or "(no documents yet)"
+
+
+def _part(root: Path, name: str) -> str:
+    return (Path(root) / "prompts" / "parts" / f"{name}.md").read_text(encoding="utf-8").strip()
+
+
 def system_prompt(root: Path, prompt: str, business: Business, knowledge: Knowledge,
                   settings: Settings | None = None, routes: str = "") -> str:
-    """`prompt` is the file name in prompts/ without ".md"."""
+    """`prompt` is the file name in prompts/ without ".md". Only what the
+    file asks for with a {{placeholder}} is loaded."""
     template = (Path(root) / "prompts" / f"{prompt}.md").read_text(encoding="utf-8")
-    shown, _ = documents_shown(knowledge, (settings or Settings()).caps["max_knowledge_chars"])
-    documents = "\n\n".join(f'<document name="{name}">\n{text}\n</document>' for name, text in shown)
     fill = {
-        "jarvis_name": business.jarvis_names[0] if business.jarvis_names else "Jarvis",
-        "business_name": business.name,
-        "persona": knowledge.persona() or "(no persona written yet)",
-        "people": people_block(business),
-        "knowledge": documents or "(no documents yet)",
-        "routes": routes,
-        # How to write task actions: one text shared by every specialist, so they all save tasks the same way.
-        "task_actions": (Path(root) / "prompts" / "parts" / "task_actions.md").read_text(encoding="utf-8").strip(),
+        "jarvis_name": lambda: business.jarvis_names[0] if business.jarvis_names else "Jarvis",
+        "business_name": lambda: business.name,
+        "persona": lambda: knowledge.persona() or "(no persona written yet)",
+        "people": lambda: people_block(business),
+        "knowledge": lambda: documents_text(
+            *documents_shown(knowledge, (settings or Settings()).caps["max_knowledge_chars"], prompt)),
+        "routes": lambda: routes,
+        # Texts shared by every specialist, so they all save tasks the same way.
+        "task_actions": lambda: _part(root, "task_actions"),
+        "shared_rules": lambda: _part(root, "shared_rules"),
     }
-    for key, value in fill.items():
-        template = template.replace("{{" + key + "}}", value)
+    for key in ("task_actions", "shared_rules", *(k for k in fill if k not in ("task_actions", "shared_rules"))):
+        mark = "{{" + key + "}}"
+        if mark in template:  # shared parts go in first: they may hold placeholders themselves
+            template = template.replace(mark, fill[key]())
     return template.strip()
 
 

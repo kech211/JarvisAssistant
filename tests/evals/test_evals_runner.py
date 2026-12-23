@@ -356,3 +356,34 @@ def test_cli_says_so_when_the_private_files_are_not_there(monkeypatch, tmp_path,
     assert runner.main(["--cases", str(cases), "--out", str(tmp_path / "out")]) == 2
     err = capsys.readouterr().err
     assert "somewhere else" in err and "JARVIS_BUSINESSES_DIR" in err and not (tmp_path / "out").exists()
+
+
+def test_a_case_file_without_a_business_runs_in_the_only_business(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("JARVIS_BUSINESSES_DIR", raising=False)
+    cases = tmp_path / "cases.json"
+    cases.write_text(json.dumps({"cases": [{
+        "id": "N1", "now": "2027-01-05T08:05:00+07:00", "open_tasks": [],
+        "chat": [{"time": "08.05", "from": "Santi", "text": "pagi semua"}],
+        "expected": {"outcome": "quiet", "actions": [], "reply": {"kind": "none"}, "handler": None}}]}), encoding="utf-8")
+    args = ["--model", "scripted-quiet", "--cases", str(cases), "--out", str(tmp_path / "out")]
+    assert runner.main([*args, "--businesses", str(adapter.REPO_ROOT / "businesses")]) == 0  # one business: use it
+    assert "1 of 1 passed" in capsys.readouterr().out
+    from tests.conftest import FIXTURES
+    assert runner.main([*args, "--businesses", str(FIXTURES)]) == 2  # two businesses: it must be named
+    assert "business_key" in capsys.readouterr().err
+
+
+def test_a_mistyped_businesses_folder_is_said_plainly(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("JARVIS_BUSINESSES_DIR", str(tmp_path / "bussineses"))
+    code = runner.main(["--model", "scripted-quiet", "--out", str(tmp_path / "out"),
+                        "--cases", str(adapter.REPO_ROOT / "evals" / "cases" / "example-cases.json")])
+    err = capsys.readouterr().err
+    assert code == 2 and "folder not found" in err and "bussineses" in err and "JARVIS_BUSINESSES_DIR" in err
+
+
+def test_two_runs_in_the_same_second_get_their_own_folders(tmp_path):
+    from datetime import datetime
+    now = datetime(2027, 1, 5, 10, 0, 0)
+    first, second, third = (runner.new_run_folder(tmp_path, now) for _ in range(3))
+    assert first.name == "20270105-100000" and len({first, second, third}) == 3
+    assert all(folder.is_dir() and folder.parent == tmp_path for folder in (first, second, third))

@@ -108,6 +108,9 @@ class FakeBusinessStore:
     def seed_task(self, **kwargs):
         self.seeded.append(kwargs)
 
+    def mark_decided(self, group_id, message_id):
+        self.decided_through = message_id
+
 
 class FakeStore:
     def __init__(self):

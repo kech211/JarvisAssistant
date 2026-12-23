@@ -37,6 +37,11 @@
     "max_user_prompt_chars": 24000,
     "max_knowledge_chars": 60000,
     "max_search_results": 5,
-    "max_search_result_chars": 500
+    "max_search_result_chars": 500,
+    "sqlite_busy_timeout_ms": 5000
+  },
+  "prices": {
+    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125},
+    "claude-sonnet-5-6": {"input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.50}
   }
 }

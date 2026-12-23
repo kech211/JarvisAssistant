@@ -27,8 +27,9 @@ def choose(turn: base.Turn, specialists: list[str], allow_quiet: bool = True) ->
     """Returns one of `specialists`, or "quiet" when that is allowed.
     Someone who spoke to Jarvis is waiting, so then quiet is not allowed."""
     routes = "\n".join(f"- {name}: {base.get(name).route_description}" for name in specialists)
-    system = prompt_parts.system_prompt(turn.root, "router", turn.business, turn.knowledge, turn.settings,
-                                        routes=routes)
+    # Two prompt files: the one for someone who is waiting never offers "quiet".
+    system = prompt_parts.system_prompt(turn.root, "router" if allow_quiet else "router_mentioned", turn.business,
+                                        turn.knowledge, turn.settings, routes=routes)
     user = prompt_parts.user_prompt(turn.business, turn.store, turn.trigger, turn.mentioned, turn.settings,
                                     brief=True)
     answer = turn.model.complete(role="router", system=system, user=user,

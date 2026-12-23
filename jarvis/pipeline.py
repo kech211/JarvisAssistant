@@ -11,6 +11,7 @@ Nothing here sends anything to WhatsApp; replies only land in `outbox`.
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,10 @@ from jarvis.types import IncomingMessage, ModelClient, ModelError, ModelReply, R
 log = logging.getLogger("jarvis")
 
 
+# Notes that describe the business's files, not one message: written once per distinct text.
+ONCE_PER_DETAIL = ("knowledge_too_large", "knowledge_unreadable")
+
+
 class BudgetExceeded(ModelError):
     """One message tried to use more model calls than settings allow."""
 
@@ -37,23 +42,38 @@ class _Meter:
     """Stands between Jarvis and the model for ONE message: counts calls,
     stops at the cap, and writes every call to the store."""
 
-    def __init__(self, model: ModelClient, store: BusinessStore, message_id: str, cap: int, at: str):
+    def __init__(self, model: ModelClient, store: BusinessStore, message_id: str, cap: int, at: str,
+                 models: dict[str, str] | None = None):
         self._model, self._store, self._message_id, self._cap, self._at = model, store, message_id, cap, at
+        self._models = models or {}  # role -> model id, to name the model of a call that failed
         self.calls = self.input_tokens = self.output_tokens = 0
 
     def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
         if self.calls >= self._cap:
             raise BudgetExceeded(f"call budget of {self._cap} per message reached before '{role}'")
         self.calls += 1
-        answer = self._model.complete(role=role, system=system, user=user, schema=schema)
+        try:
+            answer = self._model.complete(role=role, system=system, user=user, schema=schema)
+        except Exception as err:
+            # A failed call is logged too. When the model did answer (cut off,
+            # not JSON) the client hangs what it cost on the error as `usage`.
+            self._log(role, getattr(err, "usage", None), ok=False)
+            raise
         if not isinstance(answer, ModelReply) or not isinstance(answer.data, dict):
+            self._log(role, answer if isinstance(answer, ModelReply) else None, ok=False)
             raise ModelError(f"'{role}' returned something that is not a JSON object")
-        self.input_tokens += answer.input_tokens
-        self.output_tokens += answer.output_tokens
-        self._store.log_model_call(message_id=self._message_id, role=role, model=answer.model,
-                                   input_tokens=answer.input_tokens, output_tokens=answer.output_tokens,
-                                   cached_tokens=answer.cached_tokens, at=self._at)
+        self._log(role, answer, ok=True)
         return answer
+
+    def _log(self, role: str, used: ModelReply | None, ok: bool) -> None:
+        used = used if isinstance(used, ModelReply) else ModelReply(data={})
+        self.input_tokens += used.input_tokens
+        self.output_tokens += used.output_tokens
+        self._store.log_model_call(message_id=self._message_id, role=role,
+                                   model=used.model or self._models.get(role, ""),
+                                   input_tokens=used.input_tokens, output_tokens=used.output_tokens,
+                                   cached_tokens=used.cached_tokens, cache_write_tokens=used.cache_write_tokens,
+                                   ok=ok, at=self._at)
 
 
 class _SearchMeter:
@@ -69,16 +89,23 @@ class _SearchMeter:
         if self.searches >= self._cap:
             raise BudgetExceeded(f"search budget of {self._cap} per message reached")
         self.searches += 1
-        results = self._searcher.search(query)
-        used = getattr(self._searcher, "last_usage", None)
-        if used:  # the search was itself a model call: it is counted and logged like one
+        try:
+            return self._searcher.search(query)
+        finally:  # a search that fails has still cost money: count and log it either way
+            self._count(getattr(self._searcher, "last_usage", None))
+
+    def _count(self, used: dict[str, Any] | None) -> None:
+        """A search done by a model is one or two API requests. Each is
+        counted and logged like a model call."""
+        for request in (used or {}).get("requests") or ([used] if used else []):
             self.model_calls += 1
-            self.input_tokens += used["input_tokens"]
-            self.output_tokens += used["output_tokens"]
+            self.input_tokens += request["input_tokens"]
+            self.output_tokens += request["output_tokens"]
             self._store.log_model_call(message_id=self._message_id, role="searcher", model=used["model"],
-                                       input_tokens=used["input_tokens"], output_tokens=used["output_tokens"],
-                                       cached_tokens=0, at=self._at)
-        return results
+                                       input_tokens=request["input_tokens"], output_tokens=request["output_tokens"],
+                                       cached_tokens=request.get("cached_tokens", 0),
+                                       cache_write_tokens=request.get("cache_write_tokens", 0),
+                                       ok=request.get("ok", True), at=self._at)
 
 
 class Jarvis:
@@ -92,7 +119,7 @@ class Jarvis:
         self.root = Path(root)
         self.settings = settings or load_settings(self.root)
         self.registry = Registry.load(self.root, businesses_dir)
-        self.store = Store(db_path)
+        self.store = Store(db_path, busy_timeout_ms=int(self.settings.caps["sqlite_busy_timeout_ms"]))
         self.model = model
         self.ignored_unknown_groups = 0
         for business in self.registry.all():
@@ -112,30 +139,32 @@ class Jarvis:
         result.status = "quiet"
         at = msg.sent_at.isoformat(timespec="seconds")
         caps = self.settings.caps
-        meter = _Meter(self.model, bs, msg.message_id, int(caps["max_model_calls_per_message"]), at)
+        meter = _Meter(self.model, bs, msg.message_id, int(caps["max_model_calls_per_message"]), at,
+                       self.settings.models)
         searches = _SearchMeter(self.searcher, bs, msg.message_id, int(caps["max_search_calls_per_message"]), at)
         mentioned = False
+        notes: list[dict[str, str]] = []  # what a specialist leaves for the owner's page; kept even when the turn fails
         try:
             if bs.message(msg.group_id, msg.message_id)["decided"]:
                 return result  # the same message delivered twice is decided once
-            quoted = bs.message(msg.group_id, msg.reply_to) if msg.reply_to else None
-            mentioned = msg.mentions_jarvis or bool(quoted and quoted["sender"] == "Jarvis")
-            proposed = self._think(msg, found, bs, meter, searches, mentioned, result)
+            mentioned = self._spoken_to(msg, bs)
+            proposed = self._think(msg, found, bs, meter, searches, mentioned, result, notes)
             # Everything this message changes is saved together or not at all.
             # After a failure no task is left behind, the message is not
             # marked decided, and a second delivery starts clean.
             with bs.transaction():
                 if proposed is not None:
                     self._act(msg, found, bs, proposed, mentioned, result)
-                bs.mark_decided(msg.group_id, msg.message_id)
+                self._write_notes(bs, notes, msg, at)
+                bs.mark_decided(msg.group_id, msg.message_id)  # with the earlier bubbles of its burst
         except BudgetExceeded as err:
-            self._fail(result, bs, msg, "budget_exceeded", err, at, mentioned)
+            self._fail(result, bs, msg, "budget_exceeded", err, at, mentioned, notes)
         except ModelError as err:
-            self._fail(result, bs, msg, "model_error", err, at, mentioned)
+            self._fail(result, bs, msg, "model_error", err, at, mentioned, notes)
         except Exception as err:  # a bug must never lose a message or crash the caller
             log.exception("unexpected error while handling %s", msg.message_id)
-            self._fail(result, bs, msg, "internal_error", err, at, mentioned)
-        # A web search done by a model is one more call, allowed by its own cap.
+            self._fail(result, bs, msg, "internal_error", err, at, mentioned, notes)
+        # A web search done by a model adds its own requests, allowed by its own cap.
         result.model_calls = meter.calls + searches.model_calls
         result.input_tokens = meter.input_tokens + searches.input_tokens
         result.output_tokens = meter.output_tokens + searches.output_tokens
@@ -173,14 +202,28 @@ class Jarvis:
                                  detail=clean(f"message from someone not on the roster, shown as '{msg.sender_name}'"))
         return result, found, bs
 
+    def _spoken_to(self, msg: IncomingMessage, bs: BusinessStore) -> bool:
+        """Was Jarvis mentioned or replied to? People type in bursts, so the
+        earlier bubbles of this burst count too: the messages of this group
+        that were stored but not decided yet (the WhatsApp connection calls
+        `handle` only on the last bubble). Only bubbles the model is shown
+        count, so an old undecided mention cannot wake Jarvis days later."""
+        since = msg.sent_at - timedelta(hours=float(self.settings.caps["recent_window_hours"]))
+        this = {"reply_to": msg.reply_to, "mentions_jarvis": msg.mentions_jarvis}
+        for row in [this, *bs.waiting_before(msg.group_id, msg.message_id, since)]:
+            quoted = bs.message(msg.group_id, row["reply_to"]) if row["reply_to"] else None
+            if row["mentions_jarvis"] or (quoted and quoted["sender"] == "Jarvis"):
+                return True
+        return False
+
     def _think(self, msg: IncomingMessage, found, bs: BusinessStore, meter: _Meter, searches: _SearchMeter,
-               mentioned: bool, result: Result) -> dict[str, Any] | None:
+               mentioned: bool, result: Result, notes: list[dict[str, str]]) -> dict[str, Any] | None:
         """The model calls. Returns what the specialist proposes, or None
         for "stay quiet". Nothing is changed here except the call log."""
         business = found.business
         turn = base.Turn(root=self.root, business=business, store=bs, knowledge=Knowledge(business), model=meter,
                          settings=self.settings, trigger=msg, sender=found.member, mentioned=mentioned,
-                         searcher=searches)
+                         searcher=searches, notes=notes)
 
         enabled = list(dict.fromkeys(business.specialists))
         # Some specialists (SOP expert, Researcher) only speak when Jarvis is
@@ -203,10 +246,9 @@ class Jarvis:
             group_id=msg.group_id, now=msg.sent_at)
         result.reply = reply_policy.apply(
             mentioned=mentioned, applied=result.actions, rejected=result.rejected, proposed=proposed["reply"],
-            max_chars=int(self.settings.caps["max_reply_chars"]))
+            max_chars=int(self.settings.caps["max_reply_chars"]),
+            keep_answer=getattr(base.get(result.route), "answer_is_kept", False))
         at = msg.sent_at.isoformat(timespec="seconds")
-        for note in proposed.get("attention") or []:  # for the owner's page: "Jarvis did not know", and the like
-            bs.add_attention(kind=note["kind"], detail=clean(note["detail"]), message_id=msg.message_id, at=at)
         if result.reply.text:
             bs.add_outbox(group_id=msg.group_id, kind="text", text=result.reply.text,
                           in_reply_to=msg.message_id, at=at)
@@ -215,13 +257,27 @@ class Jarvis:
                           in_reply_to=msg.message_id, at=at)
         result.status = "handled"
 
+    def _write_notes(self, bs: BusinessStore, notes: list[dict[str, str]], msg: IncomingMessage, at: str) -> None:
+        """The specialist's notes for the owner's page ("Jarvis did not
+        know", "search blocked", ...). A note about the business's files is
+        the same on every message, so it is written once, not every time."""
+        for note in notes:
+            detail = clean(note["detail"])
+            if note["kind"] in ONCE_PER_DETAIL and bs.has_attention(note["kind"], detail):
+                continue
+            bs.add_attention(kind=note["kind"], detail=detail, message_id=msg.message_id, at=at)
+
     def _fail(self, result: Result, bs: BusinessStore, msg: IncomingMessage, kind: str, err: Exception, at: str,
-              mentioned: bool) -> None:
+              mentioned: bool, notes: list[dict[str, str]]) -> None:
         """Nothing was saved (the transaction was undone), so the Result says so."""
         result.status, result.error = "error", f"{type(err).__name__}: {err}"
         result.actions, result.rejected, result.reply = [], [], Reply(kind="none")
         try:
+            if any(row["in_reply_to"] == msg.message_id and row["group_id"] == msg.group_id
+                   and row["text"] == reply_policy.TROUBLE for row in bs.outbox()):
+                return  # this message failed before and was delivered again: one apology and one note are enough
             bs.add_attention(kind=kind, detail=clean(result.error), message_id=msg.message_id, at=at)
+            self._write_notes(bs, notes, msg, at)  # gathered before the failure; written after the rollback
             if mentioned:  # someone spoke to Jarvis: one honest line beats silence
                 result.reply = Reply(kind="answer", text=reply_policy.TROUBLE)
                 bs.add_outbox(group_id=msg.group_id, kind="text", text=result.reply.text,

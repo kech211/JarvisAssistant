@@ -1,9 +1,7 @@
-data/*.db
+data/
 __pycache__/
 .pytest_cache/
 local/
 .env
 evals/runs/
 private/
-# everything Jarvis writes while running: database, its side files, connection.json
-data/

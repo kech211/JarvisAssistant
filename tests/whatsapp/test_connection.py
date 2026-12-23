@@ -79,7 +79,7 @@ def test_a_burst_gets_one_decision_on_its_last_bubble_after_the_group_pauses(lab
     l.run(40)
     assert [c["role"] for c in l.model.calls] == ["router", "assistant"], "one decision for the whole burst"
     assert "lem epoxy 2 set" in l.model.calls[1]["user"] and "amplas 5 lembar" in l.model.calls[1]["user"]
-    assert [l.alpha.message(GROUP, f"A{i}")["decided"] for i in range(3)] == [0, 0, 1]
+    assert [l.alpha.message(GROUP, f"A{i}")["decided"] for i in range(3)] == [1, 1, 1], "the core marks the whole burst decided"
     assert l.waha.sends() == [("reaction", GROUP, "📝", f"false_{GROUP}_A2_sim:ana")]
 
 

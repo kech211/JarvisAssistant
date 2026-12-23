@@ -16,6 +16,19 @@ def test_settings_are_read_from_the_file(tmp_path):
     assert load_settings(tmp_path / "nowhere").models == {}
 
 
+def test_cache_lifetime_and_prices_are_optional_and_checked(tmp_path):
+    import pytest
+    s = load_settings(write_settings(tmp_path))
+    assert s.cache_ttl == {} and s.prices == {} and s.caps["sqlite_busy_timeout_ms"] == 5000
+    (tmp_path / "settings.json").write_text(json.dumps(
+        {"cache_ttl": {"router": "1h", "assistant": "off"}, "prices": {"m": {"input": 1, "output": 2}}}))
+    s = load_settings(tmp_path)
+    assert s.cache_ttl == {"router": "1h", "assistant": "off"} and s.prices["m"]["output"] == 2
+    (tmp_path / "settings.json").write_text(json.dumps({"cache_ttl": {"router": "2h"}}))
+    with pytest.raises(ValueError, match="cache_ttl"):
+        load_settings(tmp_path)
+
+
 def test_the_real_settings_file_names_a_model_per_role_and_every_cap():
     """Says nothing about WHICH model: swapping one must not fail a test."""
     s = load_settings(REPO)

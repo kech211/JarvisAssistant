@@ -15,7 +15,7 @@ from jarvis.settings import Settings
 from jarvis.types import ModelError
 
 SEARCH_TOOL = {"type": "web_search_20260318", "name": "web_search", "max_uses": 3}
-MAX_RESUMES = 3  # a server-side search may pause; resume it this many times at most
+MAX_REQUESTS = 2  # one search is at most two API requests: the first, and one resume when the server pauses
 DEFAULT_MAX_TOKENS = 4000
 
 SEARCH_SYSTEM = (
@@ -68,18 +68,22 @@ class NoSearcher:
 
 
 class AnthropicWebSearcher:
-    """The real thing: one separate model call that is given the query only
-    and uses the API's server-side web search tool."""
+    """The real thing: a separate model call that is given the query only
+    and uses the API's server-side web search tool. One search is at most
+    MAX_REQUESTS API requests, and every request is counted."""
 
     available = True
 
     def __init__(self, settings: Settings, sdk: Any = None):
         self._settings = settings
         self._sdk = sdk  # tests pass a fake here
-        self.last_usage: dict[str, Any] | None = None  # model and tokens of the latest search, for the call log
+        # What the latest search cost, for the call log: the model, the
+        # token totals, and one entry per API request that was made (also
+        # the ones that failed). None when nothing was sent.
+        self.last_usage: dict[str, Any] | None = None
 
     def search(self, query: str) -> list[dict[str, str]]:
-        from jarvis.anthropic_client import create_message, json_object_from, tokens_of
+        from jarvis.anthropic_client import create_message, json_object_from, usage_of
 
         self.last_usage = None
         model = self._settings.models.get("searcher")
@@ -88,7 +92,7 @@ class AnthropicWebSearcher:
         if self._sdk is None:
             import anthropic
             self._sdk = anthropic.Anthropic()  # takes the key from the environment
-        request = dict(
+        request: dict[str, Any] = dict(
             model=model,
             max_tokens=self._settings.max_output_tokens.get("searcher", DEFAULT_MAX_TOKENS),
             system=SEARCH_SYSTEM,
@@ -96,19 +100,32 @@ class AnthropicWebSearcher:
             output_config={"format": {"type": "json_schema", "schema": RESULTS_SCHEMA}},
         )
         messages: list[dict[str, Any]] = [{"role": "user", "content": query}]  # the query and nothing else
-        used_in = used_out = 0
-        for _ in range(MAX_RESUMES + 1):
-            response = create_message(self._sdk, messages=messages, **request)
-            tokens_in, tokens_out, _cached = tokens_of(response)
-            used_in, used_out = used_in + tokens_in, used_out + tokens_out
-            if response.stop_reason != "pause_turn":
-                break
-            # The server paused a long search: hand its answer back unchanged and it goes on.
-            messages = messages + [{"role": "assistant", "content": response.content}]
-        self.last_usage = {"model": getattr(response, "model", model) or model,
-                           "input_tokens": used_in, "output_tokens": used_out}
-        results = json_object_from(response).get("results")
-        return results if isinstance(results, list) else []
+        made: list[dict[str, Any]] = []
+        try:
+            for _ in range(MAX_REQUESTS):
+                # Counted before it is sent: a failed request is one too.
+                made.append({"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0,
+                             "ok": False})
+                response = create_message(self._sdk, messages=messages, **request)
+                model = getattr(response, "model", model) or model
+                made[-1] = {**usage_of(response), "ok": True}
+                if response.stop_reason != "pause_turn":
+                    break
+                # The server paused a long search: hand its answer back unchanged,
+                # in the same container, and it goes on where it stopped.
+                messages = messages + [{"role": "assistant", "content": response.content}]
+                container = getattr(getattr(response, "container", None), "id", None)
+                if container:
+                    request["container"] = container
+            try:
+                results = json_object_from(response).get("results")  # still paused after the resume: a ModelError
+            except ModelError:
+                made[-1]["ok"] = False  # answered, but with nothing usable
+                raise
+            return results if isinstance(results, list) else []
+        finally:  # also when the search raised: what it cost stays on record
+            self.last_usage = {"model": model, "input_tokens": sum(r["input_tokens"] for r in made),
+                               "output_tokens": sum(r["output_tokens"] for r in made), "requests": made}
 
 
 def tidy(results: Any, max_results: int, max_chars: int) -> list[dict[str, str]]:

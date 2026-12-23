@@ -90,3 +90,13 @@ def test_with_several_businesses_one_must_be_named(root, tmp_path, capsys):
 def test_no_real_search_without_the_real_model(root):
     from jarvis.websearch import NoSearcher
     assert isinstance(sim.build(root, ":memory:", "scripted", FIXTURES).searcher, NoSearcher)
+
+
+def test_a_mistyped_businesses_folder_is_a_clear_error_not_a_traceback(root, monkeypatch, tmp_path):
+    import pytest
+    from jarvis.context import RegistryError
+    monkeypatch.setenv("JARVIS_BUSINESSES_DIR", str(tmp_path / "bussineses"))
+    with pytest.raises(RegistryError, match="folder not found"):
+        sim.build(root, ":memory:", "scripted")
+    with pytest.raises(SystemExit, match="folder not found.*bussineses.*JARVIS_BUSINESSES_DIR"):
+        sim.main(["--tasks", "--db", ":memory:", "--root", str(root)])

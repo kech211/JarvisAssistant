@@ -74,7 +74,7 @@ def test_a_link_cannot_pull_in_another_business_file(root):
     (alpha / "knowledge" / "zz-borrowed.md").symlink_to(beta / "knowledge" / "rules.md")
     (alpha / "knowledge" / "own-link.md").symlink_to(alpha / "knowledge" / "rules.md")  # inside the folder: fine
     k = Knowledge(Registry.load(root).get("alpha"))
-    assert [name for name, _ in k.documents()] == ["own-link.md", "rules.md"]
+    assert [name for name, _ in k.documents()] == ["own-link.md", "people.md", "rules.md"]
     assert "BETA-SECRET-RULE" not in " ".join(text for _, text in k.documents())
 
     (alpha / "persona.md").unlink()

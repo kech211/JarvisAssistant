@@ -101,7 +101,7 @@ def test_play_case_seeds_tasks_stores_history_and_handles_the_last(case_by_id, h
     result = adapter.play_case(case, model="the-model", make_jarvis=make_jarvis)
     j = made[0]
     assert len(made) == 1 and j.model == "the-model"
-    assert j.store.asked_for == ["example-toko"]
+    assert set(j.store.asked_for) == {"example-toko"}
     seeded = j.store.business_store.seeded
     assert [(t["id"], t["status"]) for t in seeded] == [("T1", "done"), ("T6", "open")]
     assert set(seeded[0]) == {"id", "name", "owner", "deadline", "items", "status"}
@@ -136,3 +136,34 @@ def test_a_fresh_jarvis_is_made_for_every_case(case_by_id, helpers):
     adapter.play_case(case_by_id["E01"], None, make_jarvis)
     adapter.play_case(case_by_id["E02"], None, make_jarvis)
     assert len(made) == 2 and made[0] is not made[1]
+
+
+def test_a_history_line_from_nobody_on_the_roster_makes_the_case_an_error(helpers):
+    from jarvis.evals import runner
+    case = {"id": "H1", "now": "2027-01-05T08:05:00+07:00", "open_tasks": [], "business_key": "example-toko",
+            "chat": [{"time": "08.00", "from": "Santy", "text": "besok antar ya"},  # a typo in the name
+                     {"time": "08.05", "from": "Dimas", "text": "siap bu"}],
+            "expected": {"outcome": "quiet", "actions": [], "reply": {"kind": "none"}, "handler": None}}
+    record = runner.run_case(case, runner.ScriptedQuietClient(), lambda model: helpers.FakeJarvis(model))
+    assert record["state"] == "error" and "Santy" in record["error"] and "roster" in record["error"]
+    case["chat"][0]["from"] = "Jarvis"  # Jarvis's own lines are fine
+    assert runner.run_case(case, runner.ScriptedQuietClient(), lambda model: helpers.FakeJarvis(model))["state"] == "passed"
+
+
+def test_history_that_jarvis_already_answered_is_not_an_open_burst(case_by_id):
+    """In live use a message Jarvis answered was decided. The adapter says
+    the same of the history, so an old mention does not count as spoken-to."""
+    from jarvis.evals import runner
+    from jarvis.models import ScriptedClient
+    case = {"id": "H2", "now": "2027-01-05T09:00:00+07:00", "open_tasks": [], "business_key": "example-toko",
+            "chat": [{"time": "08.00", "from": "Santi", "text": "@Jarvis hai", "mentions": ["Jarvis"]},
+                     {"time": "08.01", "from": "Jarvis", "text": "hai Bu"},
+                     {"time": "09.00", "from": "Dimas", "text": "panas ya hari ini"}]}
+    client = ScriptedClient([{"route": "quiet", "reason": ""}])
+    result = adapter.play_case(case, client, runner.adapter.make_jarvis_from(adapter.REPO_ROOT / "businesses"))
+    assert result.status == "quiet" and "mentioned or replied to: no" in client.calls[0]["user"]
+    # Without a Jarvis line in between, the mention and the last bubble are one burst.
+    del case["chat"][1]
+    client = ScriptedClient([{"route": "assistant", "reason": ""}, {"actions": [], "reply": {"kind": "answer", "text": "iya Mas"}}])
+    result = adapter.play_case(case, client, runner.adapter.make_jarvis_from(adapter.REPO_ROOT / "businesses"))
+    assert result.reply.text == "iya Mas" and "mentioned or replied to: yes" in client.calls[0]["user"]
