@@ -1,0 +1,65 @@
+"""The command line: preview, the connection file, and the settings block."""
+
+import json
+from datetime import timedelta
+
+from jarvis.page.__main__ import main, read_connection
+from jarvis.page.config import load_page_config
+from tests.conftest import FIXTURES, NOW
+from tests.page.conftest import stamp
+
+
+def test_preview_with_pretend_tasks_needs_no_google(tmp_path, root, capsys):
+    out = tmp_path / "page.html"
+    assert main(["preview", "--demo", "--root", str(root), "--businesses", str(FIXTURES), "--out", str(out)]) == 0
+    html = out.read_text(encoding="utf-8")
+    assert "Demo Toko Cat" in html and "Hari ini" in html and "Mungkin tugas?" in html
+
+
+def test_connection_file(tmp_path):
+    path = tmp_path / "connection.json"
+    assert read_connection(None, NOW).connected is None
+    assert read_connection(path, NOW).connected is None  # no file yet
+    path.write_text(json.dumps({"connected": True, "at": stamp(NOW - timedelta(minutes=1))}))
+    assert read_connection(path, NOW).connected is True
+    path.write_text(json.dumps({"connected": True, "at": stamp(NOW - timedelta(minutes=30))}))
+    assert read_connection(path, NOW).connected is False  # stopped being refreshed
+    path.write_text(json.dumps({"connected": False, "at": stamp(NOW)}))
+    assert read_connection(path, NOW).connected is False
+    path.write_text("not json")
+    assert read_connection(path, NOW).connected is False
+
+
+def test_page_settings_block_is_optional(tmp_path):
+    assert load_page_config(tmp_path).silent_after_days == 3
+    (tmp_path / "settings.json").write_text(json.dumps({"page": {"silent_after_days": 5, "unknown": 1}}))
+    config = load_page_config(tmp_path)
+    assert config.silent_after_days == 5 and config.language == "id"
+
+
+def test_silent_days_setting_is_used(world):
+    from dataclasses import replace
+    from jarvis.page.view import draw
+    world.task(world.alpha, "Quiet", days_old=4)
+    world.config = replace(world.config, silent_after_days=5)
+    assert "Silent" not in str(draw(world.registry, world.store, world.now, world.config, draw_id="d")[0].values())
+
+
+def test_sync_without_sheet_settings_idles_instead_of_stopping(root, monkeypatch, capsys):
+    """Under "restart always" a command that stops is started again for ever."""
+    import pytest
+    import jarvis.page.__main__ as cli
+    for name in ("JARVIS_SHEET_ID", "JARVIS_SHEET_KEY_JSON", "JARVIS_SHEET_KEY_FILE"):
+        monkeypatch.delenv(name, raising=False)
+
+    class Waited(Exception):
+        pass
+
+    def fake_idle(seconds):
+        raise Waited
+    monkeypatch.setattr(cli, "idle", fake_idle)
+    with pytest.raises(Waited):
+        cli.main(["sync", "--root", str(root), "--db", ":memory:"])
+    said = capsys.readouterr().out
+    assert "idle" in said and "JARVIS_SHEET_ID and JARVIS_SHEET_KEY_JSON" in said
+    assert cli.main(["sync", "--once", "--root", str(root), "--db", ":memory:"]) == 1  # asked for one round: say no

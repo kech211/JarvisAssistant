@@ -1,0 +1,122 @@
+"""Settings and words of the page.
+
+Numbers that decide what shows up live in PageConfig. Every word the owner
+reads lives in WORDS, so the page can be reworded without touching logic.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class PageConfig:
+    language: str = "id"  # "id" (Indonesian) or "en"
+    silent_after_days: int = 3  # an open task nobody touched for this long is "silent"
+    recent_done_days: int = 7  # how far back the "done" tab looks
+    notes_days: int = 14  # how far back the "Jarvis notes" tab looks
+    notes_on_today_hours: int = 24  # page problems this fresh also show on the first tab
+    push_lasts_until_midnight: bool = True  # "push today" is for today only
+
+
+def load_page_config(root: Path | str) -> PageConfig:
+    """Reads the optional "page" block of <root>/settings.json. Unknown keys are ignored."""
+    path = Path(root) / "settings.json"
+    block = json.loads(path.read_text(encoding="utf-8")).get("page", {}) if path.exists() else {}
+    return checked(PageConfig(), **block)
+
+
+def checked(config: PageConfig, **changes) -> PageConfig:
+    """`config` with the given settings changed. A setting of the wrong kind
+    (text where a number belongs, say) is left at its old value instead of
+    breaking the page."""
+    good = {}
+    for f in fields(PageConfig):
+        if f.name in changes and type(changes[f.name]) is type(getattr(config, f.name)):
+            good[f.name] = changes[f.name]
+    return PageConfig(**{**{f.name: getattr(config, f.name) for f in fields(PageConfig)}, **good})
+
+
+WORDS = {
+    "id": {
+        "tab_today": "Hari ini", "tab_all": "Semua tugas", "tab_done": "Selesai", "tab_notes": "Catatan Jarvis",
+        "title": "Apa yang perlu Ko hari ini?",
+        "status": "Jarvis", "last_read": "Pesan terakhir", "last_check": "Halaman dicek",
+        "connected": "🟢 terhubung", "disconnected": "🔴 TIDAK terhubung ke WhatsApp", "unknown": "⚪ belum terhubung ke WhatsApp",
+        "never": "belum ada",
+        "summary": "Ringkasan",
+        "sum_today": "Hari ini: {new} baru, {done} selesai, {late} telat, {silent} sepi, {open} masih jalan",
+        "sum_yesterday": "Kemarin: {new} baru, {done} selesai",
+        "sec_late": "🔴 Telat", "sec_due": "🟡 Jatuh tempo hari ini", "sec_push": "🔥 Didorong hari ini",
+        "sec_silent": "💤 Sepi (tidak ada kabar)", "sec_maybe": "❓ Mungkin tugas? (Jarvis ragu)",
+        "sec_notes": "⚠️ Jarvis perlu Ko", "nothing_today": "Tidak ada yang mendesak hari ini 👍",
+        "none": "(kosong)",
+        "h_business": "Bisnis", "h_task": "Tugas", "h_owner": "PIC", "h_deadline": "Deadline",
+        "h_updated": "Update terakhir", "h_why": "Keterangan", "h_done": "Selesai", "h_push": "Dorong hari ini",
+        "h_decision": "Tugas?", "h_closed": "Ditutup", "h_status": "Status", "h_reopen": "Buka lagi",
+        "h_when": "Waktu", "h_detail": "Catatan",
+        "accept": "Ya, tugas", "dismiss": "Bukan",
+        "late_by": "telat {n} hari", "due_today": "hari ini", "pushed": "didorong", "silent_for": "sepi {n} hari",
+        "items": "{n} barang", "st_done": "selesai", "st_cancelled": "dibatalkan",
+        "how_to": "Centang untuk menyelesaikan atau mendorong. PIC dan deadline bisa diganti langsung. Jarvis membaca perubahan dalam ±1 menit.",
+        "conflict": "Di halaman {field} {task} diubah jadi \"{wanted}\", tapi sementara itu di chat sudah jadi \"{current}\". Aku pakai yang dari chat. Ubah lagi kalau memang mau.",
+        "two_answers": "{field} {task} diisi berbeda di dua tempat di halaman. Tidak aku ubah.",
+        "bad_owner": "PIC \"{value}\" untuk {task} bukan anggota {business}. Tidak aku ubah.",
+        "bad_date": "Deadline \"{value}\" untuk {task} bukan tanggal yang aku paham (contoh: 2027-01-31 atau 31/1). Tidak aku ubah.",
+        "bad_value": "Isi \"{value}\" di kolom {field} untuk {task} tidak aku paham. Tidak aku ubah.",
+        "broken": "Perubahan untuk {task} gagal disimpan ({problem}). Tidak aku ubah.",
+        "gone": "Baris {task} di halaman tidak cocok dengan tugas mana pun. Aku abaikan.",
+        "f_status": "status", "f_push_today": "dorong hari ini", "f_owner": "PIC", "f_deadline": "deadline",
+        "kinds": {"page_conflict": "bentrok dengan chat", "page_rejected_edit": "isian tidak dipakai",
+                  "unknown_sender": "pengirim tidak dikenal", "model_error": "Jarvis gagal membaca",
+                  "rejected_action": "Jarvis salah langkah", "budget_exceeded": "batas biaya",
+                  "knowledge_gap": "Jarvis belum tahu",
+                  # from the WhatsApp connection
+                  "send_failed": "gagal kirim", "reply_not_sent": "balasan tidak terkirim",
+                  "connection_gap": "sempat terputus", "message_not_stored": "pesan tidak tersimpan"},
+        "months": ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"],
+    },
+    "en": {
+        "tab_today": "Today", "tab_all": "All tasks", "tab_done": "Done", "tab_notes": "Jarvis notes",
+        "title": "What needs me today?",
+        "status": "Jarvis", "last_read": "Last message", "last_check": "Page checked",
+        "connected": "🟢 connected", "disconnected": "🔴 NOT connected to WhatsApp", "unknown": "⚪ not connected to WhatsApp yet",
+        "never": "none yet",
+        "summary": "Summary",
+        "sum_today": "Today: {new} new, {done} finished, {late} late, {silent} silent, {open} still open",
+        "sum_yesterday": "Yesterday: {new} new, {done} finished",
+        "sec_late": "🔴 Late", "sec_due": "🟡 Due today", "sec_push": "🔥 Pushed today",
+        "sec_silent": "💤 Silent (no news)", "sec_maybe": "❓ Maybe a task? (Jarvis was unsure)",
+        "sec_notes": "⚠️ Jarvis needs you", "nothing_today": "Nothing urgent today 👍",
+        "none": "(empty)",
+        "h_business": "Business", "h_task": "Task", "h_owner": "Owner", "h_deadline": "Deadline",
+        "h_updated": "Last update", "h_why": "Why here", "h_done": "Done", "h_push": "Push today",
+        "h_decision": "A task?", "h_closed": "Closed", "h_status": "Status", "h_reopen": "Reopen",
+        "h_when": "When", "h_detail": "Note",
+        "accept": "Yes, a task", "dismiss": "No",
+        "late_by": "{n} days late", "due_today": "today", "pushed": "pushed", "silent_for": "silent {n} days",
+        "items": "{n} items", "st_done": "done", "st_cancelled": "cancelled",
+        "how_to": "Tick to finish or push. Owner and deadline can be changed in place. Jarvis reads changes within about a minute.",
+        "conflict": "On the page the {field} of {task} was set to \"{wanted}\", but meanwhile the chat set it to \"{current}\". I kept the chat's. Change it again if you still want to.",
+        "two_answers": "The {field} of {task} was filled in differently in two places on the page. I changed nothing.",
+        "bad_owner": "Owner \"{value}\" for {task} is not a member of {business}. I changed nothing.",
+        "bad_date": "Deadline \"{value}\" for {task} is not a date I understand (try 2027-01-31 or 31/1). I changed nothing.",
+        "bad_value": "I do not understand \"{value}\" in the {field} column for {task}. I changed nothing.",
+        "broken": "The change for {task} could not be saved ({problem}). I changed nothing.",
+        "gone": "The row {task} on the page matches no task. I ignored it.",
+        "f_status": "status", "f_push_today": "push today", "f_owner": "owner", "f_deadline": "deadline",
+        "kinds": {"page_conflict": "clash with the chat", "page_rejected_edit": "entry not used",
+                  "unknown_sender": "unknown sender", "model_error": "Jarvis could not read",
+                  "rejected_action": "Jarvis misstep", "budget_exceeded": "cost limit",
+                  "knowledge_gap": "Jarvis did not know",
+                  "send_failed": "sending failed", "reply_not_sent": "reply not sent",
+                  "connection_gap": "was disconnected", "message_not_stored": "message not stored"},
+        "months": ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+    },
+}
+
+
+def words(config: PageConfig) -> dict:
+    return WORDS.get(config.language, WORDS["id"])
