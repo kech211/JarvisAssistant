@@ -72,7 +72,10 @@ WORDS = {
         "kinds": {"page_conflict": "bentrok dengan chat", "page_rejected_edit": "isian tidak dipakai",
                   "unknown_sender": "pengirim tidak dikenal", "model_error": "Jarvis gagal membaca",
                   "rejected_action": "Jarvis salah langkah", "budget_exceeded": "batas biaya",
-                  "knowledge_gap": "Jarvis belum tahu"},
+                  "knowledge_gap": "Jarvis belum tahu",
+                  # from the WhatsApp connection
+                  "send_failed": "gagal kirim", "reply_not_sent": "balasan tidak terkirim",
+                  "connection_gap": "sempat terputus", "message_not_stored": "pesan tidak tersimpan"},
         "months": ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"],
     },
     "en": {
@@ -107,7 +110,9 @@ WORDS = {
         "kinds": {"page_conflict": "clash with the chat", "page_rejected_edit": "entry not used",
                   "unknown_sender": "unknown sender", "model_error": "Jarvis could not read",
                   "rejected_action": "Jarvis misstep", "budget_exceeded": "cost limit",
-                  "knowledge_gap": "Jarvis did not know"},
+                  "knowledge_gap": "Jarvis did not know",
+                  "send_failed": "sending failed", "reply_not_sent": "reply not sent",
+                  "connection_gap": "was disconnected", "message_not_stored": "message not stored"},
         "months": ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
     },
 }

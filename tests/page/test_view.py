@@ -101,3 +101,9 @@ def test_every_row_has_the_same_width_and_the_tag_stays_hidden_in_the_preview(wo
     assert {len(row) for tab in tabs for row in tab.rows} == {9}
     html = to_html(tabs)
     assert "Kirim &lt;cat&gt;" in html and '"draw_id"' not in html and '{"b"' not in html
+
+
+def test_every_note_kind_has_words_in_both_languages():
+    from jarvis.page.config import WORDS
+    assert set(WORDS["id"]["kinds"]) == set(WORDS["en"]["kinds"])
+    assert {"send_failed", "reply_not_sent", "connection_gap", "message_not_stored"} <= set(WORDS["id"]["kinds"])

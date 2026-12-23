@@ -132,6 +132,10 @@ that from a small file the WhatsApp side keeps fresh, named with
 {"connected": true, "at": "2027-01-05T10:00:00+07:00"}
 ```
 
+The WhatsApp connection writes this file itself, as `connection.json` next
+to the task store (`data/connection.json` for `--db data/jarvis.db`). Extra
+keys in it are ignored.
+
 No file: "not connected yet". A file older than five minutes counts as not
 connected, so a crashed connection never looks healthy.
 
