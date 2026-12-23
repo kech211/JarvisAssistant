@@ -1,0 +1,108 @@
+"""Shared shapes. Every other file in Jarvis is written against these.
+
+Keep this file small and free of logic, so that a change here is a
+deliberate decision and easy to review.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Protocol
+
+
+@dataclass(frozen=True)
+class IncomingMessage:
+    """One message as it arrives from a chat platform (or the simulator)."""
+
+    group_id: str  # the platform's id of the group chat
+    sender_id: str  # the platform's id of the sender
+    sender_name: str  # the name the platform shows for the sender
+    sent_at: datetime  # timezone-aware
+    message_id: str
+    kind: str = "text"  # "text" | "photo" | "voice"
+    text: str = ""  # the text, the photo caption, or the voice transcript
+    image_shows: str | None = None  # short description of a photo, when known
+    reply_to: str | None = None  # message_id of the quoted message
+    mentions_jarvis: bool = False
+    forwarded: bool = False
+
+
+@dataclass
+class Task:
+    id: str  # "T1", "T2", ... unique inside one business
+    name: str
+    owner: str | None  # a member name of this business, or None
+    asked_by: str | None
+    deadline: str | None  # "YYYY-MM-DD"
+    deadline_time: str | None  # "HH:MM"
+    items: list[dict[str, Any]]  # [{"name": str, "qty": number|None, "unit": str|None}]
+    notes: list[str]
+    status: str  # "open" | "maybe" | "done" | "cancelled"
+    group_id: str | None = None
+    push_today: bool = False
+    created_at: str | None = None
+    updated_at: str | None = None
+    source_message_ids: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AppliedAction:
+    """An action that passed validation and was written to the store."""
+
+    type: str  # "new_task" | "update_task" | "done_task" | "cancel_task" | "reopen_task"
+    task_id: str
+    task: Task  # the task as it is after the action
+    changes: dict[str, Any] = field(default_factory=dict)  # for update_task
+
+
+@dataclass
+class Reply:
+    """What Jarvis finally says in the group, after the reply policy."""
+
+    kind: str  # "none" | "ack" | "question" | "answer"
+    text: str = ""
+    reaction: str | None = None  # an emoji put on the trigger message
+
+
+@dataclass
+class Result:
+    """Everything that happened because of one incoming message."""
+
+    status: str  # "ignored_unknown_group" | "from_jarvis" | "unknown_sender" | "quiet" | "handled" | "error"
+    business: str | None = None
+    route: str | None = None  # "quiet" or the name of the specialist that ran
+    actions: list[AppliedAction] = field(default_factory=list)
+    rejected: list[dict[str, Any]] = field(default_factory=list)  # proposed actions that failed validation, each with "reason"
+    reply: Reply = field(default_factory=lambda: Reply(kind="none"))
+    model_calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    error: str | None = None
+
+
+@dataclass
+class ModelReply:
+    data: dict[str, Any]  # the parsed JSON object
+    model: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+
+
+class ModelError(Exception):
+    """The model call failed or returned something unusable."""
+
+
+class MissingReply(ModelError):
+    """ReplayClient has no stored reply for this prompt yet."""
+
+    def __init__(self, key: str):
+        super().__init__(f"no stored reply for prompt {key}")
+        self.key = key
+
+
+class ModelClient(Protocol):
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
+        """One model call. `role` is "router", a specialist name, or "judge"."""
+        ...

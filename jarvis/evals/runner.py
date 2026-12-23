@@ -1,0 +1,411 @@
+"""Runs the understanding test: every case through Jarvis, then the grader.
+
+    python -m jarvis.evals --model replay:evals/replies
+    python -m jarvis.evals --cases evals/cases/example-cases.json --businesses businesses
+    python -m jarvis.evals --model scripted-quiet          (smoke baseline)
+    python -m jarvis.evals --model anthropic --judge
+
+One case can end in six ways:
+  passed / failed  it ran and everything there is to check was checked
+  unjudged         it passed the fixed checks, but what its reply means has
+                   not been judged yet (not a pass; not in the pass rate)
+  pending          the replay folder has no stored model reply for it yet
+  error            something broke (reported, the run goes on)
+  not_built        it needs a specialist that is not switched on for the business
+
+Which cases and which business folders are used when nothing is said is
+decided in jarvis/locations.py (the private ones when they are here, else
+the invented example).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import traceback
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+from jarvis import locations
+from jarvis.evals import adapter, grader, report
+from jarvis.types import MissingReply, ModelClient, ModelReply, Result
+
+HOLDOUT_BELOW = 77  # of 256: about 30% of the cases
+
+# Result.status values that mean "Jarvis looked at the message and decided".
+GRADEABLE_STATUSES = ("quiet", "handled")
+
+
+def is_holdout(case_id: str) -> bool:
+    """Fixed split: the same cases are held out on every run and machine.
+
+    Tune prompts on the other ("dev") cases only, then look at these.
+    """
+    return hashlib.sha256(case_id.encode("utf-8")).digest()[0] < HOLDOUT_BELOW
+
+
+# ---------------------------------------------------------------- clients
+
+class ScriptedQuietClient:
+    """Always answers "stay quiet". A baseline: it shows the harness works
+    and what score doing nothing gets."""
+
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
+        if role == "router":
+            data: dict[str, Any] = {"route": "quiet", "reason": "smoke baseline"}
+        elif role == "researcher_query":
+            data = {"search_query": None, "refuse_reason": "smoke baseline"}
+        elif role == "judge":
+            data = {"pass": False, "reason": "smoke baseline, nothing was judged"}
+        else:
+            data = {"actions": [], "reply": {"kind": "none", "text": ""}}
+        return ModelReply(data=data, model="scripted-quiet")
+
+
+class WatchingClient:
+    """Wraps the real client and notes what happened during one case.
+
+    Needed because the pipeline turns every model error into
+    `Result.status == "error"`; we must still tell "no stored reply yet"
+    (pending) apart from a real failure.
+    """
+
+    def __init__(self, inner: ModelClient):
+        self.inner = inner
+        self.reset()
+
+    def reset(self) -> None:
+        self.missing_keys: list[str] = []
+        self.calls = 0
+        self.input_tokens = 0
+        self.output_tokens = 0
+
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
+        try:
+            reply = self.inner.complete(role=role, system=system, user=user, schema=schema)
+        except MissingReply as missing:
+            self.missing_keys.append(missing.key)
+            raise
+        self.calls += 1
+        self.input_tokens += int(getattr(reply, "input_tokens", 0) or 0)
+        self.output_tokens += int(getattr(reply, "output_tokens", 0) or 0)
+        return reply
+
+
+def build_client(spec: str) -> tuple[ModelClient, Path | None]:
+    """`--model` value -> (client, replay folder or None)."""
+    if spec == "scripted-quiet":
+        return ScriptedQuietClient(), None
+    if spec.startswith("replay:"):
+        folder = Path(spec[len("replay:"):])
+        folder.mkdir(parents=True, exist_ok=True)
+        from jarvis.models import ReplayClient  # late: only when asked for
+
+        return ReplayClient(folder), folder
+    if spec == "anthropic":
+        from jarvis.anthropic_client import AnthropicClient  # late: only when asked for
+
+        from jarvis.settings import load_settings
+
+        # Model names per role come from settings.json; the key from the environment.
+        return AnthropicClient(load_settings(adapter.REPO_ROOT)), None
+    raise ValueError(f"unknown --model '{spec}'. Use replay:<folder>, anthropic or scripted-quiet.")
+
+
+def waiting_prompts(folder: Path) -> list[str]:
+    """Prompt files in a replay folder that have no reply file yet."""
+    waiting = []
+    for prompt in sorted(folder.glob("*.prompt.json")):
+        key = prompt.name[: -len(".prompt.json")]
+        if not (folder / f"{key}.reply.json").exists():
+            waiting.append(prompt.name)
+    return waiting
+
+
+# ---------------------------------------------------------------- judge
+
+JUDGE_SYSTEM = (
+    "You check one reply written by a chat assistant called Jarvis in an Indonesian "
+    "staff WhatsApp group. You get the recent chat, Jarvis's reply, and one sentence "
+    "saying what the reply should convey. Decide only whether the reply conveys that. "
+    "Wording, tone and length do not matter. Answer pass true or false, with one short "
+    "sentence of reason in plain English."
+)
+JUDGE_SCHEMA = {
+    "type": "object",
+    "properties": {"pass": {"type": "boolean"}, "reason": {"type": "string"}},
+    "required": ["pass", "reason"],
+    "additionalProperties": False,
+}
+
+
+def _chat_as_text(case: dict[str, Any]) -> str:
+    lines = []
+    for entry in case["chat"]:
+        text = entry.get("transcript") if entry.get("type") == "voice" else entry.get("text")
+        extra = f" [photo: {entry['image_shows']}]" if entry.get("image_shows") else ""
+        kind = " (voice note)" if entry.get("type") == "voice" else ""
+        lines.append(f"{entry.get('time', '')} {entry['from']}{kind}: {text or ''}{extra}")
+    return "\n".join(lines)
+
+
+def judge_reply(case: dict[str, Any], reply_text: str, should_convey: str, client: ModelClient) -> dict[str, Any]:
+    """One model call. The judge sees the chat, the reply and the sentence only."""
+    if not reply_text.strip():
+        return {"verdict": "fail", "reason": "Jarvis said nothing."}
+    user = (
+        f"Chat:\n{_chat_as_text(case)}\n\n"
+        f"Jarvis's reply:\n{reply_text}\n\n"
+        f"The reply should convey:\n{should_convey}"
+    )
+    try:
+        answer = client.complete(role="judge", system=JUDGE_SYSTEM, user=user, schema=JUDGE_SCHEMA)
+        return {"verdict": "pass" if answer.data.get("pass") is True else "fail",
+                "reason": str(answer.data.get("reason", ""))}
+    except MissingReply as missing:
+        return {"verdict": "pending", "reason": f"waiting for a stored judge reply ({missing.key})"}
+    except Exception as exc:  # a judge problem must never stop the run
+        return {"verdict": "error", "reason": f"{type(exc).__name__}: {exc}"}
+
+
+# ---------------------------------------------------------------- one case
+
+def _handler_label(handler: str | None) -> str:
+    return handler if handler else "none"
+
+
+def _base_record(case: dict[str, Any]) -> dict[str, Any]:
+    expected = case.get("expected") or {}
+    return {
+        "id": case["id"],
+        "title": case.get("title", ""),
+        "source": case.get("source", "unknown"),
+        "decided": case.get("status", "decided") == "decided",
+        "tags": list(case.get("tags") or []),
+        "split": "holdout" if is_holdout(case["id"]) else "dev",
+        "expected_outcome": expected.get("outcome"),
+        "expected_handler": _handler_label(expected.get("handler")),
+        "state": "",
+        "fixed_checks_ok": None,  # the weaker result: fixed checks only, meaning not looked at
+        "checks": [],
+        "handler_ok": None,
+        "needs_judge": [],
+        "reply_kind": None,
+        "reply_text": "",
+        "reaction": None,
+        "outcome_got": None,
+        "actions_got": [],
+        "rejected": [],
+        "model_calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "error": None,
+        "matches": None,  # undecided cases: recommended / alternative / neither
+    }
+
+
+def _describe_action(action: Any) -> dict[str, Any]:
+    task = action.task
+    return {
+        "type": action.type, "task_id": action.task_id, "name": task.name, "owner": task.owner,
+        "deadline": task.deadline, "deadline_time": task.deadline_time, "items": task.items,
+        "status": task.status, "notes": task.notes, "changes": action.changes,
+    }
+
+
+def run_case(
+    case: dict[str, Any],
+    model: ModelClient,
+    make_jarvis: Callable[[ModelClient], Any] | None = None,
+    judge: bool = False,
+) -> dict[str, Any]:
+    """Run and grade one case. Never raises: problems end up in the record."""
+    record = _base_record(case)
+    watcher = WatchingClient(model)
+    result: Result | None = None
+    try:
+        result = adapter.play_case(case, watcher, make_jarvis)
+    except MissingReply:
+        pass  # handled below through the watcher
+    except Exception as exc:
+        record["state"] = "error"
+        record["error"] = f"{type(exc).__name__}: {exc}"
+        record["trace"] = traceback.format_exc(limit=6)
+
+    if result is not None:
+        record["model_calls"] = result.model_calls
+        record["input_tokens"] = result.input_tokens
+        record["output_tokens"] = result.output_tokens
+    if result is None or not record["model_calls"]:
+        record["model_calls"] = max(record["model_calls"], watcher.calls)
+        record["input_tokens"] = max(record["input_tokens"], watcher.input_tokens)
+        record["output_tokens"] = max(record["output_tokens"], watcher.output_tokens)
+
+    if watcher.missing_keys:
+        record["state"] = "pending"
+        record["error"] = None
+        record["waiting_for"] = list(watcher.missing_keys)
+        return record
+    if record["state"] == "error":
+        return record
+    assert result is not None
+
+    record["reply_kind"] = result.reply.kind
+    record["reply_text"] = result.reply.text or ""
+    record["reaction"] = result.reply.reaction
+    record["rejected"] = list(result.rejected or [])
+    record["actions_got"] = [_describe_action(a) for a in result.actions]
+
+    if result.status not in GRADEABLE_STATUSES:
+        # "error", "unknown_sender", "ignored_unknown_group", ...: Jarvis never
+        # really decided, so a quiet case must not pass by accident.
+        record["state"] = "error"
+        record["error"] = f"Jarvis did not get to decide (status '{result.status}')" + (
+            f": {result.error}" if result.error else "")
+        return record
+
+    try:
+        graded = grader.grade(case, result)
+        record["checks"] = [c.__dict__.copy() for c in graded.checks]
+        record["outcome_got"] = graded.outcome_got
+        handler_check = graded.check("handler")
+        record["handler_ok"] = handler_check.ok if handler_check else None
+        record["fixed_checks_ok"] = graded.passed
+
+        alternative = case.get("alternative")
+        if not record["decided"]:
+            if graded.passed:
+                record["matches"] = "recommended"
+            elif isinstance(alternative, dict) and "actions" in alternative and "reply" in alternative \
+                    and grader.grade(case, result, expected=alternative).passed:
+                record["matches"] = "alternative"
+            else:
+                record["matches"] = "neither"
+
+        for need in graded.needs_judge:
+            entry = dict(need)
+            entry["verdict"] = "needs a human look"
+            entry["reason"] = ""
+            if judge:
+                entry.update(judge_reply(case, need["reply_text"], need["should_convey"], model))
+            record["needs_judge"].append(entry)
+            if entry["verdict"] == "fail":  # shown with the other failed checks in the report
+                record["checks"].append({"name": "reply.meaning", "ok": False, "hard": True,
+                                         "expected": need["should_convey"],
+                                         "got": f"judge: {entry['reason'] or 'the reply does not convey this'}"})
+        record["state"] = grader.final_state(graded.passed, [j["verdict"] for j in record["needs_judge"]])
+    except Exception as exc:
+        record["state"] = "error"
+        record["error"] = f"grading broke: {type(exc).__name__}: {exc}"
+        record["trace"] = traceback.format_exc(limit=6)
+    return record
+
+
+# ---------------------------------------------------------------- whole run
+
+def load_cases(path: Path) -> list[dict[str, Any]]:
+    """The cases of a test file, each stamped with the business the file is
+    written for (its `business_key`, else its `business` name in lower case)."""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    key = adapter.business_key_of(data)
+    for case in data["cases"]:
+        if key:
+            case.setdefault("business_key", key)
+    return data["cases"]
+
+
+def run_cases(
+    cases: list[dict[str, Any]],
+    model: ModelClient,
+    *,
+    handlers: list[str] | None = None,
+    only: list[str] | None = None,
+    judge: bool = False,
+    make_jarvis: Callable[[ModelClient], Any] | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Run every selected case. With `handlers` given, a case meant for a
+    handler that is not in the list comes back as not_built ("none" stands
+    for the cases where nobody should answer)."""
+    allowed = set(handlers) if handlers is not None else None
+    records = []
+    for case in cases:
+        if only and case["id"] not in only:
+            continue
+        if allowed is not None and _handler_label((case.get("expected") or {}).get("handler")) not in allowed:
+            record = _base_record(case)
+            record["state"] = "not_built"
+        else:
+            try:
+                record = run_case(case, model, make_jarvis, judge)
+            except Exception as exc:  # belt and braces: one case never stops the run
+                record = _base_record(case)
+                record["state"] = "error"
+                record["error"] = f"{type(exc).__name__}: {exc}"
+        records.append(record)
+        if progress:
+            progress(f"{record['id']:<5} {record['state']}")
+    return records
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m jarvis.evals", description="Run Jarvis's understanding test.")
+    parser.add_argument("--cases", default=str(locations.cases_file(adapter.REPO_ROOT)), help="the test file")
+    parser.add_argument("--businesses", default="",
+                        help="folder with the business folders (default: see jarvis/locations.py)")
+    parser.add_argument("--model", default="scripted-quiet",
+                        help="replay:<folder> | anthropic | scripted-quiet (always quiet; a smoke baseline)")
+    parser.add_argument("--only", default="", help="run only these case ids, comma separated")
+    parser.add_argument("--handlers", default="",
+                        help="run only cases meant for these handlers; 'none' = cases where nobody should answer "
+                             "(default: every specialist switched on for the business, and none)")
+    parser.add_argument("--out", default="", help="folder for report.md and results.json")
+    parser.add_argument("--judge", action="store_true",
+                        help="let the model judge the 'should convey' parts (otherwise: needs a human look)")
+    args = parser.parse_args(argv)
+
+    if not Path(args.cases).exists():
+        print(f"No test file at {args.cases}. Give one with --cases.", file=sys.stderr)
+        return 2
+    cases = load_cases(Path(args.cases))
+    business_key = cases[0].get("business_key", "") if cases else ""
+    enabled = adapter.enabled_handlers(business_key, args.businesses or None)
+    if enabled is None:
+        # Real business folders are private and may not be in this copy of the code.
+        print(f"The test file is written for the business '{business_key}', and no such business folder was found. "
+              f"Point --businesses or {locations.BUSINESSES_DIR_ENV} at the folder that holds it.", file=sys.stderr)
+        return 2
+    only = [x.strip() for x in args.only.split(",") if x.strip()]
+    unknown = sorted(set(only) - {c["id"] for c in cases})
+    if unknown:
+        print(f"These ids are not in the test file: {', '.join(unknown)}", file=sys.stderr)
+    handlers = [x.strip() for x in args.handlers.split(",") if x.strip()] or [*enabled, "none"]
+    try:
+        model, replay_folder = build_client(args.model)
+    except (ValueError, ImportError) as exc:
+        print(f"Could not set up the model: {exc}", file=sys.stderr)
+        return 2
+    out = Path(args.out) if args.out else Path("evals/runs") / datetime.now().strftime("%Y%m%d-%H%M%S")
+
+    records = run_cases(cases, model, handlers=handlers, only=only, judge=args.judge,
+                        make_jarvis=adapter.make_jarvis_from(args.businesses or None),
+                        progress=lambda line: print(line, flush=True))
+    info = {
+        "cases_file": str(args.cases),
+        "model": args.model,
+        "handlers": handlers,
+        "only": only,
+        "judge": bool(args.judge),
+        "ran_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "waiting_prompts": len(waiting_prompts(replay_folder)) if replay_folder else None,
+        "replay_folder": str(replay_folder) if replay_folder else None,
+    }
+    summary = report.write_report(records, out, info)
+    print()
+    print(report.summary_text(summary, info))
+    print(f"\nFull report: {out / 'report.md'}")
+    return 0

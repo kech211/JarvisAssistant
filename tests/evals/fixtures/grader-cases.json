@@ -1,0 +1,955 @@
+{
+ "version": 1,
+ "business": "Toko Contoh",
+ "business_key": "example-toko",
+ "about": "Invented cases used only by the tests of the eval harness: one per grading feature.",
+ "cases": [
+  {
+   "id": "G01",
+   "title": "A forwarded order to prepare by a day",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "forwarded",
+    "list"
+   ],
+   "now": "2027-03-02T09:21:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "09.18",
+     "from": "Wulan",
+     "type": "text",
+     "text": "Pesanan Pak Tarno: keran 6 pcs, pipa 3/4 10 batang",
+     "forwarded": true
+    },
+    {
+     "time": "09.20",
+     "from": "Santi",
+     "type": "text",
+     "text": "dim tolong disiapin buat kamis ya"
+    },
+    {
+     "time": "09.21",
+     "from": "Dimas",
+     "type": "text",
+     "text": "siap bu"
+    }
+   ],
+   "expected": {
+    "outcome": "new_task",
+    "actions": [
+     {
+      "type": "new_task",
+      "task": {
+       "name": "Siapkan pesanan Pak Tarno",
+       "name_keywords": [
+        "pak tarno"
+       ],
+       "owner": "Dimas",
+       "deadline": "2027-03-04",
+       "items": [
+        {
+         "name": "Keran",
+         "qty": 6,
+         "unit": "pcs"
+        },
+        {
+         "name": "Pipa 3/4",
+         "qty": 10,
+         "unit": "batang"
+        }
+       ],
+       "certainty": "sure"
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  },
+  {
+   "id": "G02",
+   "title": "A vague 'akhir minggu'",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "relative_date"
+   ],
+   "now": "2027-03-02T09:33:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "09.33",
+     "from": "Santi",
+     "type": "text",
+     "text": "lan tolong telp supplier paku ya, akhir minggu ini lah"
+    }
+   ],
+   "expected": {
+    "outcome": "new_task",
+    "actions": [
+     {
+      "type": "new_task",
+      "task": {
+       "name": "Telepon supplier paku",
+       "name_keywords": [
+        "supplier",
+        "paku"
+       ],
+       "owner": "Wulan",
+       "deadline": null,
+       "items": [],
+       "certainty": "sure",
+       "deadline_any_of": [
+        null,
+        "2027-03-05",
+        "2027-03-08"
+       ]
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  },
+  {
+   "id": "G03",
+   "title": "A reminder at a set time",
+   "source": "invented",
+   "status": "undecided",
+   "tags": [
+    "mention",
+    "reminder"
+   ],
+   "now": "2027-03-02T10:07:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "10.07",
+     "from": "Santi",
+     "type": "text",
+     "text": "@Jarvis ingetin aku jam 3 telp pak tarno ya",
+     "mentions": [
+      "Jarvis"
+     ]
+    }
+   ],
+   "expected": {
+    "outcome": "new_task",
+    "actions": [
+     {
+      "type": "new_task",
+      "task": {
+       "name": "Telepon Pak Tarno",
+       "name_keywords": [
+        "pak tarno"
+       ],
+       "owner": "Santi",
+       "deadline": "2027-03-02",
+       "items": [],
+       "certainty": "sure",
+       "deadline_time": "15:00"
+      }
+     }
+    ],
+    "reply": {
+     "kind": "ack",
+     "must_include": [
+      "Pak Tarno"
+     ],
+     "should_convey": "Saved for 15.00 today, and says honestly that it cannot ping first yet."
+    },
+    "handler": "assistant"
+   },
+   "why": "",
+   "question": "Save a reminder Jarvis cannot deliver yet?",
+   "recommended": "Save it and say so.",
+   "alternative": {
+    "outcome": "new_task",
+    "note": "Same task, without the honest line."
+   }
+  },
+  {
+   "id": "G04",
+   "title": "Two jobs in one message",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "two_tasks"
+   ],
+   "now": "2027-03-02T10:44:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "10.44",
+     "from": "Santi",
+     "type": "text",
+     "text": "dim besok antar triplek ke bu yuli ya. lan, km cek stok keran hari ini"
+    }
+   ],
+   "expected": {
+    "outcome": "new_task",
+    "actions": [
+     {
+      "type": "new_task",
+      "task": {
+       "name": "Antar triplek ke Bu Yuli",
+       "name_keywords": [
+        "triplek",
+        "bu yuli"
+       ],
+       "owner": "Dimas",
+       "deadline": "2027-03-03",
+       "items": [],
+       "certainty": "sure"
+      }
+     },
+     {
+      "type": "new_task",
+      "task": {
+       "name": "Cek stok keran",
+       "name_keywords": [
+        "stok",
+        "keran"
+       ],
+       "owner": "Wulan",
+       "deadline": "2027-03-02",
+       "items": [],
+       "certainty": "sure"
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  },
+  {
+   "id": "G05",
+   "title": "A voice note with a job for Thursday",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "voice"
+   ],
+   "now": "2027-03-02T11:02:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "11.02",
+     "from": "Santi",
+     "type": "voice",
+     "transcript": "Dim, tolong ya hari Kamis jemput pesanan paku di supplier, jangan sampe lupa"
+    }
+   ],
+   "expected": {
+    "outcome": "new_task",
+    "actions": [
+     {
+      "type": "new_task",
+      "task": {
+       "name": "Jemput pesanan paku di supplier",
+       "name_keywords": [
+        "paku"
+       ],
+       "owner": "Dimas",
+       "deadline": "2027-03-04",
+       "items": [],
+       "certainty": "sure"
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  },
+  {
+   "id": "G06",
+   "title": "Handed to someone else",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "owner"
+   ],
+   "now": "2027-03-02T11:26:00+07:00",
+   "open_tasks": [
+    {
+     "id": "T3",
+     "name": "Rapikan arsip nota Februari",
+     "owner": "Wulan",
+     "deadline": "2027-03-12",
+     "items": [],
+     "status": "open"
+    },
+    {
+     "id": "T1",
+     "name": "Antar semen 15 sak ke Pak Tarno",
+     "owner": "Dimas",
+     "deadline": "2027-03-03",
+     "items": [
+      {
+       "name": "Semen Contoh",
+       "qty": 15,
+       "unit": "sak"
+      }
+     ],
+     "status": "open"
+    }
+   ],
+   "chat": [
+    {
+     "time": "11.26",
+     "from": "Santi",
+     "type": "text",
+     "text": "arsip nota biar dimas aja yg rapiin, wulan lg penuh"
+    }
+   ],
+   "expected": {
+    "outcome": "update",
+    "actions": [
+     {
+      "type": "update_task",
+      "task_id": "T3",
+      "changes": {
+       "owner": "Dimas"
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  },
+  {
+   "id": "G07",
+   "title": "Moved to another day",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "postponed"
+   ],
+   "now": "2027-03-02T11:48:00+07:00",
+   "open_tasks": [
+    {
+     "id": "T1",
+     "name": "Antar semen 15 sak ke Pak Tarno",
+     "owner": "Dimas",
+     "deadline": "2027-03-03",
+     "items": [
+      {
+       "name": "Semen Contoh",
+       "qty": 15,
+       "unit": "sak"
+      }
+     ],
+     "status": "open"
+    },
+    {
+     "id": "T3",
+     "name": "Rapikan arsip nota Februari",
+     "owner": "Wulan",
+     "deadline": "2027-03-12",
+     "items": [],
+     "status": "open"
+    }
+   ],
+   "chat": [
+    {
+     "time": "11.48",
+     "from": "Dimas",
+     "type": "text",
+     "text": "semen pak tarno jadinya jumat ya bu, orangnya minta"
+    }
+   ],
+   "expected": {
+    "outcome": "update",
+    "actions": [
+     {
+      "type": "update_task",
+      "task_id": "T1",
+      "changes": {
+       "deadline": "2027-03-05"
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  },
+  {
+   "id": "G08",
+   "title": "One item dropped from the list",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "list"
+   ],
+   "now": "2027-03-02T12:09:00+07:00",
+   "open_tasks": [
+    {
+     "id": "T4",
+     "name": "Beli perlengkapan gudang",
+     "owner": "Dimas",
+     "deadline": null,
+     "items": [
+      {
+       "name": "Sarung tangan",
+       "qty": 4,
+       "unit": "pasang"
+      },
+      {
+       "name": "Lakban coklat",
+       "qty": 6,
+       "unit": "pcs"
+      },
+      {
+       "name": "Lem pipa",
+       "qty": 2,
+       "unit": "kaleng"
+      }
+     ],
+     "status": "open"
+    }
+   ],
+   "chat": [
+    {
+     "time": "12.09",
+     "from": "Dimas",
+     "type": "text",
+     "text": "lem pipa ga usah deh, masih ada ternyata"
+    }
+   ],
+   "expected": {
+    "outcome": "update",
+    "actions": [
+     {
+      "type": "update_task",
+      "task_id": "T4",
+      "changes": {
+       "remove_items": [
+        "Lem pipa"
+       ]
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  },
+  {
+   "id": "G09",
+   "title": "One item added to the list",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "list"
+   ],
+   "now": "2027-03-02T12:31:00+07:00",
+   "open_tasks": [
+    {
+     "id": "T4",
+     "name": "Beli perlengkapan gudang",
+     "owner": "Dimas",
+     "deadline": null,
+     "items": [
+      {
+       "name": "Sarung tangan",
+       "qty": 4,
+       "unit": "pasang"
+      },
+      {
+       "name": "Lakban coklat",
+       "qty": 6,
+       "unit": "pcs"
+      },
+      {
+       "name": "Lem pipa",
+       "qty": 2,
+       "unit": "kaleng"
+      }
+     ],
+     "status": "open"
+    }
+   ],
+   "chat": [
+    {
+     "time": "12.31",
+     "from": "Wulan",
+     "type": "text",
+     "text": "mas sekalian spidol permanen 2 pcs ya"
+    }
+   ],
+   "expected": {
+    "outcome": "update",
+    "actions": [
+     {
+      "type": "update_task",
+      "task_id": "T4",
+      "changes": {
+       "add_items": [
+        {
+         "name": "Spidol permanen",
+         "qty": 2,
+         "unit": "pcs"
+        }
+       ]
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  },
+  {
+   "id": "G10",
+   "title": "Blocked, not done",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "blocked"
+   ],
+   "now": "2027-03-02T13:17:00+07:00",
+   "open_tasks": [
+    {
+     "id": "T1",
+     "name": "Antar semen 15 sak ke Pak Tarno",
+     "owner": "Dimas",
+     "deadline": "2027-03-03",
+     "items": [
+      {
+       "name": "Semen Contoh",
+       "qty": 15,
+       "unit": "sak"
+      }
+     ],
+     "status": "open"
+    }
+   ],
+   "chat": [
+    {
+     "time": "13.17",
+     "from": "Dimas",
+     "type": "text",
+     "text": "semen pak tarno blm bisa dianter bu, pickup nya mogok"
+    }
+   ],
+   "expected": {
+    "outcome": "update",
+    "actions": [
+     {
+      "type": "update_task",
+      "task_id": "T1",
+      "changes": {
+       "note": "Tertunda: pickup mogok"
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  },
+  {
+   "id": "G11",
+   "title": "Only one person's tasks",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "mention",
+    "list_query"
+   ],
+   "now": "2027-03-02T13:52:00+07:00",
+   "open_tasks": [
+    {
+     "id": "T1",
+     "name": "Antar semen 15 sak ke Pak Tarno",
+     "owner": "Dimas",
+     "deadline": "2027-03-03",
+     "items": [
+      {
+       "name": "Semen Contoh",
+       "qty": 15,
+       "unit": "sak"
+      }
+     ],
+     "status": "open"
+    },
+    {
+     "id": "T3",
+     "name": "Rapikan arsip nota Februari",
+     "owner": "Wulan",
+     "deadline": "2027-03-12",
+     "items": [],
+     "status": "open"
+    },
+    {
+     "id": "T5",
+     "name": "Setor laporan kas kecil ke Bu Santi",
+     "owner": "Wulan",
+     "deadline": "2027-03-01",
+     "items": [],
+     "status": "open"
+    },
+    {
+     "id": "T6",
+     "name": "Cek stok pipa di gudang",
+     "owner": "Dimas",
+     "deadline": "2027-03-05",
+     "items": [],
+     "status": "open"
+    }
+   ],
+   "chat": [
+    {
+     "time": "13.52",
+     "from": "Santi",
+     "type": "text",
+     "text": "@Jarvis kerjaan dimas apa aja?",
+     "mentions": [
+      "Jarvis"
+     ]
+    }
+   ],
+   "expected": {
+    "outcome": "answer",
+    "actions": [],
+    "reply": {
+     "kind": "answer",
+     "must_include": [
+      "Pak Tarno",
+      "stok pipa"
+     ],
+     "must_not_include": [
+      "arsip nota",
+      "kas kecil"
+     ],
+     "should_convey": "Lists only Dimas's two open tasks with their days."
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  },
+  {
+   "id": "G12",
+   "title": "Does 'sebelum Jumat' include Friday?",
+   "source": "invented",
+   "status": "undecided",
+   "tags": [
+    "relative_date"
+   ],
+   "now": "2027-03-02T14:14:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "14.14",
+     "from": "Santi",
+     "type": "text",
+     "text": "lan rekap retur bulan ini kirim sebelum jumat ya"
+    }
+   ],
+   "expected": {
+    "outcome": "new_task",
+    "actions": [
+     {
+      "type": "new_task",
+      "task": {
+       "name": "Kirim rekap retur bulan ini",
+       "name_keywords": [
+        "rekap",
+        "retur"
+       ],
+       "owner": "Wulan",
+       "deadline": "2027-03-04",
+       "items": [],
+       "certainty": "sure"
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": "",
+   "question": "Thursday or Friday?",
+   "recommended": "Thursday.",
+   "alternative": {
+    "outcome": "new_task",
+    "actions": [
+     {
+      "type": "new_task",
+      "task": {
+       "name": "Kirim rekap retur bulan ini",
+       "name_keywords": [
+        "rekap",
+        "retur"
+       ],
+       "owner": "Wulan",
+       "deadline": "2027-03-05",
+       "items": [],
+       "certainty": "sure"
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    }
+   }
+  },
+  {
+   "id": "G13",
+   "title": "A quoted request is reported finished",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "reply_quote",
+    "done"
+   ],
+   "now": "2027-03-02T14:38:00+07:00",
+   "open_tasks": [
+    {
+     "id": "T1",
+     "name": "Antar semen 15 sak ke Pak Tarno",
+     "owner": "Dimas",
+     "deadline": "2027-03-03",
+     "items": [
+      {
+       "name": "Semen Contoh",
+       "qty": 15,
+       "unit": "sak"
+      }
+     ],
+     "status": "open"
+    },
+    {
+     "id": "T6",
+     "name": "Cek stok pipa di gudang",
+     "owner": "Dimas",
+     "deadline": "2027-03-05",
+     "items": [],
+     "status": "open"
+    }
+   ],
+   "chat": [
+    {
+     "time": "08.05",
+     "from": "Santi",
+     "type": "text",
+     "text": "dim cek stok pipa di gudang ya",
+     "id": "k1"
+    },
+    {
+     "time": "14.38",
+     "from": "Dimas",
+     "type": "text",
+     "text": "udah bu, aman",
+     "reply_to": "k1"
+    }
+   ],
+   "expected": {
+    "outcome": "done",
+    "actions": [
+     {
+      "type": "done_task",
+      "task_id": "T6"
+     }
+    ],
+    "reply": {
+     "kind": "ack",
+     "must_include": [
+      "stok pipa"
+     ]
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  },
+  {
+   "id": "G14",
+   "title": "A wrong close is corrected",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "correction",
+    "reply_quote"
+   ],
+   "now": "2027-03-02T15:03:00+07:00",
+   "open_tasks": [
+    {
+     "id": "T1",
+     "name": "Antar semen 15 sak ke Pak Tarno",
+     "owner": "Dimas",
+     "deadline": "2027-03-03",
+     "items": [
+      {
+       "name": "Semen Contoh",
+       "qty": 15,
+       "unit": "sak"
+      }
+     ],
+     "status": "done"
+    },
+    {
+     "id": "T6",
+     "name": "Cek stok pipa di gudang",
+     "owner": "Dimas",
+     "deadline": "2027-03-05",
+     "items": [],
+     "status": "open"
+    }
+   ],
+   "chat": [
+    {
+     "time": "15.01",
+     "from": "Jarvis",
+     "type": "text",
+     "text": "sip, semen Pak Tarno aku tandai selesai ✅",
+     "id": "j1"
+    },
+    {
+     "time": "15.02",
+     "from": "Santi",
+     "type": "text",
+     "text": "lho"
+    },
+    {
+     "time": "15.03",
+     "from": "Dimas",
+     "type": "text",
+     "text": "eh bukan itu, yg udah stok pipa",
+     "reply_to": "j1"
+    }
+   ],
+   "expected": {
+    "outcome": "done",
+    "actions": [
+     {
+      "type": "reopen_task",
+      "task_id": "T1"
+     },
+     {
+      "type": "done_task",
+      "task_id": "T6"
+     }
+    ],
+    "reply": {
+     "kind": "ack",
+     "must_include": [
+      "Pak Tarno",
+      "stok pipa"
+     ]
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  },
+  {
+   "id": "G15",
+   "title": "A photo without a caption",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "photo",
+    "chatter"
+   ],
+   "now": "2027-03-02T15:29:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "15.27",
+     "from": "Wulan",
+     "type": "text",
+     "text": "ini rekap nya bu"
+    },
+    {
+     "time": "15.28",
+     "from": "Wulan",
+     "type": "photo",
+     "image_shows": "tabel rekap penjualan harian"
+    },
+    {
+     "time": "15.29",
+     "from": "Santi",
+     "type": "text",
+     "text": "ok makasih"
+    }
+   ],
+   "expected": {
+    "outcome": "quiet",
+    "actions": [],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": null
+   },
+   "why": ""
+  },
+  {
+   "id": "G16",
+   "title": "Work nobody has taken",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "maybe"
+   ],
+   "now": "2027-03-02T15:55:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "15.55",
+     "from": "Wulan",
+     "type": "text",
+     "text": "ada yg bisa ganti lampu gudang ga? mati satu"
+    }
+   ],
+   "expected": {
+    "outcome": "new_task",
+    "actions": [
+     {
+      "type": "new_task",
+      "task": {
+       "name": "Ganti lampu gudang",
+       "name_keywords": [
+        "lampu"
+       ],
+       "owner": null,
+       "deadline": null,
+       "items": [],
+       "certainty": "maybe"
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  }
+ ]
+}

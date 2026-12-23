@@ -1,0 +1,169 @@
+"""The business registry: which group belongs to which business, and who a
+sender is. This is fixed code on purpose. The model is never asked to work
+out which business a message belongs to.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+
+class RegistryError(Exception):
+    """The businesses/ folder is set up wrongly. Loading stops."""
+
+
+@dataclass(frozen=True)
+class Member:
+    name: str
+    role: str
+    address_as: str  # how Jarvis addresses this person, for example "Ko"
+    ids: tuple[str, ...]  # platform ids of this person
+    display_names: tuple[str, ...]  # names WhatsApp may show for them
+    called: tuple[str, ...]  # nicknames used in the chat
+
+
+@dataclass(frozen=True)
+class Business:
+    key: str
+    name: str
+    timezone: str
+    groups: tuple[tuple[str, str], ...]  # (group id, group name)
+    jarvis_ids: tuple[str, ...]
+    jarvis_names: tuple[str, ...]
+    members: tuple[Member, ...]
+    specialists: tuple[str, ...]
+    folder: Path
+    private_terms: tuple[str, ...] = ()  # words that must never leave in a web search (see privacy.py)
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone)
+
+    def member_by_sender(self, sender_id: str) -> Member | None:
+        return next((m for m in self.members if sender_id in m.ids), None)
+
+    def id_for_name(self, name: str) -> str:
+        """The simulator and the evals name senders ("Dimas"); this gives the
+        platform id to send as. Somebody not on the roster gets a made-up id,
+        so they arrive as an unknown sender, like on WhatsApp."""
+        if _plain(name) in {_plain(n) for n in self.jarvis_names} and self.jarvis_ids:
+            return self.jarvis_ids[0]
+        member = self.find_member(name)
+        return member.ids[0] if member and member.ids else "sim:unknown-" + "-".join(_plain(name).split())
+
+    def find_member(self, text: str | None) -> Member | None:
+        """Resolve a name or nickname ("dim", "@Dimas") to a member.
+
+        Only whole-word matches count, and a nickname shared by two people
+        resolves to nobody, so a wrong owner is never guessed.
+        """
+        wanted = _plain(text)
+        if not wanted:
+            return None
+        hits = [m for m in self.members
+                if wanted in {_plain(n) for n in (m.name, *m.called, *m.display_names)}]
+        return hits[0] if len(hits) == 1 else None
+
+
+@dataclass(frozen=True)
+class Resolved:
+    business: Business
+    member: Member | None  # None: Jarvis itself, or somebody not on the roster
+    is_jarvis: bool
+
+
+def _plain(text: str | None) -> str:
+    return " ".join((text or "").lower().replace("@", " ").split())
+
+
+class Registry:
+    def __init__(self, businesses: list[Business]):
+        self._by_key: dict[str, Business] = {}
+        self._by_group: dict[str, Business] = {}
+        for b in businesses:
+            if b.key in self._by_key:
+                raise RegistryError(f"business key used twice: {b.key}")
+            self._by_key[b.key] = b
+            for group_id, _ in b.groups:
+                other = self._by_group.get(group_id)
+                if other is not None:
+                    raise RegistryError(
+                        f"group id {group_id} is claimed by both {other.key} and {b.key}")
+                self._by_group[group_id] = b
+
+    @classmethod
+    def load(cls, root: Path | str, businesses_dir: Path | str | None = None) -> "Registry":
+        """Read every <businesses_dir>/<folder>/business.json.
+
+        The business folders hold private data, so they may live outside the
+        code: `businesses_dir` says where (default: <root>/businesses).
+        """
+        root = Path(root)
+        folder = Path(businesses_dir) if businesses_dir else root / "businesses"
+        overlay = _read_overlay(root)
+        found = []
+        for path in sorted(folder.glob("*/business.json")):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            found.append(_build(data, path.parent, overlay.pop(data.get("key"), {})))
+        if overlay:
+            raise RegistryError(f"local/ids.json names unknown businesses: {sorted(overlay)}")
+        return cls(found)
+
+    def get(self, key: str) -> Business:
+        return self._by_key[key]
+
+    def all(self) -> list[Business]:
+        return list(self._by_key.values())
+
+    def resolve(self, group_id: str, sender_id: str) -> Resolved | None:
+        """None means the group is not ours and the message is ignored."""
+        business = self._by_group.get(group_id)
+        if business is None:
+            return None
+        if sender_id in business.jarvis_ids:
+            return Resolved(business, None, True)
+        return Resolved(business, business.member_by_sender(sender_id), False)
+
+
+def _read_overlay(root: Path) -> dict:
+    """Real WhatsApp ids live in the git-ignored local/ids.json, never in the repo.
+
+    Shape: {"example-toko": {"groups": {"Toko Contoh Staff": ["..."]}, "jarvis": ["..."],
+                             "members": {"Santi": ["..."]}}}
+    """
+    path = root / "local" / "ids.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def _build(data: dict, folder: Path, extra: dict) -> Business:
+    try:
+        key = data["key"]
+        groups = [(g["id"], g["name"]) for g in data["groups"]]
+        for group_name, ids in extra.get("groups", {}).items():
+            if group_name not in {name for _, name in groups}:
+                raise RegistryError(f"local/ids.json: {key} has no group named {group_name}")
+            groups += [(i, group_name) for i in ids]
+        member_extra = dict(extra.get("members", {}))
+        members = []
+        for m in data["members"]:
+            members.append(Member(
+                name=m["name"], role=m.get("role", ""), address_as=m.get("address_as", ""),
+                ids=tuple(m.get("ids", [])) + tuple(member_extra.pop(m["name"], [])),
+                display_names=tuple(m.get("display_names", [])), called=tuple(m.get("called", [])),
+            ))
+        if member_extra:
+            raise RegistryError(f"local/ids.json: {key} has no member named {sorted(member_extra)}")
+        jarvis = data.get("jarvis", {})
+        return Business(
+            key=key, name=data["name"], timezone=data.get("timezone", "Asia/Jakarta"),
+            groups=tuple(groups),
+            jarvis_ids=tuple(jarvis.get("ids", [])) + tuple(extra.get("jarvis", [])),
+            jarvis_names=tuple(jarvis.get("names", ["Jarvis"])),
+            members=tuple(members), specialists=tuple(data.get("specialists", ["assistant"])),
+            folder=folder, private_terms=tuple(data.get("private_terms", [])),
+        )
+    except KeyError as missing:
+        raise RegistryError(f"{folder / 'business.json'} is missing {missing}") from None

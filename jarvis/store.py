@@ -1,0 +1,274 @@
+"""All state, in one SQLite file.
+
+Two classes:
+- Store: opens the file. Its only job is to hand out BusinessStore objects.
+- BusinessStore: everything the rest of Jarvis uses. It is tied to one
+  business when it is made, every query it runs filters on that business,
+  and none of its methods takes a business key. That is what keeps one
+  business's tasks and chat out of another's.
+
+Decided: one business has ONE task list, shared by all its groups. Messages
+are kept per group: the same message id may turn up in two groups of one
+business, so a message is always looked up by (business, group, message id).
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable, Iterator
+
+from jarvis.types import IncomingMessage, Task
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY, business TEXT NOT NULL, group_id TEXT NOT NULL, message_id TEXT NOT NULL,
+  sender TEXT, sender_name TEXT, sent_at TEXT NOT NULL, kind TEXT, text TEXT, image_shows TEXT,
+  reply_to TEXT, mentions_jarvis INTEGER, forwarded INTEGER, handled_note TEXT,
+  decided INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (business, group_id, message_id));
+CREATE TABLE IF NOT EXISTS tasks (
+  business TEXT NOT NULL, id TEXT NOT NULL, group_id TEXT, name TEXT NOT NULL, owner TEXT, asked_by TEXT,
+  deadline TEXT, deadline_time TEXT, items TEXT, notes TEXT, status TEXT NOT NULL, push_today INTEGER,
+  created_at TEXT, updated_at TEXT, source_message_ids TEXT,
+  PRIMARY KEY (business, id));
+CREATE TABLE IF NOT EXISTS task_history (
+  id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, business TEXT NOT NULL, at TEXT, by TEXT, action TEXT,
+  before TEXT, after TEXT, source_message_id TEXT);
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY, business TEXT NOT NULL, group_id TEXT, at TEXT, kind TEXT, text TEXT,
+  in_reply_to TEXT, status TEXT NOT NULL DEFAULT 'pending');
+CREATE TABLE IF NOT EXISTS attention (
+  id INTEGER PRIMARY KEY, business TEXT NOT NULL, at TEXT, kind TEXT, detail TEXT, message_id TEXT);
+CREATE TABLE IF NOT EXISTS model_calls (
+  id INTEGER PRIMARY KEY, business TEXT NOT NULL, message_id TEXT, role TEXT, model TEXT,
+  input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, at TEXT);
+"""
+
+
+CLOSING_ACTIONS = ("done_task", "cancel_task")
+
+
+def clean(text: Any) -> Any:
+    """Chat text can hold half an emoji (a "lone surrogate"), which SQLite
+    refuses to store. Swap such a character for "?" so the message is kept."""
+    return text.encode("utf-8", "replace").decode("utf-8") if isinstance(text, str) else text
+
+
+def _utc(moment: datetime) -> str:
+    """Times are stored in UTC so that text order is time order."""
+    return moment.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+class Store:
+    def __init__(self, db_path: Path | str):
+        if str(db_path) != ":memory:":
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        # isolation_level=None: every statement is saved at once, except
+        # inside BusinessStore.transaction(), where all of them are saved together.
+        self._conn = sqlite3.connect(str(db_path), isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(SCHEMA)
+
+    def for_business(self, key: str) -> "BusinessStore":
+        return BusinessStore(self._conn, key)
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+class BusinessStore:
+    def __init__(self, conn: sqlite3.Connection, business_key: str):
+        self._conn = conn
+        self._business = business_key
+
+    # --- small helpers -------------------------------------------------
+    def _run(self, sql: str, args: Iterable[Any] = ()) -> sqlite3.Cursor:
+        return self._conn.execute(sql, tuple(args))
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Everything written inside is saved together, or not at all: an
+        error inside undoes every write made inside. May be nested; an inner
+        block that fails undoes only its own writes."""
+        # SQLite savepoints nest; "block" always means the innermost open one.
+        self._conn.execute("SAVEPOINT block")
+        try:
+            yield
+        except BaseException:
+            self._conn.execute("ROLLBACK TO block")
+            self._conn.execute("RELEASE block")
+            raise
+        self._conn.execute("RELEASE block")
+
+    def _rows(self, sql: str, args: Iterable[Any] = ()) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._conn.execute(sql, tuple(args)).fetchall()]
+
+    # --- messages ------------------------------------------------------
+    def save_message(self, msg: IncomingMessage, sender: str | None) -> bool:
+        """Store one message. False when this message id was already stored."""
+        cursor = self._run(
+            "INSERT OR IGNORE INTO messages (business, group_id, message_id, sender, sender_name, sent_at,"
+            " kind, text, image_shows, reply_to, mentions_jarvis, forwarded) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (self._business, msg.group_id, msg.message_id, sender, clean(msg.sender_name), _utc(msg.sent_at),
+             clean(msg.kind), clean(msg.text), clean(msg.image_shows), msg.reply_to, int(msg.mentions_jarvis),
+             int(msg.forwarded)))
+        return cursor.rowcount == 1
+
+    def message(self, group_id: str, message_id: str) -> dict[str, Any] | None:
+        rows = self._rows("SELECT * FROM messages WHERE business=? AND group_id=? AND message_id=?",
+                          (self._business, group_id, message_id))
+        return rows[0] if rows else None
+
+    def recent_messages(self, group_id: str, until: datetime | None, hours: float | None,
+                        limit: int) -> list[dict[str, Any]]:
+        """The newest `limit` messages of one group, oldest first.
+
+        `until` and `hours` bound the window in time; None leaves that side open.
+        """
+        sql, args = "SELECT * FROM messages WHERE business=? AND group_id=?", [self._business, group_id]
+        if until is not None:
+            sql, args = sql + " AND sent_at<=?", args + [_utc(until)]
+            if hours is not None:
+                sql, args = sql + " AND sent_at>=?", args + [_utc(until - timedelta(hours=hours))]
+        rows = self._rows(sql + " ORDER BY sent_at DESC, id DESC LIMIT ?", args + [int(limit)])
+        return rows[::-1]
+
+    def message_count(self, group_id: str) -> int:
+        return self._rows("SELECT COUNT(*) AS n FROM messages WHERE business=? AND group_id=?",
+                          (self._business, group_id))[0]["n"]
+
+    def set_handled_note(self, group_id: str, message_id: str, note: str) -> None:
+        """Mark a message as dealt with ("saved as T12") so it is not saved twice."""
+        row = self.message(group_id, message_id)
+        if row is None:
+            return
+        old = row["handled_note"]
+        if old and note in old.split("; "):
+            return
+        self._run("UPDATE messages SET handled_note=? WHERE business=? AND group_id=? AND message_id=?",
+                  (f"{old}; {note}" if old else note, self._business, group_id, message_id))
+
+    def mark_decided(self, group_id: str, message_id: str) -> None:
+        self._run("UPDATE messages SET decided=1 WHERE business=? AND group_id=? AND message_id=?",
+                  (self._business, group_id, message_id))
+
+    # --- tasks ---------------------------------------------------------
+    def tasks(self, status: str | list[str] | None = None) -> list[Task]:
+        rows = self._rows("SELECT * FROM tasks WHERE business=?", (self._business,))
+        wanted = None if status is None else ({status} if isinstance(status, str) else set(status))
+        found = [_task(r) for r in rows if wanted is None or r["status"] in wanted]
+        return sorted(found, key=lambda t: _id_number(t.id))
+
+    def get_task(self, task_id: str | None) -> Task | None:
+        rows = self._rows("SELECT * FROM tasks WHERE business=? AND id=?", (self._business, task_id))
+        return _task(rows[0]) if rows else None
+
+    def next_task_id(self) -> str:
+        rows = self._rows("SELECT id FROM tasks WHERE business=?", (self._business,))
+        return f"T{max((_id_number(r['id']) for r in rows), default=0) + 1}"
+
+    def seed_task(self, *, id: str | None = None, name: str, owner: str | None = None,
+                  deadline: str | None = None, items: list[dict[str, Any]] | None = None,
+                  status: str = "open", **more: Any) -> Task:
+        """Put a task straight in, without history. For tests, evals and imports."""
+        task = Task(id=id or self.next_task_id(), name=name, owner=owner, asked_by=more.pop("asked_by", None),
+                    deadline=deadline, deadline_time=more.pop("deadline_time", None), items=list(items or []),
+                    notes=list(more.pop("notes", [])), status=status, **more)
+        self._write_task(task, insert=True)
+        return task
+
+    def create_task(self, task: Task, *, by: str | None, at: str, source_message_id: str | None) -> Task:
+        with self.transaction():  # the task and its history line are saved together
+            task.id = self.next_task_id()
+            task.created_at = task.updated_at = at
+            self._write_task(task, insert=True)
+            self._history(task.id, at, by, "new_task", None, task, source_message_id)
+        return task
+
+    def change_task(self, before: Task, after: Task, *, action: str, by: str | None, at: str,
+                    source_message_id: str | None) -> Task:
+        """Save a changed task and keep before/after, so any change can be undone."""
+        with self.transaction():
+            after.updated_at = at
+            self._write_task(after, insert=False)
+            self._history(after.id, at, by, action, before, after, source_message_id)
+        return after
+
+    def status_before_closing(self, task_id: str) -> str | None:
+        """The status a done or cancelled task had before it was closed, so
+        that reopening puts it back ("maybe" stays "maybe"). None: not known."""
+        closings = [h for h in self.task_history(task_id) if h["action"] in CLOSING_ACTIONS and h["before"]]
+        return closings[-1]["before"].get("status") if closings else None
+
+    def _write_task(self, t: Task, insert: bool) -> None:
+        values = (t.group_id, t.name, t.owner, t.asked_by, t.deadline, t.deadline_time,
+                  json.dumps(t.items, ensure_ascii=False), json.dumps(t.notes, ensure_ascii=False), t.status,
+                  int(t.push_today), t.created_at, t.updated_at, json.dumps(t.source_message_ids))
+        if insert:
+            self._run("INSERT INTO tasks (group_id, name, owner, asked_by, deadline, deadline_time, items, notes,"
+                      " status, push_today, created_at, updated_at, source_message_ids, business, id)"
+                      " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values + (self._business, t.id))
+        else:
+            self._run("UPDATE tasks SET group_id=?, name=?, owner=?, asked_by=?, deadline=?, deadline_time=?,"
+                      " items=?, notes=?, status=?, push_today=?, created_at=?, updated_at=?, source_message_ids=?"
+                      " WHERE business=? AND id=?", values + (self._business, t.id))
+
+    def _history(self, task_id: str, at: str, by: str | None, action: str, before: Task | None, after: Task,
+                 source_message_id: str | None) -> None:
+        self._run("INSERT INTO task_history (task_id, business, at, by, action, before, after, source_message_id)"
+                  " VALUES (?,?,?,?,?,?,?,?)",
+                  (task_id, self._business, at, by, action,
+                   json.dumps(asdict(before), ensure_ascii=False) if before else None,
+                   json.dumps(asdict(after), ensure_ascii=False), source_message_id))
+
+    def task_history(self, task_id: str | None = None) -> list[dict[str, Any]]:
+        rows = self._rows("SELECT * FROM task_history WHERE business=? ORDER BY id", (self._business,))
+        for r in rows:
+            r["before"] = json.loads(r["before"]) if r["before"] else None
+            r["after"] = json.loads(r["after"]) if r["after"] else None
+        return [r for r in rows if task_id is None or r["task_id"] == task_id]
+
+    # --- outbox, attention, model calls --------------------------------
+    def add_outbox(self, *, group_id: str, kind: str, text: str, in_reply_to: str | None, at: str) -> None:
+        self._run("INSERT INTO outbox (business, group_id, at, kind, text, in_reply_to) VALUES (?,?,?,?,?,?)",
+                  (self._business, group_id, at, kind, text, in_reply_to))
+
+    def outbox(self) -> list[dict[str, Any]]:
+        return self._rows("SELECT * FROM outbox WHERE business=? ORDER BY id", (self._business,))
+
+    def add_attention(self, *, kind: str, detail: str, message_id: str | None, at: str) -> None:
+        """Something Jarvis could not do. The owner's page will list these."""
+        self._run("INSERT INTO attention (business, at, kind, detail, message_id) VALUES (?,?,?,?,?)",
+                  (self._business, at, kind, detail, message_id))
+
+    def attention(self) -> list[dict[str, Any]]:
+        return self._rows("SELECT * FROM attention WHERE business=? ORDER BY id", (self._business,))
+
+    def log_model_call(self, *, message_id: str, role: str, model: str, input_tokens: int, output_tokens: int,
+                       cached_tokens: int, at: str) -> None:
+        self._run("INSERT INTO model_calls (business, message_id, role, model, input_tokens, output_tokens,"
+                  " cached_tokens, at) VALUES (?,?,?,?,?,?,?,?)",
+                  (self._business, message_id, role, model, input_tokens, output_tokens, cached_tokens, at))
+
+    def model_calls(self) -> list[dict[str, Any]]:
+        return self._rows("SELECT * FROM model_calls WHERE business=? ORDER BY id", (self._business,))
+
+
+def _id_number(task_id: str) -> int:
+    digits = "".join(ch for ch in task_id if ch.isdigit())
+    return int(digits) if digits else 0
+
+
+def _task(row: dict[str, Any]) -> Task:
+    return Task(
+        id=row["id"], name=row["name"], owner=row["owner"], asked_by=row["asked_by"], deadline=row["deadline"],
+        deadline_time=row["deadline_time"], items=json.loads(row["items"] or "[]"),
+        notes=json.loads(row["notes"] or "[]"), status=row["status"], group_id=row["group_id"],
+        push_today=bool(row["push_today"]), created_at=row["created_at"], updated_at=row["updated_at"],
+        source_message_ids=json.loads(row["source_message_ids"] or "[]"),
+    )

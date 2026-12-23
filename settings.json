@@ -1,0 +1,42 @@
+{
+  "models": {
+    "router": "claude-haiku-5-5",
+    "assistant": "claude-sonnet-5-6",
+    "sop_expert": "claude-sonnet-5-6",
+    "researcher_query": "claude-haiku-5-5",
+    "researcher": "claude-sonnet-5-6",
+    "searcher": "claude-sonnet-5-6",
+    "judge": "claude-sonnet-5-6"
+  },
+  "effort": {
+    "router": "low",
+    "assistant": "medium",
+    "sop_expert": "medium",
+    "researcher_query": "low",
+    "researcher": "medium"
+  },
+  "max_output_tokens": {
+    "router": 2000,
+    "assistant": 8000,
+    "sop_expert": 8000,
+    "researcher_query": 2000,
+    "researcher": 8000,
+    "searcher": 4000,
+    "judge": 8000
+  },
+  "caps": {
+    "max_model_calls_per_message": 3,
+    "max_search_calls_per_message": 1,
+    "max_recent_messages": 30,
+    "recent_window_hours": 12,
+    "max_open_tasks": 60,
+    "max_reply_chars": 600,
+    "max_message_chars": 1500,
+    "max_items_shown_per_task": 30,
+    "max_notes_shown_per_task": 3,
+    "max_user_prompt_chars": 24000,
+    "max_knowledge_chars": 60000,
+    "max_search_results": 5,
+    "max_search_result_chars": 500
+  }
+}

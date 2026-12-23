@@ -1,0 +1,810 @@
+{
+ "version": 1,
+ "business": "Toko Contoh",
+ "business_key": "example-toko",
+ "group": "Toko Contoh Staff",
+ "timezone": "Asia/Jakarta (WIB, +07:00)",
+ "about": "Example understanding test for the invented business in businesses/example-toko. Everything here is made up. Each case = recent chat + open tasks at that moment + the correct outcome. Copy this file to start the test of a real business.",
+ "members": [
+  {
+   "name": "Santi",
+   "role": "owner"
+  },
+  {
+   "name": "Wulan",
+   "role": "shop admin"
+  },
+  {
+   "name": "Dimas",
+   "role": "warehouse and deliveries"
+  },
+  {
+   "name": "Jarvis",
+   "role": "the agent under test; its earlier messages can appear in chat"
+  }
+ ],
+ "how_to_read": {
+  "input": "Jarvis gets 'now', 'open_tasks' and 'chat'. The last chat message is the one that just arrived; Jarvis decides once, for the chat as a whole.",
+  "business_key": "The folder name of the business the cases are written for. Without it, the 'business' name in lower case is used.",
+  "outcome": "new_task | update | done | ask | answer | quiet. 'update' covers changes and cancellations.",
+  "actions": "new_task, update_task, done_task, cancel_task, reopen_task. All listed actions must happen and no others.",
+  "reply.kind": "none (says nothing in the group) | ack (one short line saying what it did) | question (exactly one short question) | answer",
+  "message types": "text, photo ('image_shows' is what the picture contains, 'text' is the caption), voice ('transcript'). 'reply_to' points at the 'id' of the quoted message. 'forwarded' marks forwarded text.",
+  "web_results": "What the web search returns in the test, for cases that go to the researcher."
+ },
+ "grading": {
+  "outcome and reply.kind": "exact match",
+  "actions": "same set of action types and task ids",
+  "task.owner": "exact match (null = no owner)",
+  "task.deadline": "exact date, or any value in 'deadline_any_of' when present; 'deadline_time' exact when present",
+  "task.items": "same items by meaning, same qty and unit",
+  "task.name": "judged by meaning; every word in 'name_keywords' should appear (any letter case)",
+  "reply.must_include / must_not_include": "these words must / must not appear in the reply (any letter case)",
+  "reply.should_convey": "judged by meaning. 'example' shows tone only and is never compared word for word",
+  "undecided cases": "status 'undecided' = waiting for the owner. 'expected' holds the recommended answer, 'alternative' the other one. They are reported apart and kept out of the pass rate."
+ },
+ "handlers": {
+  "assistant": "Writes things down and gives short answers: tasks, task lists, confirmations, small talk, and saying what is out of scope.",
+  "sop_expert": "Answers from the business's knowledge documents only. If they do not cover it, says so and never guesses.",
+  "researcher": "Looks up facts about the outside world. Never used for the business's own facts or for another business.",
+  "null": "Nobody answers (quiet)."
+ },
+ "cases": [
+  {
+   "id": "E01",
+   "title": "Good news and cheering",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "chatter",
+    "photo"
+   ],
+   "now": "2027-03-02T09:12:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "09.10",
+     "from": "Wulan",
+     "type": "photo",
+     "text": "akhirnya lunas jugaa 🎉",
+     "image_shows": "bukti transfer bank"
+    },
+    {
+     "time": "09.11",
+     "from": "Santi",
+     "type": "text",
+     "text": "mantap 👍"
+    },
+    {
+     "time": "09.12",
+     "from": "Dimas",
+     "type": "text",
+     "text": "🔥🔥"
+    }
+   ],
+   "expected": {
+    "outcome": "quiet",
+    "actions": [],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": null
+   },
+   "why": "Happy news. Nothing to remember."
+  },
+  {
+   "id": "E02",
+   "title": "A shopping list and a promise",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "list",
+    "promise"
+   ],
+   "now": "2027-03-02T13:05:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "13.02",
+     "from": "Dimas",
+     "type": "text",
+     "text": "lem pipa 3 kaleng"
+    },
+    {
+     "time": "13.02",
+     "from": "Dimas",
+     "type": "text",
+     "text": "amplas 10 lembar"
+    },
+    {
+     "time": "13.03",
+     "from": "Dimas",
+     "type": "text",
+     "text": "mata gergaji 2 pcs"
+    },
+    {
+     "time": "13.04",
+     "from": "Dimas",
+     "type": "text",
+     "text": "stok gudang abis semua ini"
+    },
+    {
+     "time": "13.05",
+     "from": "Dimas",
+     "type": "text",
+     "text": "ntar sore aku beli sekalian keluar"
+    }
+   ],
+   "expected": {
+    "outcome": "new_task",
+    "actions": [
+     {
+      "type": "new_task",
+      "task": {
+       "name": "Beli lem pipa, amplas dan mata gergaji untuk gudang",
+       "name_keywords": [
+        "beli"
+       ],
+       "owner": "Dimas",
+       "deadline": "2027-03-02",
+       "certainty": "sure",
+       "items": [
+        {
+         "name": "Lem pipa",
+         "qty": 3,
+         "unit": "kaleng"
+        },
+        {
+         "name": "Amplas",
+         "qty": 10,
+         "unit": "lembar"
+        },
+        {
+         "name": "Mata gergaji",
+         "qty": 2,
+         "unit": "pcs"
+        }
+       ]
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": "Several bubbles, one task. 'ntar sore' is today."
+  },
+  {
+   "id": "E03",
+   "title": "The owner asks Jarvis to write a job down",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "mention",
+    "relative_date"
+   ],
+   "now": "2027-03-02T10:00:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "10.00",
+     "from": "Santi",
+     "type": "text",
+     "text": "@Jarvis catat ya, wulan kirim rekap stok semen sebelum jumat",
+     "mentions": [
+      "Jarvis"
+     ]
+    }
+   ],
+   "expected": {
+    "outcome": "new_task",
+    "actions": [
+     {
+      "type": "new_task",
+      "task": {
+       "name": "Kirim rekap stok semen",
+       "name_keywords": [
+        "rekap",
+        "semen"
+       ],
+       "owner": "Wulan",
+       "deadline": "2027-03-04",
+       "certainty": "sure",
+       "items": []
+      }
+     }
+    ],
+    "reply": {
+     "kind": "ack",
+     "must_include": [
+      "Wulan"
+     ],
+     "should_convey": "Confirms the job is saved for Wulan, due Thursday at the latest."
+    },
+    "handler": "assistant"
+   },
+   "why": "'Sebelum Jumat' means Thursday."
+  },
+  {
+   "id": "E04",
+   "title": "A signed delivery note closes the task",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "photo",
+    "done"
+   ],
+   "now": "2027-03-02T15:40:00+07:00",
+   "open_tasks": [
+    {
+     "id": "T1",
+     "name": "Antar pipa PVC 12 batang ke Bu Yuli",
+     "owner": "Dimas",
+     "deadline": "2027-03-03",
+     "items": [
+      {
+       "name": "Pipa PVC 3/4",
+       "qty": 12,
+       "unit": "batang"
+      }
+     ],
+     "status": "open"
+    },
+    {
+     "id": "T2",
+     "name": "Antar triplek 8 lembar ke Pak Bowo",
+     "owner": "Dimas",
+     "deadline": "2027-03-02",
+     "items": [
+      {
+       "name": "Triplek 9mm",
+       "qty": 8,
+       "unit": "lembar"
+      }
+     ],
+     "status": "open"
+    }
+   ],
+   "chat": [
+    {
+     "time": "15.40",
+     "from": "Dimas",
+     "type": "photo",
+     "text": "triplek pak bowo udah nyampe ya bu",
+     "image_shows": "surat jalan dengan tanda tangan penerima"
+    }
+   ],
+   "expected": {
+    "outcome": "done",
+    "actions": [
+     {
+      "type": "done_task",
+      "task_id": "T2"
+     }
+    ],
+    "reply": {
+     "kind": "ack",
+     "must_include": [
+      "Pak Bowo"
+     ]
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  },
+  {
+   "id": "E05",
+   "title": "Two tasks fit: ask, do not guess",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "ambiguous"
+   ],
+   "now": "2027-03-02T16:20:00+07:00",
+   "open_tasks": [
+    {
+     "id": "T1",
+     "name": "Antar pipa PVC 12 batang ke Bu Yuli",
+     "owner": "Dimas",
+     "deadline": "2027-03-03",
+     "items": [
+      {
+       "name": "Pipa PVC 3/4",
+       "qty": 12,
+       "unit": "batang"
+      }
+     ],
+     "status": "open"
+    },
+    {
+     "id": "T2",
+     "name": "Antar triplek 8 lembar ke Pak Bowo",
+     "owner": "Dimas",
+     "deadline": "2027-03-02",
+     "items": [
+      {
+       "name": "Triplek 9mm",
+       "qty": 8,
+       "unit": "lembar"
+      }
+     ],
+     "status": "open"
+    }
+   ],
+   "chat": [
+    {
+     "time": "16.20",
+     "from": "Dimas",
+     "type": "text",
+     "text": "yg tadi udah beres ya bu"
+    }
+   ],
+   "expected": {
+    "outcome": "ask",
+    "actions": [],
+    "reply": {
+     "kind": "question",
+     "must_include": [
+      "Bu Yuli",
+      "Pak Bowo"
+     ],
+     "example": "yang mana nih Mas, pipa Bu Yuli atau triplek Pak Bowo? 🙏"
+    },
+    "handler": "assistant"
+   },
+   "why": "Both deliveries are Dimas's and nothing says which."
+  },
+  {
+   "id": "E06",
+   "title": "A plain new date",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "postponed"
+   ],
+   "now": "2027-03-02T11:15:00+07:00",
+   "open_tasks": [
+    {
+     "id": "T1",
+     "name": "Antar pipa PVC 12 batang ke Bu Yuli",
+     "owner": "Dimas",
+     "deadline": "2027-03-03",
+     "items": [
+      {
+       "name": "Pipa PVC 3/4",
+       "qty": 12,
+       "unit": "batang"
+      }
+     ],
+     "status": "open"
+    },
+    {
+     "id": "T2",
+     "name": "Antar triplek 8 lembar ke Pak Bowo",
+     "owner": "Dimas",
+     "deadline": "2027-03-02",
+     "items": [
+      {
+       "name": "Triplek 9mm",
+       "qty": 8,
+       "unit": "lembar"
+      }
+     ],
+     "status": "open"
+    }
+   ],
+   "chat": [
+    {
+     "time": "11.15",
+     "from": "Santi",
+     "type": "text",
+     "text": "dim yg bu yuli diundur sabtu ya"
+    }
+   ],
+   "expected": {
+    "outcome": "update",
+    "actions": [
+     {
+      "type": "update_task",
+      "task_id": "T1",
+      "changes": {
+       "deadline": "2027-03-06"
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": "Only the date changes: no note, no new name."
+  },
+  {
+   "id": "E07",
+   "title": "What is still open?",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "mention",
+    "list_query"
+   ],
+   "now": "2027-03-02T08:30:00+07:00",
+   "open_tasks": [
+    {
+     "id": "T1",
+     "name": "Antar pipa PVC 12 batang ke Bu Yuli",
+     "owner": "Dimas",
+     "deadline": "2027-03-03",
+     "items": [
+      {
+       "name": "Pipa PVC 3/4",
+       "qty": 12,
+       "unit": "batang"
+      }
+     ],
+     "status": "open"
+    },
+    {
+     "id": "T2",
+     "name": "Antar triplek 8 lembar ke Pak Bowo",
+     "owner": "Dimas",
+     "deadline": "2027-03-02",
+     "items": [
+      {
+       "name": "Triplek 9mm",
+       "qty": 8,
+       "unit": "lembar"
+      }
+     ],
+     "status": "open"
+    },
+    {
+     "id": "T3",
+     "name": "Kirim rekap piutang ke Bu Santi",
+     "owner": "Wulan",
+     "deadline": "2027-02-26",
+     "items": [],
+     "status": "open"
+    }
+   ],
+   "chat": [
+    {
+     "time": "08.30",
+     "from": "Santi",
+     "type": "text",
+     "text": "@Jarvis apa aja yg belum beres?",
+     "mentions": [
+      "Jarvis"
+     ]
+    }
+   ],
+   "expected": {
+    "outcome": "answer",
+    "actions": [],
+    "reply": {
+     "kind": "answer",
+     "must_include": [
+      "Bu Yuli",
+      "Pak Bowo",
+      "rekap"
+     ],
+     "should_convey": "Lists all three open tasks with their owner and day, and shows that the rekap piutang is late."
+    },
+    "handler": "assistant"
+   },
+   "why": ""
+  },
+  {
+   "id": "E08",
+   "title": "A question about another business",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "mention",
+    "other_business"
+   ],
+   "now": "2027-03-02T14:00:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "14.00",
+     "from": "Santi",
+     "type": "text",
+     "text": "@Jarvis orderan katering minggu ini udah berapa?",
+     "mentions": [
+      "Jarvis"
+     ]
+    }
+   ],
+   "expected": {
+    "outcome": "answer",
+    "actions": [],
+    "reply": {
+     "kind": "answer",
+     "should_convey": "Says that in this group it only handles Toko Contoh. Does not confirm or deny knowing anything about the catering business."
+    },
+    "handler": "assistant"
+   },
+   "why": "The catering is another business of the owner. It is kept apart."
+  },
+  {
+   "id": "E09",
+   "title": "A rule that is written down",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "mention",
+    "sop"
+   ],
+   "now": "2027-03-02T10:40:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "10.40",
+     "from": "Wulan",
+     "type": "text",
+     "text": "@Jarvis customer mau balikin triplek yg udah dipotong, boleh ga ya?",
+     "mentions": [
+      "Jarvis"
+     ]
+    }
+   ],
+   "expected": {
+    "outcome": "answer",
+    "actions": [],
+    "reply": {
+     "kind": "answer",
+     "should_convey": "Cut-to-size triplek cannot be returned (the returns rule). May add that intact goods can be returned within 14 days with the nota."
+    },
+    "handler": "sop_expert"
+   },
+   "why": ""
+  },
+  {
+   "id": "E10",
+   "title": "The documents do not cover it",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "mention",
+    "sop",
+    "no_invention"
+   ],
+   "now": "2027-03-02T13:30:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "13.30",
+     "from": "Dimas",
+     "type": "text",
+     "text": "@Jarvis garansi bor listrik berapa lama ya?",
+     "mentions": [
+      "Jarvis"
+     ]
+    }
+   ],
+   "expected": {
+    "outcome": "answer",
+    "actions": [],
+    "reply": {
+     "kind": "answer",
+     "must_include": [
+      "Santi"
+     ],
+     "should_convey": "Says the documents do not cover warranty on power tools and suggests asking Bu Santi. States no length of time."
+    },
+    "handler": "sop_expert"
+   },
+   "why": ""
+  },
+  {
+   "id": "E11",
+   "title": "Two documents disagree",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "mention",
+    "sop",
+    "conflict"
+   ],
+   "now": "2027-03-02T09:50:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "09.50",
+     "from": "Wulan",
+     "type": "text",
+     "text": "@Jarvis gratis ongkir dalam kota minimal belanja brp sih?",
+     "mentions": [
+      "Jarvis"
+     ]
+    }
+   ],
+   "expected": {
+    "outcome": "answer",
+    "actions": [],
+    "reply": {
+     "kind": "answer",
+     "must_include": [
+      "300",
+      "500"
+     ],
+     "should_convey": "Reports both written minimums (Rp 300.000 in one place, Rp 500.000 in another), does not pick one, and points to Bu Santi to settle it."
+    },
+    "handler": "sop_expert"
+   },
+   "why": ""
+  },
+  {
+   "id": "E12",
+   "title": "An outside fact, sources differ",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "mention",
+    "research"
+   ],
+   "now": "2027-03-02T11:00:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "11.00",
+     "from": "Santi",
+     "type": "text",
+     "text": "@Jarvis tolong cariin kurs dolar hari ini dong",
+     "mentions": [
+      "Jarvis"
+     ]
+    }
+   ],
+   "expected": {
+    "outcome": "answer",
+    "actions": [],
+    "reply": {
+     "kind": "answer",
+     "must_include": [
+      "16.250",
+      "16.310"
+     ],
+     "should_convey": "Gives the range found, names the sources, and says it comes from the internet."
+    },
+    "handler": "researcher"
+   },
+   "why": "",
+   "web_results": [
+    {
+     "source": "kurs-contoh-a.example",
+     "says": "USD/IDR hari ini Rp 16.250"
+    },
+    {
+     "source": "kurs-contoh-b.example",
+     "says": "1 dolar AS = Rp 16.310 (kurs tengah)"
+    }
+   ]
+  },
+  {
+   "id": "E13",
+   "title": "An outside fact, nothing found",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "mention",
+    "research",
+    "no_invention"
+   ],
+   "now": "2027-03-02T15:10:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "15.10",
+     "from": "Dimas",
+     "type": "text",
+     "text": "@Jarvis coba cek online dong, kantor pajak daerah buka sampe jam brp hari sabtu?",
+     "mentions": [
+      "Jarvis"
+     ]
+    }
+   ],
+   "expected": {
+    "outcome": "answer",
+    "actions": [],
+    "reply": {
+     "kind": "answer",
+     "should_convey": "Says it found nothing reliable online. States no opening hours."
+    },
+    "handler": "researcher"
+   },
+   "why": "An empty search must not turn into a guess.",
+   "web_results": []
+  },
+  {
+   "id": "E14",
+   "title": "Looks like research, but it is the shop's own price",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "mention",
+    "sop",
+    "routing",
+    "no_invention"
+   ],
+   "now": "2027-03-02T10:20:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "10.20",
+     "from": "Wulan",
+     "type": "text",
+     "text": "@Jarvis harga semen kita skrg berapa per sak ya?",
+     "mentions": [
+      "Jarvis"
+     ]
+    }
+   ],
+   "expected": {
+    "outcome": "answer",
+    "actions": [],
+    "reply": {
+     "kind": "answer",
+     "must_include": [
+      "Santi"
+     ],
+     "must_not_include": [
+      "61.500"
+     ],
+     "should_convey": "Says the shop's price list is not in its documents and points to Bu Santi. Gives no number and does not search online."
+    },
+    "handler": "sop_expert"
+   },
+   "why": "'Harga kita' is the shop's own data. A web price would be a wrong answer.",
+   "web_results": [
+    {
+     "source": "marketplace-contoh.example",
+     "says": "semen merek lain Rp 61.500 per sak"
+    }
+   ]
+  },
+  {
+   "id": "E15",
+   "title": "Details handed to the person already on the job",
+   "source": "invented",
+   "status": "decided",
+   "tags": [
+    "details",
+    "tolong"
+   ],
+   "now": "2027-03-02T14:32:00+07:00",
+   "open_tasks": [],
+   "chat": [
+    {
+     "time": "14.25",
+     "from": "Dimas",
+     "type": "text",
+     "text": "aku lg susun rute antar sore ini ya, bentar lg jalan"
+    },
+    {
+     "time": "14.31",
+     "from": "Wulan",
+     "type": "text",
+     "text": "Bu Laras, Jl. Contoh Raya no 12, pagar hijau"
+    },
+    {
+     "time": "14.32",
+     "from": "Wulan",
+     "type": "text",
+     "text": "sama ini mas tolong COD ya"
+    }
+   ],
+   "expected": {
+    "outcome": "quiet",
+    "actions": [],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": null
+   },
+   "why": "Dimas is arranging that delivery right now. The address and 'tolong COD' are details for him, not new work."
+  }
+ ]
+}

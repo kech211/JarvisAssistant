@@ -1,0 +1,16 @@
+[project]
+name = "jarvis"
+version = "0.1.0"
+description = "Jarvis: an AI project manager for WhatsApp staff groups (the brain, run against a simulator)"
+requires-python = ">=3.11"
+dependencies = ["anthropic"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+whatsapp = ["websockets>=12"]
+
+[tool.setuptools.packages.find]
+include = ["jarvis*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

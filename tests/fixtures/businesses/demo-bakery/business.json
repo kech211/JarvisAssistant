@@ -1,0 +1,14 @@
+{
+  "key": "demo-bakery",
+  "name": "Demo Bakery",
+  "timezone": "Asia/Jakarta",
+  "groups": [{"id": "sim:demo-bakery", "name": "Demo Bakery Staff"}],
+  "jarvis": {"ids": ["sim:jarvis"], "names": ["Jarvis"]},
+  "members": [
+    {"name": "Rina", "role": "owner (pretend)", "address_as": "Bu",
+     "ids": ["sim:rina"], "display_names": ["Rina"], "called": ["rin", "bu rina"]},
+    {"name": "Budi", "role": "baker (pretend)", "address_as": "Mas",
+     "ids": ["sim:budi"], "display_names": ["Budi"], "called": ["bud", "mas budi"]}
+  ],
+  "specialists": ["assistant"]
+}

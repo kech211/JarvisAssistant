@@ -1,0 +1,17 @@
+{
+  "key": "example-toko",
+  "name": "Toko Contoh",
+  "timezone": "Asia/Jakarta",
+  "groups": [{"id": "sim:example-toko", "name": "Toko Contoh Staff"}],
+  "jarvis": {"ids": ["sim:jarvis"], "names": ["Jarvis"]},
+  "members": [
+    {"name": "Santi", "role": "owner (invented)", "address_as": "Bu",
+     "ids": ["sim:santi"], "display_names": ["Santi"], "called": ["bu", "bu santi"]},
+    {"name": "Wulan", "role": "shop admin (invented)", "address_as": "Mbak",
+     "ids": ["sim:wulan"], "display_names": ["Wulan", "Admin Toko Contoh"], "called": ["lan", "wul", "mbak wulan"]},
+    {"name": "Dimas", "role": "warehouse and deliveries (invented)", "address_as": "Mas",
+     "ids": ["sim:dimas"], "display_names": ["Dimas"], "called": ["dim", "mas dimas"]}
+  ],
+  "specialists": ["assistant", "sop_expert", "researcher"],
+  "private_terms": ["Gudang Melati"]
+}

@@ -1,0 +1,16 @@
+{
+  "key": "demo-toko",
+  "name": "Demo Toko Cat",
+  "timezone": "Asia/Jakarta",
+  "groups": [{"id": "sim:demo-toko", "name": "Demo Toko Staff"}],
+  "jarvis": {"ids": ["sim:jarvis"], "names": ["Jarvis"]},
+  "members": [
+    {"name": "Hadi", "role": "owner (pretend)", "address_as": "Pak",
+     "ids": ["sim:hadi"], "display_names": ["Pak Hadi"], "called": ["pak", "pak hadi"]},
+    {"name": "Tia", "role": "store admin (pretend)", "address_as": "Kak",
+     "ids": ["sim:tia"], "display_names": ["Tia", "Demo Toko Cat"], "called": ["ti", "kak tia"]},
+    {"name": "Yoga", "role": "field and sales (pretend)", "address_as": "Kak",
+     "ids": ["sim:yoga"], "display_names": ["Yoga"], "called": ["yog", "ga", "kak yoga"]}
+  ],
+  "specialists": ["assistant"]
+}

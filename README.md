@@ -1,0 +1,180 @@
+# Jarvis
+
+Jarvis is an AI project manager that sits in the WhatsApp staff groups of
+several businesses. It writes down work that would otherwise be forgotten,
+keeps each task's owner, date and items right as the chat moves on, and
+answers when someone speaks to it.
+
+This repository is the "brain". It runs against a simulator; nothing here
+connects to WhatsApp or sends anything. Replies only land in an `outbox`
+table. The full contract is in `DESIGN.md`.
+
+## Set up
+
+```
+pip install -e ".[dev]"
+```
+
+Python 3.11 or newer. The only outside packages are `anthropic` and `pytest`.
+
+## Run the tests
+
+```
+python -m pytest tests -q
+```
+
+The tests use a scripted stand-in for the model, so they need no key and no
+network. They use invented businesses only (`businesses/example-toko/` and
+`tests/fixtures/businesses/`) and their own settings file. The few tests
+that look at private files skip when those are not there.
+
+## Where the real business data lives
+
+Nothing real is in this repository: every business, person and rule you see
+here is invented. Real business folders hold private data, so they live in
+the folder `private/`, which git ignores:
+
+```
+private/businesses/<key>/                         the real business folders
+private/cases/<business>-understanding-cases.json  the real understanding test
+private/denylist.txt                              real names, one per line
+```
+
+When `private/denylist.txt` is there, a test fails if any tracked file
+contains one of its words. Run the tests before every push.
+
+The simulator and the evals look for business folders in this order: the
+folder named in the environment variable `JARVIS_BUSINESSES_DIR`, else
+`private/businesses/` when it exists, else `businesses/` (the invented
+example). `--businesses <folder>` overrides all of that. In code:
+`Jarvis(root=..., businesses_dir=...)`.
+
+## Run the simulator
+
+Play a saved chat (same message shape as the eval cases):
+
+```
+python -m jarvis.sim --script my-chat.json --db data/try.db --tasks
+```
+
+```json
+{
+  "now": "2027-01-05T12:55:00+07:00",
+  "group": "sim:example-toko",
+  "chat": [
+    {"time": "12.54", "from": "Dimas", "type": "text", "text": "lem pipa 2 kaleng"},
+    {"time": "12.55", "from": "Dimas", "type": "text", "text": "ak belikan nanti"},
+    {"time": "12.56", "from": "Santi", "type": "text", "text": "@Jarvis apa yang belum beres?"}
+  ]
+}
+```
+
+Or type messages yourself:
+
+```
+python -m jarvis.sim --interactive --model anthropic
+Santi: @Jarvis apa yang belum beres?
+/tasks
+/quit
+```
+
+Options:
+
+- `--model scripted` (default): no model at all, shows the plumbing only.
+- `--model replay:<folder>`: answers are read from `<key>.reply.json` files in
+  the folder. When one is missing, the prompt is written next to it as
+  `<key>.prompt.json`, so any model (or a person) can answer it.
+- `--model anthropic`: the real model. Needs the key, see below. Only with
+  this option can Jarvis really search the web when asked to look something up.
+- `--db path`: the SQLite file (default `data/jarvis.db`).
+- `--group id`: which group the chat happens in. Left out, it is the first
+  group of the only business. With several businesses, say which one:
+  `--business <key>` or `--group <id>` (or `"group"` / `"business"` in the script).
+- `--tasks`: print the task list.
+
+A text containing `@Jarvis` counts as a mention.
+
+## Where the API key goes
+
+Only in the environment variable `ANTHROPIC_API_KEY`, set in the shell that
+runs Jarvis:
+
+```
+export ANTHROPIC_API_KEY=...
+```
+
+Never put the key in a file in this folder, in `settings.json`, or in a chat.
+The code never reads it from anywhere else and never writes it down.
+
+Which model each role uses, and the cost caps, are in `settings.json`. The
+caps also limit how much the model is shown: a very long message is shown
+cut (marked `…[dipotong]`), long item and note lists are shortened, and when
+the prompt is still too long the oldest chat lines are left out. What is
+stored is never cut.
+
+## What Jarvis can do
+
+Three specialists, switched on per business in `business.json`:
+
+- `assistant`: writes down and updates tasks and lists, answers questions
+  about the task list. The only one that also acts when nobody mentions Jarvis.
+- `sop_expert`: answers "how do we do this / is this allowed / who approves"
+  from the business's `knowledge/` documents only. When the documents do not
+  cover it, it says so and leaves a note for the owner ("Jarvis did not know").
+- `researcher`: looks up facts about the outside world when asked to. The
+  search query is checked in code first: if it contains the business's name,
+  a member's name, a `private_terms` word or a person named in an open task,
+  nothing is sent.
+
+Each incoming message costs at most 3 model calls and 1 web search
+(`settings.json`).
+
+## Add a business
+
+A new business is a new folder, never new code.
+
+1. Copy `businesses/example-toko/` (an invented template) to
+   `private/businesses/<your-key>/`.
+2. Edit `business.json`: `key`, `name`, the group, the members (name, role,
+   how Jarvis addresses them, nicknames used in chat), `specialists`, and
+   optionally `private_terms` (words that must never go into a web search).
+   Use made-up ids like `sim:name` here.
+3. Write `persona.md` (how Jarvis talks in this group) and the documents in
+   `knowledge/` (any number of `.md` files; they are read in name order).
+   Add the real names to `private/denylist.txt`.
+4. Real WhatsApp ids do not go in the repository. They go in
+   `local/ids.json`, which git ignores:
+
+   ```json
+   {"<your-key>": {"groups": {"<group name>": ["<group id>"]},
+                   "jarvis": ["<jarvis id>"],
+                   "members": {"<member name>": ["<member id>"]}}}
+   ```
+
+Two businesses can never share a group id: loading stops with an error.
+Each business only ever sees its own tasks, chat and documents; that is
+enforced in code (`jarvis/context.py`, `jarvis/store.py`), not by the model.
+
+## Where things are
+
+- `jarvis/pipeline.py`: the one entry point, `Jarvis.handle(message)`.
+- `jarvis/actions.py`: checks every change the model proposes.
+- `jarvis/reply_policy.py`: decides in code what Jarvis may say.
+- `jarvis/specialists/`: one small file per specialist.
+- `prompts/`: what the model is taught, as plain text files.
+- `businesses/example-toko/`: the invented template business.
+- `jarvis/evals/`, `evals/cases/example-cases.json`: the understanding test.
+
+## Run the understanding test
+
+```
+python -m jarvis.evals --model scripted-quiet
+python -m jarvis.evals --cases evals/cases/example-cases.json --businesses businesses --model scripted-quiet
+python -m jarvis.evals --model anthropic --judge
+```
+
+Without `--cases` it runs the private test file when there is one, else the
+invented example cases. `scripted-quiet` is a baseline that always stays
+quiet: it shows that the harness runs, not how good Jarvis is. A copy of the
+example file is the starting point for the test of a real business; its
+top-level `business_key` names the business folder the cases run in.
