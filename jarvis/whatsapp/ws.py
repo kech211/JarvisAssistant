@@ -52,6 +52,8 @@ class WebSocket:
         self._sock, self._buffer, self._idle, self._max_idle = sock, b"", 0, max_idle_timeouts
         self.closed = False
         self.last_heard = time.time()  # when the server last sent anything at all
+        self.on_idle = None  # called each time the line has been quiet for one timeout and is still open
+        self.close_note = ""  # the code and reason the server gave when it closed
 
     def _handshake(self, parts: urllib.parse.SplitResult, headers: dict[str, str]) -> None:
         key = base64.b64encode(os.urandom(16)).decode()
@@ -91,6 +93,9 @@ class WebSocket:
                 raise WsError("a WebSocket message was too large")
             data = self._read(length)
             if code == 0x8:  # close
+                if len(data) >= 2:
+                    reason = data[2:].decode("utf-8", "replace")[:80]
+                    self.close_note = f"code {struct.unpack('>H', data[:2])[0]}" + (f", {reason}" if reason else "")
                 try:
                     self._send(0x8, data[:2])
                 except WsError:
@@ -137,6 +142,8 @@ class WebSocket:
             if self._idle > self._max_idle or not ping_when_idle:
                 raise WsError("the WebSocket went silent") from None
             self._send(0x9, b"")
+            if self.on_idle is not None:
+                self.on_idle()
             return
         except OSError as err:
             raise WsError(f"the WebSocket broke ({type(err).__name__})") from None

@@ -118,15 +118,57 @@ def test_websocket_gives_up_on_a_line_that_stays_silent():
     quiet.close()
 
 
-def test_the_key_goes_in_a_header_and_only_into_the_address_when_waha_insists(server):
+def test_the_key_is_in_the_address_because_waha_closes_a_header_only_socket(server):
     from jarvis.whatsapp.connection import open_events
     cfg = make_config(waha_url=server.url, api_key=KEY, session="Jarvis", listen_groups=[GROUP])
-    open_events(cfg, ["message.any"], timeout=2).close()
-    assert len(server.ws_queries) == 2, "this pretend WAHA only takes the key in the address"
-    assert KEY not in server.ws_queries[0] and KEY in server.ws_queries[1]
-    server.ws_header_ok = True
-    open_events(cfg, ["message.any"], timeout=2).close()
-    assert KEY not in server.ws_queries[2] and len(server.ws_queries) == 3
+    header_only = ws.connect(server.url.replace("http", "ws") + "/ws?session=Jarvis", headers={"X-Api-Key": KEY}, timeout=2)
+    assert header_only.recv() is None and header_only.close_note == "code 1008, Unauthorized"
+    sock = open_events(cfg, ["message.any"], timeout=2)
+    server.events.put({"n": 1})
+    assert sock.recv() == '{"n": 1}' and KEY in server.ws_queries[-1]
+    sock.close()
+
+
+def test_a_socket_that_opens_and_closes_at_once_never_counts_as_listening(server, tmp_path, caplog):
+    server.ws_close_at_once = True
+    cfg = make_config(waha_url=server.url, api_key=KEY, session="Jarvis", listen_groups=[GROUP])
+    state = State(tmp_path / "j.db")
+
+    class Stop:  # stands in for the stop switch: remembers the pauses, stops after five tries
+        pauses = []
+        def is_set(self):
+            return len(self.pauses) >= 5
+        def wait(self, seconds):
+            self.pauses.append(seconds)
+
+    class Even:
+        @staticmethod
+        def uniform(a, b):
+            return 1.0
+
+    stop = Stop()
+    listen(cfg, Intake(cfg, state), client(server), stop, rng=Even)
+    assert stop.pauses == [2.0, 4.0, 8.0, 16.0, 32.0], "the pause grows; WAHA is not hammered"
+    assert state.status()["listener"] == "disconnected" and "code 1008" in state.status()["last_error"]
+    assert state.gaps() == [], "failed tries do not flood the owner with notes"
+    assert "listening to WAHA" not in caplog.text.replace("not listening to WAHA", "")
+    assert KEY not in caplog.text and KEY not in state.status()["last_error"]
+    assert server.requests == [], "the session is not even asked while the line is unproven"
+
+
+def test_a_quiet_line_that_holds_counts_as_listening(server, tmp_path, monkeypatch):
+    cfg = make_config(waha_url=server.url, api_key=KEY, session="Jarvis", listen_groups=[GROUP])
+    state, stop = State(tmp_path / "j.db"), threading.Event()
+    real = ws.connect
+    quick = lambda url, **kw: real(url, **{**kw, "timeout": 0.2})
+    thread = threading.Thread(target=listen, args=(cfg, Intake(cfg, State(tmp_path / "j.db")), client(server), stop),
+                              kwargs={"connect": quick}, daemon=True)
+    thread.start()
+    deadline = time.time() + 5
+    while state.status().get("listener") != "connected" and time.time() < deadline:
+        time.sleep(0.05)
+    stop.set()
+    assert state.status()["listener"] == "connected" and state.status()["session_status"] == "WORKING"
 
 
 def test_websocket_refused_without_the_key(server):
@@ -153,7 +195,7 @@ def test_the_listener_stores_listed_messages_reconnects_and_never_changes_waha(s
     server.events.put({"event": "session.status", "session": "Jarvis", "payload": {"status": "WORKING"}})
     server.events.put(None)  # WAHA drops the line...
     deadline = time.time() + 5
-    while len(server.ws_queries) < 4 and time.time() < deadline:  # two tries per connect: header, then address
+    while len(server.ws_queries) < 2 and time.time() < deadline:
         time.sleep(0.02)
     server.events.put(message_event("A2", "lagi"))  # ...and the listener is back
     while state.waiting_inbox() < 2 and time.time() < deadline:
@@ -162,7 +204,7 @@ def test_the_listener_stores_listed_messages_reconnects_and_never_changes_waha(s
     assert state.waiting_inbox() == 2 and state.full_id(GROUP, "B1") is None
     assert len(state.gaps()) == 1, "the dropped line is written down, however short"
     assert state.status()["listener"] == "connected"
-    assert "events=message.any" in server.ws_queries[1] and "session=Jarvis" in server.ws_queries[1]
+    assert "events=message.any" in server.ws_queries[0] and "session=Jarvis" in server.ws_queries[0]
     assert set(server.paths()) <= {("GET", "/api/sessions/Jarvis")}, "listening only ever reads"
 
 

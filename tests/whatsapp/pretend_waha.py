@@ -35,7 +35,7 @@ class PretendWaha:
         self.events = queue.Queue()  # dicts (sent as JSON), bytes (sent raw) or None (close)
         self.ws_queries = []
         self.pings = 0
-        self.ws_header_ok = False  # True: accept the key in a header alone, like a newer WAHA might
+        self.ws_close_at_once = False  # True: accept every socket, then close it at once
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -79,14 +79,19 @@ class PretendWaha:
 
             def _ws(self):
                 outer.ws_queries.append(self.path)
-                header = outer.ws_header_ok and self.headers.get("X-Api-Key") == KEY
-                if "x-api-key=" + KEY not in self.path and not header:
+                keyed = "x-api-key=" + KEY in self.path
+                if not keyed and self.headers.get("X-Api-Key") != KEY:
                     return self._send(401, {"error": "no key"})
                 accept = base64.b64encode(hashlib.sha1(
                     (self.headers["Sec-WebSocket-Key"] + GUID).encode()).digest()).decode()
                 self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                                   f"Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").encode())
                 self.wfile.flush()
+                if not keyed or outer.ws_close_at_once:
+                    # Like the real WAHA: with the key in a header alone the
+                    # socket is accepted and then closed straight away.
+                    self.wfile.write(frame(0x8, struct.pack(">H", 1008) + b"Unauthorized"))
+                    return
                 self.connection.settimeout(0.05)
                 while True:
                     try:

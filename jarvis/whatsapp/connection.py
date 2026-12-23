@@ -77,35 +77,44 @@ class Intake:
 
 
 def open_events(cfg: Config, kinds: list[str], connect: Callable[..., Any] = ws.connect, **more: Any) -> Any:
-    """Open WAHA's event stream. The key goes in a header first, so that it
-    stays out of the address (addresses end up in server logs). Only when
-    WAHA refuses that is the documented form with the key in the address used."""
-    base = cfg.waha_url.replace("http", "ws", 1) + "/ws?"
-    query = [("session", cfg.session)] + [("events", k) for k in kinds]
-    try:
-        return connect(base + urllib.parse.urlencode(query), headers={"X-Api-Key": cfg.api_key}, **more)
-    except ws.WsError as err:
-        if "refused the WebSocket (401)" not in str(err) and "(403)" not in str(err):
-            raise
-    return connect(base + urllib.parse.urlencode(query + [("x-api-key", cfg.api_key)]),
+    """Open WAHA's event stream. WAHA takes the key in the address (its
+    documented way; with the key in a header alone it accepts the socket
+    and closes it at once). The address is therefore never logged or put
+    into an error text."""
+    query = [("session", cfg.session)] + [("events", k) for k in kinds] + [("x-api-key", cfg.api_key)]
+    return connect(cfg.waha_url.replace("http", "ws", 1) + "/ws?" + urllib.parse.urlencode(query),
                    headers={"X-Api-Key": cfg.api_key}, **more)
 
 
+HELD_LONG_ENOUGH = 30.0  # seconds a line must stay up before the reconnect pause starts small again
+
+
 def listen(cfg: Config, intake: Intake, waha: Any, stop: threading.Event,
-           connect: Callable[..., Any] = ws.connect, rng: Any = random) -> None:
-    """Keep listening until `stop` is set. Reconnects with growing, uneven pauses."""
+           connect: Callable[..., Any] = ws.connect, rng: Any = random, now: Callable[[], float] = time.time) -> None:
+    """Keep listening until `stop` is set. Reconnects with growing, uneven
+    pauses. "Connected" is only claimed once the line has proven itself: a
+    first event arrived, or it stayed open through one quiet stretch. A
+    socket that opens and closes at once never counts as listening."""
     pause = 2.0
     while not stop.is_set():
-        sock = None
+        sock, proven_at = None, None
+
+        def proven() -> None:
+            nonlocal proven_at
+            if proven_at is None:
+                intake.connected(waha.session_status())
+                proven_at = now()
+                log.info("listening to WAHA")
+
         try:
-            sock = open_events(cfg, ["message.any", "session.status"], connect)
-            intake.connected(waha.session_status())
-            log.info("listening to WAHA")
-            pause = 2.0
+            sock = open_events(cfg, ["message.any", "session.status"], connect, timeout=10, max_idle_timeouts=6)
+            sock.on_idle = proven
             while not stop.is_set():
                 text = sock.recv()
                 if text is None:
-                    raise ws.WsError("WAHA closed the WebSocket")
+                    note = getattr(sock, "close_note", "")
+                    raise ws.WsError("WAHA closed the WebSocket" + (f" ({note})" if note else ""))
+                proven()
                 try:
                     intake.on_event(json.loads(text))
                 except ValueError:
@@ -115,16 +124,17 @@ def listen(cfg: Config, intake: Intake, waha: Any, stop: threading.Event,
                     intake.lost_one()
         except Exception as err:  # the listener must never die for good
             why = str(err) if isinstance(err, ws.WsError) else type(err).__name__
-            log.warning("not listening to WAHA: %s", why)
+            log.warning("not listening to WAHA: %s (next try in about %d seconds)", why, pause)
             try:
-                intake.disconnected(why, getattr(sock, "last_heard", None))
+                intake.disconnected(why, getattr(sock, "last_heard", None) if proven_at is not None else None)
             except Exception:
                 log.exception("could not record the disconnect")
         finally:
             if sock is not None:
                 sock.close()
+        held = proven_at is not None and now() - proven_at >= HELD_LONG_ENOUGH
         stop.wait(pause * rng.uniform(0.5, 1.5))
-        pause = min(pause * 2, 60.0)
+        pause = 2.0 if held else min(pause * 2, 60.0)
 
 
 class Connection:
