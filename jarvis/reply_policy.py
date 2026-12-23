@@ -7,6 +7,8 @@ The model proposes a reply; this file applies the table in DESIGN.md:
   not mentioned, closed/cancelled/reopened -> one-line ack
   not mentioned, a question           -> allowed
   not mentioned, anything else        -> silence
+  an action was rejected              -> the model's text is not trusted, except
+                                         an answer of the SOP expert / Researcher
 """
 
 from __future__ import annotations
@@ -28,12 +30,17 @@ PHRASE = {
 }
 NOTHING_UNDERSTOOD = "Maaf, aku belum nangkep maksudnya 🙏 Bisa diulang?"
 SOMETHING_FAILED = "Maaf, ada yang belum berhasil aku simpan 🙏 Coba diulang ya."
+# Added under an answer that is kept although the save next to it did not work.
+SAVE_FAILED = "(Catatannya belum berhasil aku simpan 🙏 coba diulang ya.)"
 # Sent when Jarvis was spoken to and could not answer at all (the model failed).
 TROUBLE = "Maaf, aku lagi ada gangguan sebentar. Coba ulangi ya 🙏"
 
 
 def apply(*, mentioned: bool, applied: list[AppliedAction], rejected: list[dict], proposed: dict[str, Any] | None,
-          max_chars: int) -> Reply:
+          max_chars: int, keep_answer: bool = False) -> Reply:
+    """`keep_answer`: the specialist's text is an answer someone asked for
+    (the SOP expert's rule, the Researcher's findings). It is posted even
+    when a save next to it was rejected, with one line saying so."""
     proposed = proposed or {}
     kind = proposed.get("kind") or "none"
     text = (proposed.get("text") or "").strip()
@@ -49,6 +56,10 @@ def apply(*, mentioned: bool, applied: list[AppliedAction], rejected: list[dict]
         # `rejected`: actions.py ignores them, and the model's own text stays.)
         if kind == "question" and text:
             return _cut(Reply("question", text, reaction=reaction), max_chars)
+        if keep_answer and mentioned and text:
+            # The rule or the search result is worth more than the failed save: never throw it away.
+            room = max(0, max_chars - len(SAVE_FAILED) - 1)
+            return _cut(Reply("answer", f"{text[:room]}\n{SAVE_FAILED}"), max_chars)
         if mentioned:
             said = _ack_line(applied)
             return _cut(Reply("answer", f"{said}. {SOMETHING_FAILED}" if said else SOMETHING_FAILED), max_chars)

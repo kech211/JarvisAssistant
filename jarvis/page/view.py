@@ -189,14 +189,8 @@ def _summary(business: Business, history: list[dict], lines: list[_Line], day: d
 
 
 def _last_message(store: Store, business: Business) -> datetime | None:
-    newest = None
-    bs = store.for_business(business.key)
-    for group_id, _ in business.groups:
-        for row in bs.recent_messages(group_id, None, None, 1):
-            moment = when(row.get("sent_at"))
-            if moment and (newest is None or moment > newest):
-                newest = moment
-    return newest
+    """When a person last wrote in any group of this business."""
+    return when(store.for_business(business.key).latest_message_at())
 
 
 def _note_rows(notes: list[tuple[Business, dict]], w: dict) -> list[list[Cell]]:

@@ -12,6 +12,7 @@ from typing import Any
 from jarvis.settings import Settings
 from jarvis.types import ModelError, ModelReply
 
+NO_KEY = "the API key is missing or was refused: set ANTHROPIC_API_KEY in the environment"
 DEFAULT_MAX_TOKENS = 8000  # these models think before answering; leave room for that
 
 
@@ -22,8 +23,14 @@ def create_message(client: Any, **request: Any) -> Any:
 
     try:
         return client.messages.create(**request)
+    except TypeError as err:
+        # With no key at all the SDK raises a bare TypeError ("Could not
+        # resolve authentication method"). Any other TypeError is a real bug.
+        if "authentication method" not in str(err):
+            raise
+        raise ModelError(NO_KEY) from err
     except anthropic.AuthenticationError as err:
-        raise ModelError("the API key was refused: set ANTHROPIC_API_KEY in the environment") from err
+        raise ModelError(NO_KEY) from err
     except anthropic.RateLimitError as err:
         raise ModelError("rate limit reached even after the SDK's retries") from err
     except anthropic.BadRequestError as err:
@@ -53,13 +60,36 @@ def json_object_from(response: Any) -> dict[str, Any]:
     return data
 
 
-def tokens_of(response: Any) -> tuple[int, int, int]:
-    """(input, output, cached) tokens of one response."""
+def usage_of(response: Any) -> dict[str, int]:
+    """What one response cost, in the names the call log uses."""
     usage = response.usage
     cached = getattr(usage, "cache_read_input_tokens", 0) or 0
     written = getattr(usage, "cache_creation_input_tokens", 0) or 0
     # The API counts cached tokens apart; add them so "input" is the whole prompt size.
-    return (usage.input_tokens or 0) + cached + written, usage.output_tokens or 0, cached
+    return {"input_tokens": (usage.input_tokens or 0) + cached + written, "output_tokens": usage.output_tokens or 0,
+            "cached_tokens": cached, "cache_write_tokens": written}
+
+
+def tokens_of(response: Any) -> tuple[int, int, int]:
+    """(input, output, cached) tokens of one response."""
+    used = usage_of(response)
+    return used["input_tokens"], used["output_tokens"], used["cached_tokens"]
+
+
+def cached_system(text: str, ttl: str) -> list[dict[str, Any]]:
+    """The system prompt as a block, marked for caching as settings say:
+    "5m" (the API's default lifetime), "1h" (writing costs about double,
+    worth it when messages come 5 to 60 minutes apart), or "off".
+    Note: a prompt shorter than the model's minimum is silently NOT cached,
+    with no error; `cache_write_tokens` just stays 0. The minimum differs
+    per model (512 tokens on the current models, up to 4096 on some older
+    ones): check the prompt caching docs before relying on it."""
+    block: dict[str, Any] = {"type": "text", "text": text}
+    if ttl == "1h":
+        block["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
+    elif ttl != "off":
+        block["cache_control"] = {"type": "ephemeral"}
+    return [block]
 
 
 class AnthropicClient:
@@ -86,12 +116,15 @@ class AnthropicClient:
             max_tokens=self._settings.max_output_tokens.get(role, DEFAULT_MAX_TOKENS),
             # The system part is the same for every message of a business,
             # so it is marked for caching and costs far less after the first call.
-            system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            system=cached_system(system, self._settings.cache_ttl.get(role, "5m")),
             messages=[{"role": "user", "content": user}],
             output_config=output_config,
         )
 
-        data = json_object_from(response)
-        input_tokens, output_tokens, cached = tokens_of(response)
-        return ModelReply(data=data, model=getattr(response, "model", model) or model,
-                          input_tokens=input_tokens, output_tokens=output_tokens, cached_tokens=cached)
+        used = ModelReply(data={}, model=getattr(response, "model", model) or model, **usage_of(response))
+        try:
+            used.data = json_object_from(response)
+        except ModelError as err:
+            err.usage = used  # an unusable answer was still paid for: the meter logs it as a failed call
+            raise
+        return used

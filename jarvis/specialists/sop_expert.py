@@ -20,17 +20,18 @@ class SopExpert:
                          "stock and product knowledge from its stored documents, also when the answer may "
                          "turn out to be \"that is not written down\"")
     only_when_asked = True  # people discussing how to do something are not asking Jarvis
+    answer_is_kept = True  # see reply_policy: its answer survives a save that did not work
 
     def run(self, turn: base.Turn) -> dict[str, Any]:
         system = prompt_parts.system_prompt(turn.root, self.name, turn.business, turn.knowledge, turn.settings)
+        base.note_knowledge_problems(turn, self.name)  # before the model call, so a failing call keeps the note
         user = prompt_parts.user_prompt(turn.business, turn.store, turn.trigger, turn.mentioned, turn.settings)
         answer = turn.model.complete(role=self.name, system=system, user=user, schema=SCHEMA)
         output = base.check_output(answer.data)
-        output["attention"] = base.knowledge_notes(turn)
         gap = answer.data.get("knowledge_gap")
         if isinstance(gap, str) and gap.strip():
             # Shown on the owner's page as "Jarvis did not know", so the document can be completed.
-            output["attention"].append({"kind": "knowledge_gap", "detail": clean(gap.strip())})
+            turn.notes.append({"kind": "knowledge_gap", "detail": clean(gap.strip())})
         return output
 
 

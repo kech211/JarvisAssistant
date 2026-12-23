@@ -71,9 +71,10 @@ def test_documents_over_the_cap_are_left_out_whole_and_noted_once(root, tmp_path
     system = client.calls[1]["system"]
     assert '<document name="02-products-and-words.md">' in system
     # The third does not fit, so it and everything after it stay out (in order until the cap, never half a document).
-    assert "03-how-work-runs.md" not in system and "04-rules.md" not in system and "05-facts" not in system
+    assert system.count("<document name=") == 2
+    assert "(not shown: 03-how-work-runs.md, 04-rules.md, 05-facts-that-change.md)" in system  # named, so the model knows
     notes = j.store.for_business("example-toko").attention()
-    assert [n["kind"] for n in notes] == ["knowledge_too_large"]  # once per message
+    assert [n["kind"] for n in notes] == ["knowledge_too_large"]
     assert all(name in notes[0]["detail"] for name in ("03-how-work-runs.md", "04-rules.md", "05-facts-that-change.md"))
     assert len((folder / "04-rules.md").read_text(encoding="utf-8").strip()) == sizes["04-rules.md"]  # nothing stored is cut
 
@@ -93,3 +94,14 @@ def test_a_router_that_says_quiet_to_someone_waiting_is_overruled(root):
     j, client = make_example(root, [{"route": "quiet", "reason": "?"}, reply(kind="answer", text="hai Bu")])
     res = j.handle(ask("@Jarvis hai"))
     assert res.route == "assistant" and res.reply.text == "hai Bu"
+
+
+def test_the_answer_is_kept_when_the_save_next_to_it_is_rejected(root):
+    from jarvis import reply_policy
+    task = new_task("Ambil retur pipa", owner="Bukan Anggota")
+    j, _ = make_example(root, [TO_SOP, sop_reply("boleh Bu, masih dalam 14 hari. Aku catat ya", actions=[task])])
+    res = j.handle(ask("@Jarvis retur masih boleh? sekalian catat ya"))
+    assert res.rejected and res.actions == []
+    assert res.reply.text == "boleh Bu, masih dalam 14 hari. Aku catat ya\n" + reply_policy.SAVE_FAILED
+    bs = j.store.for_business("example-toko")
+    assert bs.outbox()[0]["text"] == res.reply.text and [n["kind"] for n in bs.attention()] == ["rejected_action"]

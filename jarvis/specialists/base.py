@@ -10,7 +10,7 @@ the `route_description` lines, so the router needs no change.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -36,6 +36,10 @@ class Turn:
     sender: Member
     mentioned: bool
     searcher: Any = None  # web search, already counted against the per-message search budget
+    # Notes for the owner's page ({"kind", "detail"}), gathered while the
+    # specialist works. They live on the turn, not in the specialist's
+    # answer, so the pipeline still has them when the turn fails later.
+    notes: list[dict[str, str]] = field(default_factory=list)
 
 
 class Specialist(Protocol):
@@ -44,9 +48,9 @@ class Specialist(Protocol):
     only_when_asked: bool  # True: never runs unless Jarvis was mentioned or replied to
 
     def run(self, turn: Turn) -> dict[str, Any]:
-        """Returns {"actions": [...], "reply": {"kind": ..., "text": ...}} and,
-        when there is something for the owner's page, "attention":
-        [{"kind": ..., "detail": ...}]. The pipeline saves all of it together."""
+        """Returns {"actions": [...], "reply": {"kind": ..., "text": ...}}.
+        Anything for the owner's page is appended to `turn.notes`; the
+        pipeline writes those whether the turn succeeds or fails."""
         ...
 
 
@@ -123,16 +127,19 @@ def schema_with(**extra: dict[str, Any]) -> dict[str, Any]:
             "required": [*SPECIALIST_SCHEMA["required"], *extra]}
 
 
-def knowledge_notes(turn: Turn) -> list[dict[str, str]]:
-    """A note for the owner's page when the knowledge documents did not all
-    fit in the prompt (see prompt_parts.documents_shown)."""
+def note_knowledge_problems(turn: Turn, prompt: str) -> None:
+    """Notes for the owner's page when a knowledge document did not fit in
+    the prompt named `prompt`, or could not be read. Call it after the
+    prompt was built. The pipeline writes each distinct note once per
+    business, not once per message."""
     from jarvis import prompt_parts  # late: prompt_parts does not need to load for the registry
 
-    _, left_out = prompt_parts.documents_shown(turn.knowledge, turn.settings.caps["max_knowledge_chars"])
-    if not left_out:
-        return []
-    return [{"kind": "knowledge_too_large",
-             "detail": "these knowledge documents did not fit in the prompt and were left out: " + ", ".join(left_out)}]
+    _, left_out = prompt_parts.documents_shown(turn.knowledge, turn.settings.caps["max_knowledge_chars"], prompt)
+    if left_out:
+        turn.notes.append({"kind": "knowledge_too_large", "detail":
+                           "these knowledge documents did not fit in the prompt and were left out: " + ", ".join(left_out)})
+    for name in dict.fromkeys(turn.knowledge.unreadable):
+        turn.notes.append({"kind": "knowledge_unreadable", "detail": f"this file could not be read and was skipped: {name}"})
 
 
 def check_output(data: Any) -> dict[str, Any]:

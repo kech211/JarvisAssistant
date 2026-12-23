@@ -111,7 +111,7 @@ def names_match(a: Any, b: Any) -> bool:
     """Do two names mean the same item?
 
     Every word of the shorter name must be in the longer one, and numbers
-    must agree. So "Lem epoxy" is "lem epoxy 2 komponen", but "Paku 5cm" is
+    must agree. So "Selotip kertas" is "selotip kertas 2 inci", but "Paku 5cm" is
     not "Paku 7cm" and "Cat putih 5 kg" is not "Cat hitam 5 kg".
     """
     if _squash(a) and _squash(a) == _squash(b):
@@ -301,7 +301,7 @@ def _items_after(before: list[dict[str, Any]], changes: dict[str, Any]) -> list[
         items = [i for i in items if i not in gone]
     for added in changes.get("add_items") or []:
         # Like Jarvis itself: only the very same name is a new quantity,
-        # anything else ("Mata PH2" / "Mata driver PH2 panjang") is a new line.
+        # anything else ("Kuas K3" / "Kuas roll K3 besar") is a new line.
         same = next((i for i in items if _squash(i.get("name")) == _squash(added.get("name"))), None)
         if same is not None:
             same["qty"], same["unit"] = added.get("qty"), added.get("unit")

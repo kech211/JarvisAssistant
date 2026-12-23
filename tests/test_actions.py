@@ -11,10 +11,10 @@ def run(root, actions, seed=(), text="@Jarvis tolong", kind="ack", say="sip"):
 
 def test_new_task_with_items_owner_and_date(root):
     res, bs = run(root, [new_task("Beli alat", owner="DI", deadline="2027-01-06", deadline_time="15:00",
-                                  items=[{"name": "Lem epoxy", "qty": 2, "unit": "set"}])])
+                                  items=[{"name": "Selotip kertas", "qty": 2, "unit": "set"}])])
     t = bs.tasks()[0]
     assert (t.id, t.owner, t.deadline, t.deadline_time, t.status) == ("T1", "Adi", "2027-01-06", "15:00", "open")
-    assert t.items == [{"name": "Lem epoxy", "qty": 2, "unit": "set"}]
+    assert t.items == [{"name": "Selotip kertas", "qty": 2, "unit": "set"}]
     assert t.asked_by == "Ana" and t.source_message_ids == ["m1"] and t.group_id == "sim:alpha-group"
     assert bs.message("sim:alpha-group", "m1")["handled_note"] == "saved as T1"
     assert bs.task_history("T1")[0]["action"] == "new_task" and res.actions[0].type == "new_task"
@@ -45,14 +45,14 @@ def test_bad_date_time_name_are_rejected_but_valid_ones_apply(root):
 
 def test_update_task_every_field(root):
     seed = [dict(id="T4", name="Beli alat", owner="Adi", items=[
-        {"name": "Mata PH2", "qty": 3, "unit": "pcs"}, {"name": "Lem epoxy", "qty": 2, "unit": "set"}])]
-    changes = {"name": "Beli alat decking", "owner": "bu ana", "deadline": "2027-01-08", "deadline_time": "09:30",
-               "add_items": [{"name": "Mata driver", "qty": 2, "unit": "pcs"}], "remove_items": [" lem  EPOXY "],
+        {"name": "Kuas K3", "qty": 3, "unit": "pcs"}, {"name": "Selotip kertas", "qty": 2, "unit": "set"}])]
+    changes = {"name": "Beli alat plafon", "owner": "bu ana", "deadline": "2027-01-08", "deadline_time": "09:30",
+               "add_items": [{"name": "Kuas roll", "qty": 2, "unit": "pcs"}], "remove_items": [" selotip  KERTAS "],
                "note": "nunggu stok"}
     res, bs = run(root, [{"type": "update_task", "task_id": "T4", "changes": changes}], seed)
     t = bs.get_task("T4")
-    assert (t.name, t.owner, t.deadline, t.deadline_time) == ("Beli alat decking", "Ana", "2027-01-08", "09:30")
-    assert [i["name"] for i in t.items] == ["Mata PH2", "Mata driver"] and t.notes == ["nunggu stok"]
+    assert (t.name, t.owner, t.deadline, t.deadline_time) == ("Beli alat plafon", "Ana", "2027-01-08", "09:30")
+    assert [i["name"] for i in t.items] == ["Kuas K3", "Kuas roll"] and t.notes == ["nunggu stok"]
     h = bs.task_history("T4")[-1]
     assert h["before"]["owner"] == "Adi" and h["after"]["owner"] == "Ana" and h["by"] == "Ana"
     assert res.actions[0].changes["deadline"] == "2027-01-08"
@@ -126,10 +126,10 @@ def test_time_without_date_means_today(root):
 
 
 def test_adding_an_item_that_exists_changes_its_quantity(root):
-    seed = [dict(id="T1", name="Beli", items=[{"name": "Lem Epoxy", "qty": 2, "unit": "set"}])]
+    seed = [dict(id="T1", name="Beli", items=[{"name": "Selotip Kertas", "qty": 2, "unit": "set"}])]
     _, bs = run(root, [{"type": "update_task", "task_id": "T1",
-                        "changes": {"add_items": [{"name": "lem epoxy", "qty": 3, "unit": "set"}]}}], seed)
-    assert bs.get_task("T1").items == [{"name": "Lem Epoxy", "qty": 3, "unit": "set"}]
+                        "changes": {"add_items": [{"name": "selotip kertas", "qty": 3, "unit": "set"}]}}], seed)
+    assert bs.get_task("T1").items == [{"name": "Selotip Kertas", "qty": 3, "unit": "set"}]
 
 
 # --- harmless no-ops are ignored, not rejected ----------------------------------
