@@ -77,6 +77,10 @@ read_status("data/jarvis.db")
 # {"ok": True, "state": "connected", "line": "Jarvis is connected.", "last_message_at": ..., ...}
 ```
 
+While running, Jarvis also rewrites `connection.json` next to the data file
+once a minute: `{"connected": true, "state": "...", "line": "...", "at": "<ISO time>"}`.
+A file older than five minutes means Jarvis is not running.
+
 States: `connected`, `listening_only` (dry run), `whatsapp_offline` (WAHA
 reachable, number not linked), `no_connection` (WAHA not reachable),
 `not_running` (no heartbeat for 2 minutes), `never_started`. The call only

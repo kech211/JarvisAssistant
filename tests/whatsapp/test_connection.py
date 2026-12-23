@@ -329,3 +329,18 @@ def test_time_the_program_was_off_is_reported_after_restart(lab):
     l.intake.connected("WORKING")
     again.tick()
     assert l.attention() == ["connection_gap"]
+
+
+def test_a_small_file_tells_the_page_whether_jarvis_is_connected(lab):
+    import json
+    from datetime import datetime
+    l = lab([])
+    l.conn.tick()
+    signal = json.loads((l.db.parent / "connection.json").read_text())
+    assert signal["connected"] is True and signal["state"] == "connected"
+    assert datetime.fromisoformat(signal["at"]).timestamp() == l.clock.now and datetime.fromisoformat(signal["at"]).tzinfo
+    l.intake.disconnected("x")
+    l.run(30)
+    assert json.loads((l.db.parent / "connection.json").read_text())["connected"] is True, "rewritten once a minute"
+    l.run(40)
+    assert json.loads((l.db.parent / "connection.json").read_text())["connected"] is False

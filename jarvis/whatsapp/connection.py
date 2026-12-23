@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.parse
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 from jarvis.pipeline import Jarvis
@@ -26,6 +27,7 @@ from jarvis.whatsapp import events, ws
 from jarvis.whatsapp.config import Config, ConfigError
 from jarvis.whatsapp.sender import Sender
 from jarvis.whatsapp.state import State
+from jarvis.whatsapp.status import read_status
 
 log = logging.getLogger("jarvis.whatsapp")
 
@@ -116,6 +118,7 @@ class Connection:
                 raise ConfigError("a group in listen_groups belongs to no business. Add its id to local/ids.json.")
             self._business[group] = found.business
         self.sender = Sender(cfg, state, waha, self._attention, sleep, self.rng)
+        self._signal_written = float("-inf")
         started = self.now()
         notes = state.status()
         beat = notes.get("heartbeat_at")
@@ -138,6 +141,24 @@ class Connection:
             self._decide_burst(rows)
         self.sender.tick(self.now())
         self.state.set_status(heartbeat_at=self.now())
+        if self.now() - self._signal_written >= 60:
+            self._write_signal()
+
+    def _write_signal(self) -> None:
+        """Keep a small file fresh for the owner's page: connected or not, and when.
+        A file older than five minutes means Jarvis is not running."""
+        now = self.now()
+        self._signal_written = now
+        status = read_status(self.db_path, now)
+        text = json.dumps({"connected": status["ok"], "state": status["state"], "line": status["line"],
+                           "at": datetime.fromtimestamp(now, tz=timezone.utc).astimezone().isoformat(timespec="seconds")})
+        target = Path(self.db_path).parent / "connection.json"
+        try:
+            scratch = target.with_suffix(".tmp")
+            scratch.write_text(text, encoding="utf-8")
+            scratch.replace(target)  # swapped in one step: the page never reads half a file
+        except OSError:
+            log.exception("could not write the connection file")
 
     def run_forever(self, stop: threading.Event | None = None) -> None:
         stop = stop or threading.Event()
