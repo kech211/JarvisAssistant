@@ -54,7 +54,7 @@ def key_from_env() -> dict | str:
     server set up through environment variables only), else the path in
     JARVIS_SHEET_KEY_FILE. The contents may be pasted as they are in the
     downloaded file, or as one line of base64 (optionally gzipped first):
-      gzip -c key.json | base64 | tr -d '\\n'
+      gzip -c key.json | base64 | tr -d '[:space:]'
     """
     pasted = os.environ.get("JARVIS_SHEET_KEY_JSON", "").strip()
     if pasted:
