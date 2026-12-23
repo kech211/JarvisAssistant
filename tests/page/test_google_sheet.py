@@ -110,7 +110,9 @@ def test_the_key_can_be_pasted_into_the_environment(monkeypatch):
     from jarvis.page.google_sheet import key_from_env
     pretend = {"client_email": "robot@example.iam.gserviceaccount.com", "private_key": "not-a-real-key"}
     pretty = json.dumps(pretend, indent=2)
-    for pasted in (pretty, pretty.replace("\n", " "), base64.b64encode(pretty.encode()).decode()):
+    import gzip
+    for pasted in (pretty, pretty.replace("\n", " "), base64.b64encode(pretty.encode()).decode(),
+                   base64.b64encode(gzip.compress(pretty.encode())).decode()):
         monkeypatch.setenv("JARVIS_SHEET_KEY_JSON", pasted)
         assert key_from_env() == pretend
     monkeypatch.setenv("JARVIS_SHEET_KEY_JSON", '{"private_key": "half a file')

@@ -16,6 +16,7 @@ what an edit means is decided elsewhere, and tested with the stand-in.
 from __future__ import annotations
 
 import base64
+import gzip
 import json
 import os
 from datetime import date
@@ -52,13 +53,21 @@ def key_from_env() -> dict | str:
     """The robot account's key: its contents from JARVIS_SHEET_KEY_JSON (for a
     server set up through environment variables only), else the path in
     JARVIS_SHEET_KEY_FILE. The contents may be pasted as they are in the
-    downloaded file, or base64-encoded."""
+    downloaded file, or as one line of base64 (optionally gzipped first):
+      gzip -c key.json | base64 | tr -d '\\n'
+    """
     pasted = os.environ.get("JARVIS_SHEET_KEY_JSON", "").strip()
     if pasted:
         try:
-            text = pasted if pasted.startswith("{") else base64.b64decode(pasted, validate=True).decode("utf-8")
+            if pasted.startswith("{"):
+                text = pasted
+            else:
+                packed = base64.b64decode(pasted, validate=True)
+                # Gzipped first saves a third of the room, which matters where
+                # all environment variables together have a size limit.
+                text = (gzip.decompress(packed) if packed[:2] == b"\x1f\x8b" else packed).decode("utf-8")
             info = json.loads(text, strict=False)  # strict=False: line breaks inside the pasted key are fine
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, OSError, EOFError):
             info = None
         if not isinstance(info, dict) or not {"client_email", "private_key"} <= set(info):
             # Never show any part of the value: it is a secret.
