@@ -1,0 +1,173 @@
+"""Turns a WAHA event into something the brain understands.
+
+WAHA wraps different WhatsApp engines, and the raw part of an event differs
+per engine, so everything here reads defensively: a field that is missing or
+has an odd shape makes the event "not a message for us", never a crash.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from typing import Any, Iterable
+
+from jarvis.types import IncomingMessage
+
+MESSAGE_EVENTS = ("message", "message.any")
+MAX_TEXT_CHARS = 20000
+
+
+@dataclass(frozen=True)
+class WaMessage:
+    group_id: str
+    full_id: str  # WAHA's long id, needed to quote or react
+    short_id: str  # WhatsApp's own id; a quoted reply names this one
+    sender_id: str
+    sender_name: str
+    sent_at: float  # seconds since 1970
+    text: str
+    kind: str  # "text" | "photo" | "voice"
+    reply_to: str | None
+    from_me: bool
+    forwarded: bool
+    mentioned: tuple[str, ...]  # ids WhatsApp says were tagged
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "WaMessage":
+        return cls(**{**data, "mentioned": tuple(data.get("mentioned", ()))})
+
+
+def session_status(event: Any, session: str) -> str | None:
+    """The new status when this is a session.status event of our session."""
+    if not isinstance(event, dict) or event.get("event") != "session.status" or event.get("session") != session:
+        return None
+    payload = event.get("payload")
+    status = payload.get("status") if isinstance(payload, dict) else None
+    return status if isinstance(status, str) and status else None
+
+
+def parse_message(event: Any, session: str, listen_groups: Iterable[str]) -> WaMessage | None:
+    """A message in one of the listed groups, or None for everything else."""
+    if not isinstance(event, dict) or event.get("event") not in MESSAGE_EVENTS or event.get("session") != session:
+        return None
+    p = event.get("payload")
+    if not isinstance(p, dict):
+        return None
+    full_id, stamp = p.get("id"), p.get("timestamp")
+    if not isinstance(full_id, str) or not full_id.strip() or isinstance(stamp, bool) \
+            or not isinstance(stamp, (int, float)):
+        return None
+    from_me = p.get("fromMe") is True
+    # A message Jarvis sent itself can carry the group in "to" instead of "from".
+    group = next((g for g in (p.get("from"), p.get("to")) if isinstance(g, str) and g.endswith("@g.us")), None)
+    if group is None or group not in set(listen_groups):
+        return None
+    sender = p.get("participant")
+    if not isinstance(sender, str) or not sender.strip():
+        if not from_me:
+            return None
+        me = event.get("me")
+        sender = me.get("id") if isinstance(me, dict) and isinstance(me.get("id"), str) else "me"
+    body = p.get("body")
+    text = body[:MAX_TEXT_CHARS] if isinstance(body, str) else ""
+    kind = _kind(p)
+    if not text.strip() and kind == "text":
+        return None  # joins, leaves, stickers, polls: nothing to read
+    raw = p.get("_data") if isinstance(p.get("_data"), dict) else {}
+    quoted = p.get("replyTo")
+    reply_to = quoted.get("id") if isinstance(quoted, dict) and isinstance(quoted.get("id"), str) else None
+    return WaMessage(
+        group_id=group, full_id=full_id, short_id=short_id(full_id), sender_id=sender,
+        sender_name=_first_text(raw, ("notifyName", "pushName", "PushName")) or "",
+        sent_at=float(stamp), text=text, kind=kind, reply_to=short_id(reply_to) if reply_to else None,
+        from_me=from_me, forwarded=bool(_find(raw, ("isforwarded",))),
+        mentioned=tuple(_ids(_find(raw, ("mentionedidlist", "mentionedjid")))))
+
+
+def short_id(full_id: str) -> str:
+    """WAHA's id looks like `false_<chat>_<id>_<sender>`; the third part is
+    WhatsApp's own id. An id without that shape is used as it is."""
+    parts = full_id.split("_")
+    return parts[2] if len(parts) >= 3 and parts[0] in ("true", "false") and parts[2] else full_id
+
+
+def local_part(wa_id: str) -> str:
+    """`628123:4@s.whatsapp.net` -> `628123`. Lets ids be compared across engines."""
+    return wa_id.split("@")[0].split(":")[0]
+
+
+def is_mention(msg: WaMessage, jarvis_ids: Iterable[str], jarvis_names: Iterable[str]) -> bool:
+    """Was Jarvis spoken to? Decided here in code, never by the model.
+
+    Yes when WhatsApp says Jarvis was tagged, when the text holds @<Jarvis's
+    number> or @<name>, or when the text starts with Jarvis's name.
+    """
+    mine = {local_part(i) for i in jarvis_ids if i}
+    if mine & {local_part(m) for m in msg.mentioned}:
+        return True
+    text = msg.text.lower()
+    if any(tag in mine for tag in re.findall(r"(?<!\w)@(\d{5,})", text)):
+        return True
+    for name in (n.lower() for n in jarvis_names if n):
+        if re.search(rf"@{re.escape(name)}\b", text) or re.match(rf"\W*{re.escape(name)}\b", text):
+            return True
+    return False
+
+
+def to_incoming(msg: WaMessage, *, sender_id: str, mentions_jarvis: bool) -> IncomingMessage:
+    return IncomingMessage(
+        group_id=msg.group_id, sender_id=sender_id, sender_name=msg.sender_name,
+        sent_at=datetime.fromtimestamp(msg.sent_at, tz=timezone.utc), message_id=msg.short_id,
+        kind=msg.kind, text=msg.text, reply_to=msg.reply_to, mentions_jarvis=mentions_jarvis,
+        forwarded=msg.forwarded)
+
+
+# --- reading the engine's raw data, carefully ------------------------------
+def _kind(payload: dict[str, Any]) -> str:
+    if payload.get("hasMedia") is not True:
+        return "text"
+    media = payload.get("media")
+    mime = media.get("mimetype") if isinstance(media, dict) else ""
+    mime = mime if isinstance(mime, str) else ""
+    return "voice" if mime.startswith("audio/") else "photo"
+
+
+def _find(data: Any, wanted: tuple[str, ...], depth: int = 6) -> Any:
+    """The first value stored under one of the wanted keys (compared in lower case)."""
+    if depth < 0:
+        return None
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if isinstance(key, str) and key.lower() in wanted and value:
+                return value
+        for value in data.values():
+            hit = _find(value, wanted, depth - 1)
+            if hit:
+                return hit
+    elif isinstance(data, list):
+        for value in data[:50]:
+            hit = _find(value, wanted, depth - 1)
+            if hit:
+                return hit
+    return None
+
+
+def _first_text(data: dict[str, Any], keys: tuple[str, ...]) -> str | None:
+    for key in keys:
+        if isinstance(data.get(key), str) and data[key].strip():
+            return data[key].strip()[:100]
+    return None
+
+
+def _ids(value: Any) -> list[str]:
+    out = []
+    for item in value if isinstance(value, list) else []:
+        if isinstance(item, dict):
+            item = item.get("_serialized") or item.get("user")
+        if isinstance(item, str) and item:
+            out.append(item)
+    return out

@@ -1,0 +1,207 @@
+"""The connection's own bookkeeping, in the same SQLite file as the brain.
+
+Tables (all start with wa_ so they never clash with the brain's tables):
+- wa_inbox: every accepted message, written the moment it arrives and before
+  anything else happens, so a crash or a slow model cannot lose it.
+- wa_sends: one row per outbox row, with what happened to it.
+- wa_status: small key/value notes behind the "is Jarvis connected?" signal.
+- wa_gaps: stretches of time in which Jarvis was not listening, until they
+  have been reported to the owner.
+
+The listener thread and the worker each open their own State.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable
+
+from jarvis.whatsapp.events import WaMessage
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS wa_inbox (
+  id INTEGER PRIMARY KEY, group_id TEXT NOT NULL, short_id TEXT NOT NULL, full_id TEXT NOT NULL,
+  received_at REAL NOT NULL, message TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (group_id, short_id));
+CREATE TABLE IF NOT EXISTS wa_sends (
+  outbox_id INTEGER PRIMARY KEY, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+  not_before REAL NOT NULL, sent_at REAL, closed_at REAL, note TEXT);
+CREATE TABLE IF NOT EXISTS wa_status (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS wa_gaps (id INTEGER PRIMARY KEY, started REAL NOT NULL, ended REAL NOT NULL);
+"""
+
+# The brain creates its outbox itself; this copy of its definition only makes
+# the status check work when it is asked before the brain ever ran.
+BRAIN_OUTBOX = """
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY, business TEXT NOT NULL, group_id TEXT, at TEXT, kind TEXT, text TEXT,
+  in_reply_to TEXT, status TEXT NOT NULL DEFAULT 'pending');
+"""
+
+# What can happen to something Jarvis wanted to say:
+#   queued        waiting for its turn
+#   sending       handed to WAHA this very moment
+#   sent          WAHA accepted it
+#   dry_run       sending is switched off; nothing was sent
+#   skipped_late  it waited too long (limit, WhatsApp offline) and was dropped, with a note for the owner
+#   failed        WAHA said no, or could not be reached after the allowed tries
+#   unknown       no clear answer from WAHA; maybe delivered, never sent again
+COUNTS_AS_SENT = ("sent", "unknown")
+
+
+class State:
+    def __init__(self, db_path: Path | str):
+        self._path, self._opened = str(db_path), None
+
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        """Opened on first use, so a State handed to the listener thread
+        belongs to that thread (SQLite wants one thread per connection)."""
+        if self._opened is None:
+            if self._path != ":memory:":
+                Path(self._path).parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(self._path, isolation_level=None, timeout=10)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")  # the listener can write while the worker reads
+            conn.executescript(SCHEMA + BRAIN_OUTBOX)
+            self._opened = conn
+        return self._opened
+
+    def close(self) -> None:
+        if self._opened is not None:
+            self._opened.close()
+            self._opened = None
+
+    def _rows(self, sql: str, args: Iterable[Any] = ()) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._conn.execute(sql, tuple(args)).fetchall()]
+
+    # --- inbox -------------------------------------------------------------
+    def add_inbox(self, msg: WaMessage, now: float) -> bool:
+        """Keep a message. False when it was already here (WAHA delivered it twice)."""
+        cursor = self._conn.execute(
+            "INSERT OR IGNORE INTO wa_inbox (group_id, short_id, full_id, received_at, message) VALUES (?,?,?,?,?)",
+            (msg.group_id, msg.short_id, msg.full_id, now, json.dumps(msg.as_dict(), ensure_ascii=True)))
+        return cursor.rowcount == 1
+
+    def due_inbox(self, now: float, quiet: float) -> list[dict[str, Any]]:
+        """Messages ready to be decided: the group has paused for `quiet`
+        seconds, or the message has waited five times that long anyway."""
+        rows = self._rows(
+            "SELECT i.* FROM wa_inbox i WHERE i.state='new' AND ("
+            " (SELECT MAX(received_at) FROM wa_inbox WHERE group_id=i.group_id) <= ? OR i.received_at <= ?)"
+            " ORDER BY i.id", (now - quiet, now - 5 * quiet))
+        for row in rows:
+            row["message"] = WaMessage.from_dict(json.loads(row["message"]))
+        return rows
+
+    def finish_inbox(self, inbox_id: int, state: str = "done") -> None:
+        self._conn.execute("UPDATE wa_inbox SET state=? WHERE id=?", (state, inbox_id))
+
+    def bump_inbox(self, inbox_id: int) -> int:
+        self._conn.execute("UPDATE wa_inbox SET attempts=attempts+1 WHERE id=?", (inbox_id,))
+        return self._rows("SELECT attempts FROM wa_inbox WHERE id=?", (inbox_id,))[0]["attempts"]
+
+    def full_id(self, group_id: str, short_id: str | None) -> str | None:
+        rows = self._rows("SELECT full_id FROM wa_inbox WHERE group_id=? AND short_id=?", (group_id, short_id))
+        return rows[0]["full_id"] if rows else None
+
+    def waiting_inbox(self) -> int:
+        return self._rows("SELECT COUNT(*) AS n FROM wa_inbox WHERE state='new'")[0]["n"]
+
+    # --- sends -------------------------------------------------------------
+    def adopt_outbox(self, groups: Iterable[str], not_before) -> int:
+        """Give every new pending outbox row of a listed group a wa_sends row.
+        `not_before(row)` says when it may first be tried."""
+        groups = list(groups)
+        marks = ",".join("?" * len(groups))
+        new = self._rows(
+            f"SELECT o.* FROM outbox o LEFT JOIN wa_sends s ON s.outbox_id=o.id"
+            f" WHERE s.outbox_id IS NULL AND o.status='pending' AND o.group_id IN ({marks}) ORDER BY o.id", groups)
+        for row in new:
+            self._conn.execute("INSERT OR IGNORE INTO wa_sends (outbox_id, state, not_before) VALUES (?,?,?)",
+                               (row["id"], "queued", not_before(row)))
+        return len(new)
+
+    def next_send(self) -> dict[str, Any] | None:
+        """The oldest thing still waiting to be said (order is kept)."""
+        rows = self._rows(
+            "SELECT o.id, o.business, o.group_id, o.at, o.kind, o.text, o.in_reply_to,"
+            " s.attempts, s.not_before, s.note FROM wa_sends s JOIN outbox o ON o.id=s.outbox_id"
+            " WHERE s.state='queued' ORDER BY o.id LIMIT 1")
+        return rows[0] if rows else None
+
+    def defer_send(self, outbox_id: int, not_before: float, note: str, attempts: int | None = None,
+                   requeue: bool = False) -> None:
+        """Try again later. `requeue` puts a send that never left back in line."""
+        self._conn.execute("UPDATE wa_sends SET not_before=?, note=?, attempts=COALESCE(?, attempts),"
+                           " state=CASE WHEN ? THEN 'queued' ELSE state END WHERE outbox_id=?",
+                           (not_before, note, attempts, int(requeue), outbox_id))
+
+    def finish_send(self, outbox_id: int, state: str, now: float, note: str | None = None) -> None:
+        """Close a send, in our table and in the brain's outbox, together."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute("UPDATE wa_sends SET state=?, sent_at=?, closed_at=?, note=COALESCE(?, note)"
+                               " WHERE outbox_id=?",
+                               (state, now if state in COUNTS_AS_SENT else None, now, note, outbox_id))
+            self._conn.execute("UPDATE outbox SET status=? WHERE id=?", (state, outbox_id))
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def sent_times(self, since: float) -> list[float]:
+        marks = ",".join("?" * len(COUNTS_AS_SENT))
+        return [r["sent_at"] for r in self._rows(
+            f"SELECT sent_at FROM wa_sends WHERE state IN ({marks}) AND sent_at>? ORDER BY sent_at",
+            (*COUNTS_AS_SENT, since))]
+
+    def mark_sending(self, outbox_id: int) -> None:
+        """Written just before the request leaves, so that a crash in the
+        middle can never lead to the same thing being sent twice."""
+        self._conn.execute("UPDATE wa_sends SET state='sending' WHERE outbox_id=?", (outbox_id,))
+
+    def interrupted_sends(self) -> list[dict[str, Any]]:
+        """Sends that were in the air when the program last stopped."""
+        return self._rows("SELECT o.id, o.business, o.kind, o.in_reply_to FROM wa_sends s"
+                          " JOIN outbox o ON o.id=s.outbox_id WHERE s.state='sending' ORDER BY o.id")
+
+    def count_sends(self, state: str, since: float = 0.0) -> int:
+        if state == "queued":
+            return self._rows("SELECT COUNT(*) AS n FROM wa_sends WHERE state IN ('queued','sending')")[0]["n"]
+        return self._rows("SELECT COUNT(*) AS n FROM wa_sends WHERE state=? AND closed_at>=?",
+                          (state, since))[0]["n"]
+
+    # --- gaps --------------------------------------------------------------
+    def add_gap(self, started: float, ended: float) -> None:
+        self._conn.execute("INSERT INTO wa_gaps (started, ended) VALUES (?,?)", (started, ended))
+
+    def take_gaps(self) -> list[tuple[float, float]]:
+        """The gaps not yet reported. Each one is handed out once."""
+        rows = self._rows("SELECT * FROM wa_gaps ORDER BY id")
+        for row in rows:
+            self._conn.execute("DELETE FROM wa_gaps WHERE id=?", (row["id"],))
+        return [(r["started"], r["ended"]) for r in rows]
+
+    # --- status ------------------------------------------------------------
+    def set_status(self, **notes: Any) -> None:
+        for key, value in notes.items():
+            self._conn.execute("INSERT INTO wa_status (key, value) VALUES (?,?)"
+                               " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                               (key, None if value is None else json.dumps(value)))
+
+    def status(self) -> dict[str, Any]:
+        return {r["key"]: (None if r["value"] is None else json.loads(r["value"]))
+                for r in self._rows("SELECT key, value FROM wa_status")}
+
+
+def parse_time(text: str | None) -> float | None:
+    """An ISO time from the brain's tables -> seconds since 1970."""
+    try:
+        return datetime.fromisoformat(text).timestamp() if text else None
+    except (TypeError, ValueError):
+        return None

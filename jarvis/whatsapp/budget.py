@@ -1,0 +1,97 @@
+"""A hard spending cap on model calls, enforced by Jarvis itself.
+
+Every model call's cost is worked out from its token counts and added to a
+running total kept in the data file, so a restart does not reset it. At the
+limit no further call is made: the message is still stored, the brain
+records a `model_error` for the owner's page, and the log says why.
+
+The prices are per million tokens, in US dollars, read from Anthropic's
+price page on 2026-12-23. Update them here when they change. The sum is an
+estimate on the safe side (uncached input is charged at the cache-write
+price); the Anthropic console has the real bill.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from jarvis.types import ModelError, ModelReply
+from jarvis.whatsapp.state import State
+
+log = logging.getLogger("jarvis.whatsapp")
+
+# model id starts with -> (input incl. cache write, cache read, output)
+PRICES = {
+    "claude-haiku-5-5": (0.125, 0.01, 0.50),
+    "claude-sonnet-5": (2.50, 0.10, 10.0),
+    "claude-opus-5": (5.0, 0.20, 20.0),
+}
+UNKNOWN_MODEL = (12.50, 0.25, 50.0)  # a model not listed is charged like the dearest, never like a free one
+SEARCH_USD = 0.01  # one web search
+
+
+def cost_usd(model: str, input_tokens: int, output_tokens: int, cached_tokens: int = 0) -> float:
+    """`input_tokens` is the whole prompt, of which `cached_tokens` were read from the cache."""
+    fresh_price, cached_price, out_price = next(
+        (p for name, p in PRICES.items() if (model or "").startswith(name)), UNKNOWN_MODEL)
+    fresh = max(0, input_tokens - cached_tokens)
+    return (fresh * fresh_price + cached_tokens * cached_price + output_tokens * out_price) / 1_000_000
+
+
+class Budget:
+    def __init__(self, state: State, limit_usd: float):
+        self.state, self.limit = state, float(limit_usd)
+        state.set_status(spend_limit_usd=self.limit, spent_usd=self.spent())
+
+    def spent(self) -> float:
+        return float(self.state.status().get("spent_usd") or 0.0)
+
+    def check(self, what: str) -> None:
+        spent = self.spent()
+        if spent >= self.limit:
+            log.error("SPENDING LIMIT REACHED: $%.2f of $%.2f spent. No %s was made. Raise JARVIS_SPEND_LIMIT_USD"
+                      " to continue.", spent, self.limit, what)
+            raise ModelError(f"the spending limit of ${self.limit:.2f} is reached (${spent:.2f} spent)")
+
+    def add(self, usd: float, what: str) -> None:
+        total = self.spent() + usd
+        self.state.set_status(spent_usd=total)
+        log.info("%s cost $%.4f. Total so far $%.2f of $%.2f.", what, usd, total, self.limit)
+
+
+class BudgetedClient:
+    """Wraps the real model client. Same `complete`, plus the cap."""
+
+    def __init__(self, inner: Any, budget: Budget):
+        self._inner, self._budget = inner, budget
+
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
+        self._budget.check("model call")
+        try:
+            answer = self._inner.complete(role=role, system=system, user=user, schema=schema)
+        except ModelError as err:
+            # A refused or expired key ends up here: make it loud in the log.
+            log.error("MODEL CALL FAILED (%s): %s", role, err)
+            raise
+        self._budget.add(cost_usd(answer.model, answer.input_tokens, answer.output_tokens, answer.cached_tokens),
+                         f"model call ({role})")
+        return answer
+
+
+class BudgetedSearcher:
+    """Wraps the web search the Researcher may use."""
+
+    def __init__(self, inner: Any, budget: Budget):
+        self._inner, self._budget = inner, budget
+
+    def search(self, query: str) -> list[dict[str, str]]:
+        self._budget.check("web search")
+        try:
+            return self._inner.search(query)
+        finally:
+            usage = getattr(self._inner, "last_usage", None) or {}
+            self._budget.add(SEARCH_USD + cost_usd(str(usage.get("model") or ""), int(usage.get("input_tokens") or 0),
+                                                   int(usage.get("output_tokens") or 0),
+                                                   int(usage.get("cached_tokens") or 0)) if usage else SEARCH_USD,
+                             "web search")

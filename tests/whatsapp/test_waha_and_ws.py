@@ -1,0 +1,164 @@
+"""The HTTP client, the WebSocket client and the listener, against a real
+local server that pretends to be WAHA."""
+
+import threading
+import time
+
+import pytest
+
+from jarvis.whatsapp import ws
+from jarvis.whatsapp.config import ConfigError, load_config, make_config
+from jarvis.whatsapp.connection import Intake, listen
+from jarvis.whatsapp.state import State
+from jarvis.whatsapp.waha import NotAllowed, Waha, WahaDown, WahaRefused, WahaUnknown
+from tests.whatsapp.pretend_waha import GROUP, KEY, OTHER_GROUP, PretendWaha, frame, message_event
+
+# The only requests the connection may ever make to a WAHA server.
+SAFE = {("GET", "/api/sessions/Jarvis"), ("GET", "/api/server/version"), ("POST", "/api/sendText"), ("PUT", "/api/reaction"),
+        ("POST", "/api/startTyping"), ("POST", "/api/stopTyping")}
+
+
+@pytest.fixture
+def server():
+    s = PretendWaha()
+    yield s
+    s.close()
+
+
+def client(server, **kw):
+    return Waha(server.url, KEY, "Jarvis", [GROUP], **kw)
+
+
+def test_every_call_the_client_can_make_is_on_the_safe_list(server):
+    w = client(server)
+    assert w.session_status() == "WORKING"
+    server.answers["/api/server/version"] = (200, {"version": "2026.1.1", "engine": "NOWEB", "tier": "CORE"})
+    assert w.server_version() == "2026.1.1 NOWEB CORE"
+    w.typing(GROUP, True)
+    w.typing(GROUP, False)
+    w.send_text(GROUP, "siap", reply_to=f"false_{GROUP}_A1_x")
+    w.react(GROUP, f"false_{GROUP}_A1_x", "📝")
+    assert set(server.paths()) == SAFE
+    assert server.requests[4][2] == {"session": "Jarvis", "chatId": GROUP, "text": "siap",
+                                     "reply_to": f"false_{GROUP}_A1_x"}
+    assert server.requests[5][2] == {"session": "Jarvis", "messageId": f"false_{GROUP}_A1_x", "reaction": "📝"}
+
+
+def test_the_client_has_no_way_to_touch_the_session_or_its_webhooks():
+    public = {n for n in dir(Waha) if not n.startswith("_")}
+    assert public == {"session_info", "session_status", "server_version", "send_text", "react", "typing"}
+
+
+def test_a_send_to_an_unlisted_group_never_leaves_the_program(server):
+    w = client(server)
+    for call in (lambda: w.send_text(OTHER_GROUP, "x"), lambda: w.typing(OTHER_GROUP, True),
+                 lambda: w.react(OTHER_GROUP, f"false_{OTHER_GROUP}_A1_x", "👍"),
+                 lambda: w.react(GROUP, f"false_{OTHER_GROUP}_A1_x", "👍")):
+        with pytest.raises(NotAllowed):
+            call()
+    assert server.requests == []
+
+
+def test_errors_are_sorted_into_safe_to_retry_refused_and_unknown(server):
+    w = client(server, timeout=0.3)
+    server.answers["/api/sendText"] = (422, {"error": "bad"})
+    with pytest.raises(WahaRefused):
+        w.send_text(GROUP, "x")
+    server.answers["/api/sendText"] = (500, {"error": "boom"})
+    with pytest.raises(WahaUnknown):
+        w.send_text(GROUP, "x")
+    with pytest.raises(WahaDown):
+        Waha("http://127.0.0.1:9", KEY, "Jarvis", [GROUP], timeout=0.3).send_text(GROUP, "x")
+
+
+def test_error_texts_never_hold_the_key(server):
+    server.answers["/api/sendText"] = (401, {})
+    with pytest.raises(WahaRefused) as err:
+        client(server).send_text(GROUP, "x")
+    assert KEY not in str(err.value)
+    with pytest.raises(ws.WsError) as err:
+        ws.connect(f"ws://127.0.0.1:9/ws?x-api-key={KEY}", timeout=0.3)
+    assert KEY not in str(err.value)
+    assert KEY not in repr(make_config(waha_url=server.url, api_key=KEY, listen_groups=[GROUP]))
+
+
+# --- WebSocket ---------------------------------------------------------------
+def ws_url(server):
+    return server.url.replace("http", "ws") + f"/ws?session=Jarvis&x-api-key={KEY}"
+
+
+def test_websocket_reads_small_large_and_split_messages_and_a_close(server):
+    sock = ws.connect(ws_url(server), timeout=2)
+    server.events.put({"n": 1})
+    server.events.put({"big": "x" * 70000})
+    server.events.put(frame(0x1, b'{"a":', fin=False) + frame(0x9, b"hi") + frame(0x0, b'"b"}'))
+    server.events.put(None)
+    assert sock.recv() == '{"n": 1}'
+    assert len(sock.recv()) > 70000
+    assert sock.recv() == '{"a":"b"}'
+    assert sock.recv() is None and sock.closed
+
+
+def test_websocket_pings_when_idle_and_gives_up_on_a_dead_line(server):
+    sock = ws.connect(ws_url(server), timeout=0.2, max_idle_timeouts=50)
+    threading.Timer(0.7, lambda: server.events.put({"late": True})).start()
+    assert sock.recv() == '{"late": true}' and server.pings >= 1
+    sock.close()
+
+
+def test_websocket_refused_without_the_key(server):
+    with pytest.raises(ws.WsError):
+        ws.connect(server.url.replace("http", "ws") + "/ws?session=Jarvis", timeout=2)
+
+
+# --- the listener, end to end ---------------------------------------------------
+def test_the_listener_stores_listed_messages_reconnects_and_never_changes_waha(server, tmp_path):
+    cfg = make_config(waha_url=server.url, api_key=KEY, session="Jarvis", listen_groups=[GROUP])
+    state = State(tmp_path / "j.db")
+    stop = threading.Event()
+
+    class Quick:  # reconnect pauses shortened for the test
+        @staticmethod
+        def uniform(a, b):
+            return 0.01
+
+    thread = threading.Thread(target=listen, args=(cfg, Intake(cfg, State(tmp_path / "j.db")), client(server), stop),
+                              kwargs={"rng": Quick}, daemon=True)
+    thread.start()
+    server.events.put(message_event("A1", "halo"))
+    server.events.put(message_event("B1", "rahasia", group=OTHER_GROUP))
+    server.events.put({"event": "session.status", "session": "Jarvis", "payload": {"status": "WORKING"}})
+    server.events.put(None)  # WAHA drops the line...
+    deadline = time.time() + 5
+    while len(server.ws_queries) < 2 and time.time() < deadline:
+        time.sleep(0.02)
+    server.events.put(message_event("A2", "lagi"))  # ...and the listener is back
+    while state.waiting_inbox() < 2 and time.time() < deadline:
+        time.sleep(0.02)
+    stop.set()
+    assert state.waiting_inbox() == 2 and state.full_id(GROUP, "B1") is None
+    assert state.status()["listener"] == "connected"
+    assert "events=message.any" in server.ws_queries[0] and "session=Jarvis" in server.ws_queries[0]
+    assert set(server.paths()) <= {("GET", "/api/sessions/Jarvis")}, "listening only ever reads"
+
+
+# --- config ---------------------------------------------------------------------
+def test_config_needs_the_key_from_the_environment_and_refuses_typos(tmp_path):
+    (tmp_path / "local").mkdir()
+    path = tmp_path / "local" / "whatsapp.json"
+    with pytest.raises(ConfigError):
+        load_config(tmp_path, env={})
+    path.write_text('{"listen_groups": ["1@g.us"]}')
+    env = {"WAHA_URL": "https://waha.example", "WAHA_API_KEY": "k"}
+    cfg = load_config(tmp_path, env=env)
+    assert cfg.dry_run is True, "sending is off until someone switches it on"
+    for bad_env in ({}, {"WAHA_URL": "waha.example", "WAHA_API_KEY": "k"}, {"WAHA_URL": "https://waha.example"}):
+        with pytest.raises(ConfigError):
+            load_config(tmp_path, env=bad_env)
+    for bad_file in ('{"listen_groups": []}', '{"listen_groups": ["1@g.us"], "api_key": "k"}',
+                     '{"listen_groups": ["1@g.us"], "limits": {"max_sends_per_hours": 5}}',
+                     '{"listen_groups": ["1@g.us"], "limits": {"min_gap_seconds": [9, 2]}}',
+                     '{"listen_groups": ["1@g.us"], "dry_run": "no"}'):
+        path.write_text(bad_file)
+        with pytest.raises(ConfigError):
+            load_config(tmp_path, env=env)
