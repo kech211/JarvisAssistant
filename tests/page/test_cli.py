@@ -63,3 +63,50 @@ def test_sync_without_sheet_settings_idles_instead_of_stopping(root, monkeypatch
     said = capsys.readouterr().out
     assert "idle" in said and "JARVIS_SHEET_ID and JARVIS_SHEET_KEY_JSON" in said
     assert cli.main(["sync", "--once", "--root", str(root), "--db", ":memory:"]) == 1  # asked for one round: say no
+
+
+def test_just_after_a_restart_not_connected_is_shown_as_starting(tmp_path, world):
+    from jarvis.page.view import draw
+    path = tmp_path / "connection.json"
+    path.write_text(json.dumps({"connected": False, "state": "no_connection", "at": stamp(NOW)}))
+    fresh = read_connection(path, NOW, started=NOW - timedelta(seconds=40))
+    assert fresh.starting and not fresh.connected
+    assert "just started" in str(draw(world.registry, world.store, NOW, world.config, draw_id="d",
+                                      connection=fresh)[0].values())
+    later = read_connection(path, NOW, started=NOW - timedelta(minutes=3))
+    assert not later.starting and later.connected is False  # after two minutes it is a real alarm
+    path.write_text(json.dumps({"connected": True, "state": "connected", "at": stamp(NOW)}))
+    assert not read_connection(path, NOW, started=NOW).starting  # connected wins at once
+
+
+def test_listening_only_is_said_on_the_page(tmp_path, world):
+    from jarvis.page.view import draw
+    path = tmp_path / "connection.json"
+    path.write_text(json.dumps({"connected": True, "state": "listening_only", "at": stamp(NOW)}))
+    text = str(draw(world.registry, world.store, NOW, world.config, draw_id="d",
+                    connection=read_connection(path, NOW))[0].values())
+    assert "reading only" in text
+
+
+def test_the_loop_says_once_that_it_works_and_again_after_trouble(world, monkeypatch):
+    import jarvis.page.sync as sync
+
+    class Stop(Exception):
+        pass
+    rounds = iter([None, None, "fail", None, Stop])
+
+    def nap(seconds):
+        step = next(rounds)
+        if step is Stop:
+            raise Stop
+        world.sheet.fail_writes = 1 if step == "fail" else 0
+        if step == "fail":
+            world.task(world.alpha, "new")  # gives the next round something to write
+    monkeypatch.setattr(sync.time, "sleep", nap)
+    lines = []
+    try:
+        sync.run_forever(world.registry, world.store, world.sheet, world.config, log=lines.append)
+    except Stop:
+        pass
+    assert [("working" in line, "sheet problem" in line) for line in lines] == [
+        (True, False), (False, True), (True, False)]

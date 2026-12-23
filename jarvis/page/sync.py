@@ -115,6 +115,7 @@ def run_forever(registry: Registry, store: Store, sheet: Sheet, config: PageConf
                 every_seconds: float = 30, connection: Callable[[], Connection] | None = None,
                 log: Callable[[str], None] = print) -> None:
     """Sync again and again. A failed round is logged and the next one tries afresh."""
+    healthy: bool | None = None  # None: no round finished yet
     while True:
         try:
             report = sync_once(registry, store, sheet, datetime.now(timezone.utc), config,
@@ -122,6 +123,13 @@ def run_forever(registry: Registry, store: Store, sheet: Sheet, config: PageConf
             if report.error or report.applied or report.conflicts or report.rejected:
                 log(f"page sync: {len(report.applied)} saved, {len(report.conflicts)} clashes, "
                     f"{len(report.rejected)} refused" + (f", sheet problem: {report.error}" if report.error else ""))
+            # Say once that all is well: at the first good round, and again
+            # after trouble has passed. A quiet log then means "still fine".
+            if not report.error and healthy is not True:
+                log(f"page sync is working: the Sheet was read and {'redrawn' if report.wrote else 'is up to date'}; "
+                    f"checking every {every_seconds:g} seconds")
+            healthy = not report.error
         except Exception as problem:  # never let the loop die
+            healthy = False
             log(f"page sync failed: {problem!r}")
         time.sleep(every_seconds)
