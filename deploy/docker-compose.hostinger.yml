@@ -9,6 +9,7 @@
 #   JARVIS_SETUP_BUSINESS, JARVIS_SETUP_GROUP_NAME, JARVIS_SETUP_NAMES   first start only
 #   JARVIS_BUSINESS_BUNDLE    base64 .tar.gz of the private business folders, first start only
 #   JARVIS_DRY_RUN            true = listen only, false = may answer
+#   JARVIS_SPEND_LIMIT_USD    hard cap on model spending, in dollars (default 5)
 services:
   jarvis:
     image: python:3.13-slim
@@ -27,6 +28,7 @@ services:
       JARVIS_SETUP_NAMES: ${JARVIS_SETUP_NAMES:-}
       JARVIS_BUSINESS_BUNDLE: ${JARVIS_BUSINESS_BUNDLE:-}
       JARVIS_DRY_RUN: ${JARVIS_DRY_RUN:-true}
+      JARVIS_SPEND_LIMIT_USD: ${JARVIS_SPEND_LIMIT_USD:-5}
     volumes:
       - jarvis_local:/app/local   # ids, whatsapp.json, private business folders
       - jarvis_data:/app/data     # the SQLite file: tasks, messages, what was sent
