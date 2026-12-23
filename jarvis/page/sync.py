@@ -88,6 +88,9 @@ def sync_once(registry: Registry, store: Store, sheet: Sheet, now: datetime, con
             report.applied += outcome.applied
             report.conflicts = outcome.conflicts
             report.rejected = outcome.rejected
+            if outcome.busy:
+                report.error = "the task store was busy; edits stay on the page for the next round"
+                return report
             if config.push_lasts_until_midnight:
                 expire_pushes(registry, store, now)
             page = draw(registry, store, now, config, draw_id=new_id(), connection=connection)

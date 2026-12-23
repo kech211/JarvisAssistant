@@ -442,3 +442,23 @@ def test_push_today_clears_itself_after_midnight(world):
     world.sync(minutes=24 * 60)
     assert world.alpha.get_task("T1").push_today is False
     assert world.alpha.task_history("T1")[-1]["by"] == "Jarvis (page)"
+
+
+def test_a_busy_store_is_retried_next_round_without_bothering_the_owner(world, monkeypatch):
+    import sqlite3
+    from jarvis.store import BusinessStore
+    world.task(world.alpha)
+    world.sync()
+    world.sheet.edit("alpha", "T1", "done", True)
+    real = BusinessStore.change_task
+
+    def busy(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(BusinessStore, "change_task", busy)
+    writes = world.sheet.writes
+    report = world.sync()
+    assert world.alpha.get_task("T1").status == "open" and kinds(world.alpha) == []
+    assert report.error and world.sheet.writes == writes  # the tick was not wiped from the page
+    monkeypatch.setattr(BusinessStore, "change_task", real)
+    world.sync()
+    assert world.alpha.get_task("T1").status == "done"

@@ -17,6 +17,7 @@ a history line and can be undone like any other change.
 from __future__ import annotations
 
 import copy
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
@@ -50,6 +51,7 @@ class Outcome:
     applied: list[dict[str, Any]] = field(default_factory=list)  # {business, task_id, field, value}
     conflicts: list[str] = field(default_factory=list)  # what the owner was told
     rejected: list[str] = field(default_factory=list)
+    busy: bool = False  # the store could not be written just now; the page must not be redrawn over the edits
 
 
 def page_actor(business: Business) -> str:
@@ -308,6 +310,11 @@ def apply_edits(registry: Registry, store: Store, seen: Grid, now: datetime, w: 
             # change from the chat cannot slip in between and be overwritten.
             with bs.transaction():
                 _apply_task(business, bs, task_id, rows, now, w, notes, outcome)
+        except sqlite3.OperationalError as busy:
+            # The chat side was writing at that moment. Nothing was saved and
+            # the edit stays on the page (the sync does not redraw this round),
+            # so the next round saves it. Not worth a note to the owner.
+            outcome.busy = True
         except Exception as problem:  # one bad row must not stop the others
             try:
                 notes.add("page_rejected_edit", w["broken"].format(task=task_id, problem=type(problem).__name__),
