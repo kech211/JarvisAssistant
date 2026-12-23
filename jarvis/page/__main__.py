@@ -1,0 +1,98 @@
+"""The owner's page from the command line.
+
+  python -m jarvis.page preview --demo --out page.html   draw pretend tasks into an HTML file
+  python -m jarvis.page preview --db data/jarvis.db      draw the real task store into an HTML file
+  python -m jarvis.page check                            can Jarvis open the Google Sheet?
+  python -m jarvis.page sync --once                      one sync round with the Google Sheet
+  python -m jarvis.page sync --every 30                  keep syncing, every 30 seconds
+
+The Google Sheet is named by JARVIS_SHEET_ID and JARVIS_SHEET_KEY_FILE in
+the environment (see PAGE.md). The preview needs neither.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from jarvis.context import Registry
+from jarvis.locations import businesses_dir
+from jarvis.page import demo
+from jarvis.page.config import load_page_config
+from jarvis.page.preview import to_html
+from jarvis.page.sheet import SheetError
+from jarvis.page.sync import run_forever, sync_once
+from jarvis.page.view import Connection, draw, when
+from jarvis.store import Store
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+STALE_AFTER = timedelta(minutes=5)
+
+
+def read_connection(path: Path | None, now: datetime) -> Connection:
+    """The WhatsApp side may keep a small file up to date:
+    {"connected": true, "at": "2027-01-05T10:00:00+07:00"}.
+    No file: unknown. A file that stopped being refreshed: not connected."""
+    if path is None or not path.exists():
+        return Connection()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        seen = when(data.get("at"))
+        return Connection(bool(data.get("connected")) and seen is not None and now - seen <= STALE_AFTER)
+    except (ValueError, OSError, AttributeError, TypeError):
+        return Connection(False)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m jarvis.page", description=__doc__.split("\n")[0])
+    parser.add_argument("command", choices=["preview", "check", "sync"])
+    parser.add_argument("--root", default=str(ROOT), help="folder with settings.json and businesses/")
+    parser.add_argument("--businesses", default=None, help="folder with the business folders")
+    parser.add_argument("--db", default="data/jarvis.db", help="the task store (SQLite file)")
+    parser.add_argument("--demo", action="store_true", help="preview: use pretend tasks, not the task store")
+    parser.add_argument("--out", default="page.html", help="preview: where to write the HTML file")
+    parser.add_argument("--once", action="store_true", help="sync: one round, then stop")
+    parser.add_argument("--every", type=float, default=30, help="sync: seconds between rounds")
+    parser.add_argument("--connection-file", default=None, help="file the WhatsApp side keeps up to date")
+    args = parser.parse_args(argv)
+
+    root = Path(args.root)
+    registry = Registry.load(root, args.businesses or businesses_dir(root))
+    config = load_page_config(root)
+    now = datetime.now(timezone.utc)
+    status_file = Path(args.connection_file) if args.connection_file else None
+
+    if args.command == "preview":
+        store = Store(":memory:" if args.demo else args.db)
+        if args.demo:
+            demo.seed(registry, store, now)
+        page = draw(registry, store, now, config, draw_id="preview", connection=read_connection(status_file, now))
+        Path(args.out).write_text(to_html(page), encoding="utf-8")
+        print(f"wrote {args.out}")
+        return 0
+
+    from jarvis.page.google_sheet import GoogleSheet
+    try:
+        sheet = GoogleSheet()
+        if args.command == "check":
+            print("Jarvis can open the Sheet. Tabs: " + (", ".join(sheet.read()) or "(none yet)"))
+            return 0
+        store = Store(args.db)
+        if args.once:
+            report = sync_once(registry, store, sheet, now, config, connection=read_connection(status_file, now))
+            print(f"saved {len(report.applied)} edits, {len(report.conflicts)} clashes, {len(report.rejected)} "
+                  f"refused, page {'redrawn' if report.wrote else 'left as it was'}"
+                  + (f", sheet problem: {report.error}" if report.error else ""))
+            return 1 if report.error else 0
+    except SheetError as problem:
+        print(f"Sheet problem: {problem}")
+        return 1
+    run_forever(registry, store, sheet, config, every_seconds=args.every,
+                connection=lambda: read_connection(status_file, datetime.now(timezone.utc)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

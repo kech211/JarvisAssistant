@@ -1,0 +1,301 @@
+"""Draws the page from the task store. Reading only: nothing here changes a task.
+
+Each business is read through its own BusinessStore, one after the other,
+and every row is tagged with the business it came from. That is the only
+place where businesses meet: on the owner's screen.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from typing import Any, Callable
+
+from jarvis.context import Business, Registry
+from jarvis.page.config import PageConfig, words
+from jarvis.page.model import (CHECKBOX, CHOICE, COLUMNS, DATE, HEADER, NOTE, SECTION, TEXT, TITLE, WARN, Cell,
+                               RowTag, Tab)
+from jarvis.store import Store
+from jarvis.types import Task
+
+PAGE_KINDS = ("page_conflict", "page_rejected_edit")
+WIDTHS = (20, 130, 330, 110, 105, 120, 150, 90, 120)
+
+# Where the "page last checked" time sits on the first tab, so the sync can
+# refresh that one cell without redrawing anything else.
+HEARTBEAT_ROW, HEARTBEAT_COL = 3, 2
+
+
+@dataclass(frozen=True)
+class Connection:
+    """What the WhatsApp side reports. None of it known: Connection()."""
+
+    connected: bool | None = None
+
+
+def when(text: str | None) -> datetime | None:
+    """A stored time as a datetime, or None when missing or unreadable."""
+    try:
+        moment = datetime.fromisoformat(text) if text else None
+    except (ValueError, TypeError):  # not a time at all, or not even text
+        return None
+    return moment if moment is None or moment.tzinfo else None
+
+
+def short_time(moment: datetime | None, business_tz, w: dict) -> str:
+    if moment is None:
+        return ""
+    local = moment.astimezone(business_tz)
+    return f"{local.day} {w['months'][local.month - 1]} {local:%H:%M}"
+
+
+@dataclass
+class _Line:
+    """One task with everything the page needs to know about it."""
+
+    business: Business
+    task: Task
+    today: date
+    updated: datetime | None
+    late_days: int = 0
+    due_today: bool = False
+    pushed: bool = False
+    silent_days: int = 0
+
+
+def pushed_on(history: list[dict[str, Any]], business: Business) -> date | None:
+    """The day "push today" was last switched on, from the task's history."""
+    for row in reversed(history):
+        before, after = row.get("before") or {}, row.get("after") or {}
+        if after.get("push_today") and not before.get("push_today"):
+            moment = when(row.get("at"))
+            return moment.astimezone(business.tz).date() if moment else None
+    return None
+
+
+def _line(business: Business, task: Task, now: datetime, config: PageConfig) -> _Line:
+    today = now.astimezone(business.tz).date()
+    updated = when(task.updated_at) or when(task.created_at)
+    line = _Line(business=business, task=task, today=today, updated=updated, pushed=bool(task.push_today))
+    if task.deadline:
+        try:
+            gap = (today - date.fromisoformat(task.deadline)).days
+            line.late_days, line.due_today = max(gap, 0), gap == 0
+        except ValueError:
+            pass
+    if updated is not None:
+        quiet = (today - updated.astimezone(business.tz).date()).days
+        line.silent_days = quiet if quiet >= config.silent_after_days else 0
+    return line
+
+
+def _reason(line: _Line, w: dict) -> str:
+    parts = []
+    if line.late_days:
+        parts.append(w["late_by"].format(n=line.late_days))
+    if line.due_today:
+        parts.append(w["due_today"])
+    if line.pushed:
+        parts.append(w["pushed"])
+    if line.silent_days:
+        parts.append(w["silent_for"].format(n=line.silent_days))
+    return ", ".join(parts)
+
+
+def _name(task: Task, w: dict) -> str:
+    extra = f" · {w['items'].format(n=len(task.items))}" if task.items else ""
+    return f"{task.id} {task.name}{extra}"
+
+
+def _pad(cells: list[Cell]) -> list[Cell]:
+    return cells + [Cell()] * (COLUMNS - len(cells))
+
+
+def _text_row(kind: str, *texts: str) -> list[Cell]:
+    return _pad([Cell()] + [Cell(t, kind) for t in texts])
+
+
+def _base(task: Task) -> dict[str, Any]:
+    return {"status": task.status, "push_today": bool(task.push_today), "owner": task.owner,
+            "deadline": task.deadline}
+
+
+def _task_row(line: _Line, w: dict, draw_id: str, last: list[tuple[str, Cell]]) -> list[Cell]:
+    """A task row. `last` holds the editable cells at the end: (meaning, cell)."""
+    task, business = line.task, line.business
+    owners = tuple(m.name for m in business.members)
+    cells = [Cell(), Cell(business.name), Cell(_name(task, w)),
+             Cell(task.owner or "", CHOICE, owners, editable=True),
+             Cell(task.deadline or "", DATE, editable=True),
+             Cell(short_time(line.updated, business.tz, w)), Cell(_reason(line, w))]
+    fields = {3: "owner", 4: "deadline"}
+    for meaning, cell in last:
+        fields[len(cells)] = meaning
+        cells.append(cell)
+    cells = _pad(cells)
+    tag = RowTag(business=business.key, task_id=task.id, draw_id=draw_id, fields=fields,
+                 drawn={col: cells[col].value for col in fields}, base=_base(task))
+    cells[0] = Cell(tag.dump())
+    return cells
+
+
+def _active_row(line: _Line, w: dict, draw_id: str) -> list[Cell]:
+    return _task_row(line, w, draw_id, [("done", Cell(False, CHECKBOX, editable=True)),
+                                        ("push", Cell(line.pushed, CHECKBOX, editable=True))])
+
+
+def _maybe_row(line: _Line, w: dict, draw_id: str) -> list[Cell]:
+    return _task_row(line, w, draw_id,
+                     [("decision", Cell("", CHOICE, (w["accept"], w["dismiss"]), editable=True))])
+
+
+def _closed_row(line: _Line, w: dict, draw_id: str) -> list[Cell]:
+    """A finished or cancelled task: nothing editable but "reopen"."""
+    task, business = line.task, line.business
+    cells = _pad([Cell(), Cell(business.name), Cell(_name(task, w)), Cell(task.owner or ""),
+                  Cell(task.deadline or ""), Cell(short_time(line.updated, business.tz, w)),
+                  Cell(w["st_" + task.status]), Cell(False, CHECKBOX, editable=True)])
+    tag = RowTag(business=business.key, task_id=task.id, draw_id=draw_id, fields={7: "reopen"},
+                 drawn={7: False}, base=_base(task))
+    cells[0] = Cell(tag.dump())
+    return cells
+
+
+def _header(w: dict, *names: str) -> list[Cell]:
+    return _pad([Cell()] + [Cell(w[n] if n else "", HEADER) for n in names])
+
+
+ACTIVE_HEADER = ("h_business", "h_task", "h_owner", "h_deadline", "h_updated", "h_why", "h_done", "h_push")
+MAYBE_HEADER = ("h_business", "h_task", "h_owner", "h_deadline", "h_updated", "h_why", "h_decision")
+DONE_HEADER = ("h_business", "h_task", "h_owner", "h_deadline", "h_closed", "h_status", "h_reopen")
+NOTES_HEADER = ("h_when", "h_detail")
+
+
+def _order(line: _Line) -> tuple:
+    return (line.task.deadline or "9999", line.business.name, len(line.task.id), line.task.id)
+
+
+def _summary(business: Business, history: list[dict], lines: list[_Line], day: date, text: str) -> str:
+    def count(action: str) -> int:
+        hits = 0
+        for row in history:
+            moment = when(row.get("at"))
+            if row.get("action") == action and moment and moment.astimezone(business.tz).date() == day:
+                hits += 1
+        return hits
+    return text.format(new=count("new_task"), done=count("done_task"),
+                       late=sum(1 for x in lines if x.late_days), silent=sum(1 for x in lines if x.silent_days),
+                       open=len(lines))
+
+
+def _last_message(store: Store, business: Business) -> datetime | None:
+    newest = None
+    bs = store.for_business(business.key)
+    for group_id, _ in business.groups:
+        for row in bs.recent_messages(group_id, None, None, 1):
+            moment = when(row.get("sent_at"))
+            if moment and (newest is None or moment > newest):
+                newest = moment
+    return newest
+
+
+def _note_rows(notes: list[tuple[Business, dict]], w: dict) -> list[list[Cell]]:
+    """Time first, then one long line that may run over the empty cells to its right."""
+    rows = []
+    for business, note in notes:
+        kind = w["kinds"].get(note.get("kind"), note.get("kind") or "")
+        rows.append(_pad([Cell(), Cell(short_time(when(note.get("at")), business.tz, w)),
+                          Cell(f"{business.name} · {kind}: {note.get('detail') or ''}", WARN)]))
+    return rows
+
+
+def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *, draw_id: str,
+         connection: Connection | None = None) -> list[Tab]:
+    """The whole page as it should look right now."""
+    w = words(config)
+    connection = connection or Connection()
+    businesses = sorted(registry.all(), key=lambda b: b.name)
+    open_lines: list[_Line] = []
+    maybe_lines: list[_Line] = []
+    closed_lines: list[_Line] = []
+    notes: list[tuple[Business, dict]] = []
+    summaries: list[tuple[str, str]] = []
+    last_read: datetime | None = None
+
+    for business in businesses:
+        bs = store.for_business(business.key)
+        today = now.astimezone(business.tz).date()
+        mine = [_line(business, t, now, config) for t in bs.tasks()]
+        still_open = [x for x in mine if x.task.status == "open"]
+        open_lines += still_open
+        maybe_lines += [x for x in mine if x.task.status == "maybe"]
+        oldest = today - timedelta(days=config.recent_done_days)
+        closed_lines += [x for x in mine if x.task.status in ("done", "cancelled")
+                         and (x.updated is None or x.updated.astimezone(business.tz).date() >= oldest)]
+        history = bs.task_history()
+        summaries.append((business.name, " · ".join([
+            _summary(business, history, still_open, today, w["sum_today"]),
+            _summary(business, history, [], today - timedelta(days=1), w["sum_yesterday"])])))
+        for note in bs.attention():
+            moment = when(note.get("at"))
+            if moment is None or now - moment <= timedelta(days=config.notes_days):
+                notes.append((business, note))
+        seen = _last_message(store, business)
+        if seen and (last_read is None or seen > last_read):
+            last_read = seen
+
+    notes.sort(key=lambda pair: pair[1].get("at") or "", reverse=True)
+    first_tz = businesses[0].tz if businesses else None
+    state = w["connected"] if connection.connected else w["unknown"] if connection.connected is None else w["disconnected"]
+
+    # --- tab 1: what needs the owner today ---
+    today_rows = [
+        _text_row(TITLE, "", w["title"]),
+        _text_row(NOTE, w["status"], state),
+        _text_row(NOTE, w["last_read"], short_time(last_read, first_tz, w) or w["never"]),
+        _text_row(NOTE, w["last_check"], short_time(now, first_tz, w)),
+        _text_row(NOTE, "", w["how_to"]),
+        _pad([]), _text_row(SECTION, w["summary"]),
+    ] + [_text_row(NOTE, name, text) for name, text in summaries]
+    assert today_rows[HEARTBEAT_ROW][HEARTBEAT_COL].value == short_time(now, first_tz, w)
+
+    fresh = [pair for pair in notes if pair[1].get("kind") in PAGE_KINDS and when(pair[1].get("at"))
+             and now - when(pair[1]["at"]) <= timedelta(hours=config.notes_on_today_hours)]
+    if fresh:
+        today_rows += [_pad([]), _text_row(SECTION, w["sec_notes"])] + _note_rows(fresh[:5], w)
+
+    shown: set[tuple[str, str]] = set()
+    sections: list[tuple[str, Callable[[_Line], Any]]] = [
+        ("sec_late", lambda x: x.late_days), ("sec_due", lambda x: x.due_today),
+        ("sec_push", lambda x: x.pushed), ("sec_silent", lambda x: x.silent_days)]
+    any_section = False
+    for title, belongs in sections:
+        chosen = sorted((x for x in open_lines if belongs(x) and (x.business.key, x.task.id) not in shown),
+                        key=_order)
+        if not chosen:
+            continue
+        any_section = True
+        today_rows += [_pad([]), _text_row(SECTION, w[title]), _header(w, *ACTIVE_HEADER)]
+        for line in chosen:
+            shown.add((line.business.key, line.task.id))
+            today_rows.append(_active_row(line, w, draw_id))
+    if not any_section:
+        today_rows += [_pad([]), _text_row(NOTE, "", w["nothing_today"])]
+    if maybe_lines:
+        today_rows += [_pad([]), _text_row(SECTION, w["sec_maybe"]), _header(w, *MAYBE_HEADER)]
+        today_rows += [_maybe_row(x, w, draw_id) for x in sorted(maybe_lines, key=_order)]
+
+    # --- tab 2: every open task, not repeating what tab 1 lets the owner edit ---
+    all_rows = [_header(w, *ACTIVE_HEADER)]
+    all_rows += [_active_row(x, w, draw_id) for x in sorted(open_lines, key=_order)] or [_text_row(NOTE, "", w["none"])]
+
+    # --- tab 3: closed lately, so wrong closings can be undone ---
+    done_rows = [_header(w, *DONE_HEADER)]
+    closed_lines.sort(key=lambda x: x.updated.isoformat() if x.updated else "", reverse=True)
+    done_rows += [_closed_row(x, w, draw_id) for x in closed_lines] or [_text_row(NOTE, "", w["none"])]
+
+    # --- tab 4: everything Jarvis could not do ---
+    notes_rows = [_header(w, *NOTES_HEADER)] + (_note_rows(notes, w) or [_text_row(NOTE, "", w["none"])])
+
+    return [Tab(w["tab_today"], today_rows, WIDTHS), Tab(w["tab_all"], all_rows, WIDTHS),
+            Tab(w["tab_done"], done_rows, WIDTHS), Tab(w["tab_notes"], notes_rows, WIDTHS)]
