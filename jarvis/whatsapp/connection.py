@@ -278,7 +278,7 @@ class Connection:
             for business in sorted({b.key: b for b in self._business.values()}.values(), key=lambda b: b.key):
                 start, end = (datetime.fromtimestamp(gap[k], tz=business.tz) for k in ("started", "ended"))
                 detail = (f"Jarvis tidak mendengarkan selama {seconds} detik, {start:%d-%m-%Y %H:%M:%S} sampai"
-                          f" {end:%H:%M:%S} {end:%Z}. Pesan yang ditulis saat itu tidak terbaca")
+                          f" {end:%d-%m-%Y %H:%M:%S} {end:%Z}. Pesan yang ditulis saat itu tidak terbaca")
                 self._attention(business.key, "connection_gap", detail, None)
             self.state.drop_gap(gap["id"])  # only after the note is written
 

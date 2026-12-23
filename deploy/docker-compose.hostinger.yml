@@ -27,7 +27,7 @@ x-start: &start
     - |
       fail() { echo "START FAILED: $$1. Trying again in 5 minutes."; sleep 300; exit 1; }
       [ -n "$$JARVIS_COMMIT" ] || fail "JARVIS_COMMIT is not set"
-      pip install -q --no-cache-dir "anthropic<1" google-auth requests cryptography || fail "could not install the Python packages"
+      pip install -q --no-cache-dir "anthropic<1" google-auth requests cryptography tzdata || fail "could not install the Python packages"
       python - <<'PY' || fail "could not download the code from GitHub"
       import io, os, tarfile, urllib.request
       url = f"https://codeload.github.com/{os.environ['JARVIS_REPO']}/tar.gz/{os.environ['JARVIS_COMMIT']}"

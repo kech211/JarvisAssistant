@@ -11,13 +11,15 @@ import pytest
 
 from jarvis.whatsapp import bundle
 from jarvis.whatsapp.config import ConfigError
+from tests.conftest import FIXTURES
 
 pytest.importorskip("cryptography")
 
 
 def business(folder, key, note):
     (folder / key / "knowledge").mkdir(parents=True)
-    (folder / key / "business.json").write_text(json.dumps({"key": key, "name": key}))
+    data = json.loads((FIXTURES / "demo-toko" / "business.json").read_text())
+    (folder / key / "business.json").write_text(json.dumps({**data, "key": key, "name": key}))
     (folder / key / "knowledge" / "rules.md").write_text(note)
     return folder
 
@@ -44,7 +46,7 @@ def test_a_plain_bundle_is_unpacked_once_and_left_alone_while_it_stays_the_same(
 
 def test_a_changed_bundle_replaces_the_folder_and_keeps_everything_else(tmp_path):
     bundle.install(tmp_path, {"JARVIS_BUSINESS_BUNDLE": plain(business(tmp_path / "v1", "toko", "first"))})
-    (tmp_path / "local" / "ids.json").write_text("{\"learned\": true}")
+    (tmp_path / "local" / "ids.json").write_text("{\"toko\": {}}")
     (tmp_path / "local" / "whatsapp.json").write_text("{}")
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "jarvis.db").write_text("tasks and spending")
@@ -54,7 +56,7 @@ def test_a_changed_bundle_replaces_the_folder_and_keeps_everything_else(tmp_path
 
     assert rules(tmp_path) == "second"
     assert not (tmp_path / "local" / "businesses" / "toko" / "knowledge" / "old-only.md").exists()
-    assert (tmp_path / "local" / "ids.json").read_text() == "{\"learned\": true}"
+    assert (tmp_path / "local" / "ids.json").read_text() == "{\"toko\": {}}"
     assert (tmp_path / "local" / "whatsapp.json").exists()
     assert (tmp_path / "data" / "jarvis.db").read_text() == "tasks and spending"
     assert sorted(p.name for p in (tmp_path / "local").iterdir()) == ["businesses", "businesses.version", "ids.json", "whatsapp.json"]
@@ -124,7 +126,7 @@ def test_leftovers_of_an_interrupted_update_are_cleared(tmp_path):
     env = {"JARVIS_BUSINESS_BUNDLE": plain(business(tmp_path / "src", "toko", "good"))}
     business(tmp_path / "local" / "businesses.unpacking", "toko", "half")
     business(tmp_path / "local" / "businesses.old", "toko", "old")
-    assert bundle.install(tmp_path, env) == "unpacked"
+    assert bundle.install(tmp_path, env) == "updated"  # the old folder was put back first, then replaced
     assert rules(tmp_path) == "good"
     assert sorted(p.name for p in (tmp_path / "local").iterdir()) == ["businesses", "businesses.version"]
 
@@ -146,3 +148,47 @@ def test_the_seal_command_writes_the_file_and_the_key_apart(tmp_path, capsys):
     (tmp_path / bundle.SEALED_FILE).write_bytes(out.read_bytes())
     assert bundle.install(tmp_path, {"JARVIS_BUNDLE_KEY": key}) == "updated"
     assert rules(tmp_path) == "changed"
+
+
+def test_a_bundle_jarvis_could_not_start_with_never_replaces_the_folder(tmp_path):
+    import shutil
+    shutil.copytree(FIXTURES / "demo-toko", tmp_path / "v1" / "demo-toko")
+    bundle.install(tmp_path, {"JARVIS_BUSINESS_BUNDLE": plain(tmp_path / "v1")})
+    data = json.loads((tmp_path / "v1" / "demo-toko" / "business.json").read_text())
+    person = data["members"][0]["name"]
+    (tmp_path / "local" / "ids.json").write_text(json.dumps({"demo-toko": {"members": {person: ["628111222333@c.us"]}}}))
+
+    data["members"][0]["name"] = "Renamed"  # the learned ids still say the old name
+    shutil.copytree(tmp_path / "v1", tmp_path / "renamed")
+    (tmp_path / "renamed" / "demo-toko" / "business.json").write_text(json.dumps(data))
+    (tmp_path / "halfdone" / "demo-toko").mkdir(parents=True)
+    (tmp_path / "halfdone" / "demo-toko" / "business.json").write_text("{\"key\": \"demo-toko\"}")
+    for bad in ("renamed", "halfdone"):
+        with pytest.raises(ConfigError) as err:
+            bundle.install(tmp_path, {"JARVIS_BUSINESS_BUNDLE": plain(tmp_path / bad)})
+        assert "cannot be used" in str(err.value) and "628111222333" not in str(err.value)
+        saved = json.loads((tmp_path / "local" / "businesses" / "demo-toko" / "business.json").read_text())
+        assert saved["members"][0]["name"] == person
+    assert not (tmp_path / "local" / "businesses.unpacking").exists()
+
+
+def test_an_empty_archive_is_a_plain_refusal(tmp_path):
+    buffer = io.BytesIO()
+    tarfile.open(fileobj=buffer, mode="w:xz").close()
+    with pytest.raises(ConfigError):
+        bundle.install(tmp_path, {"JARVIS_BUSINESS_BUNDLE": base64.b64encode(buffer.getvalue()).decode()})
+
+
+def test_an_update_cut_off_between_its_two_steps_puts_the_old_folder_back(tmp_path):
+    business(tmp_path / "local" / "businesses.old", "toko", "was in use")
+    assert bundle.install(tmp_path, {}) is None  # even when the bundle is gone or its key is wrong
+    assert rules(tmp_path) == "was in use"
+    assert not (tmp_path / "local" / "businesses.old").exists()
+
+
+def test_the_key_file_is_for_its_owner_only(tmp_path):
+    from jarvis.whatsapp import __main__ as cli
+    key_file = tmp_path / "key.txt"
+    cli.main(["seal", "--from", str(business(tmp_path / "src", "toko", "x")), "--out", str(tmp_path / "b.sealed"),
+              "--key-file", str(key_file)])
+    assert key_file.stat().st_mode & 0o077 == 0

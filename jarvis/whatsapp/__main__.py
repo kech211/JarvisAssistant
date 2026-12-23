@@ -108,7 +108,8 @@ def seal(args: argparse.Namespace) -> int:
     sealed, key = bundle.seal(Path(args.source), key)
     for path in (key_file, out):
         path.parent.mkdir(parents=True, exist_ok=True)
-    key_file.write_text(key + "\n")
+    with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as handle:
+        handle.write(key + "\n")  # readable by its owner only
     out.write_bytes(sealed + b"\n")
     print(f"Sealed file written: {out} ({len(sealed):,} bytes). The key is in {key_file}: it goes into the"
           " server setting JARVIS_BUNDLE_KEY and nowhere else.")
@@ -158,6 +159,7 @@ def serve(args: argparse.Namespace) -> int:
     """Start-up for a server without a terminal. When something is missing
     it says so once and waits, instead of stopping and being restarted in a
     loop: fix the setting and restart the project."""
+    from jarvis.context import RegistryError
     from jarvis.whatsapp.waha import WahaDown, WahaUnknown
     while True:
         try:
@@ -166,7 +168,7 @@ def serve(args: argparse.Namespace) -> int:
             # WAHA is not up (yet), for example right after the server restarted: try again by itself.
             print(f"WAHA is not answering ({err}). Trying again in a minute.", flush=True)
             time.sleep(60)
-        except (ConfigError, WahaError) as err:
+        except (ConfigError, WahaError, RegistryError) as err:
             print(f"WAITING, not running: {err}\nFix this in the project's settings, then restart the project.", flush=True)
             while True:
                 time.sleep(600)

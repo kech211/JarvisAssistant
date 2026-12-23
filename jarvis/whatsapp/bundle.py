@@ -20,8 +20,11 @@ import base64
 import binascii
 import hashlib
 import io
+import lzma
+import re
 import shutil
 import tarfile
+import zlib
 from pathlib import Path
 from typing import Mapping
 
@@ -54,8 +57,8 @@ def _archive(root: Path, env: Mapping[str, str]) -> bytes | None:
         try:
             return Fernet(key.encode()).decrypt(sealed.read_bytes().strip())
         except (InvalidToken, ValueError, binascii.Error):
-            raise ConfigError(f"JARVIS_BUNDLE_KEY does not open {SEALED_FILE}: it is not the key this file"
-                              " was sealed with") from None
+            raise ConfigError(f"JARVIS_BUNDLE_KEY does not open {SEALED_FILE}: wrong key, or the file is"
+                              " damaged") from None
     if key:
         print(f"JARVIS_BUNDLE_KEY is set, but this version of the code has no {SEALED_FILE}.", flush=True)
     plain = env.get("JARVIS_BUSINESS_BUNDLE", "").strip()
@@ -73,7 +76,10 @@ def install(root: Path, env: Mapping[str, str]) -> str | None:
     local = Path(root) / "local"
     target, staging, old, mark = (local / n for n in ("businesses", "businesses.unpacking", "businesses.old",
                                                       "businesses.version"))
-    for leftover in (staging, old):  # an update that was cut off half-way
+    # An update that was cut off half-way: put the folder that was in use back first.
+    if old.is_dir() and not target.exists():
+        old.rename(target)
+    for leftover in (staging, old):
         shutil.rmtree(leftover, ignore_errors=True)
     data = _archive(Path(root), env)
     if data is None:
@@ -82,13 +88,24 @@ def install(root: Path, env: Mapping[str, str]) -> str | None:
     if target.is_dir() and mark.is_file() and mark.read_text().strip() == version:
         return "unchanged"
     try:
+        staging.mkdir(parents=True)
         try:
             with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
                 archive.extractall(staging, filter="data")
-        except (tarfile.TarError, OSError, EOFError, ValueError):
+        except (tarfile.TarError, OSError, EOFError, ValueError, lzma.LZMAError, zlib.error):
             raise ConfigError("the business bundle is not a tar archive that can be unpacked") from None
         if not any((child / "business.json").is_file() for child in staging.iterdir()):
             raise ConfigError("the business bundle holds no business folder (a folder with a business.json)")
+        # It must also load, together with the ids learned earlier, BEFORE it
+        # replaces the folder in use: a bundle Jarvis cannot start with changes nothing.
+        from jarvis.context import Registry, RegistryError
+        try:
+            Registry.load(Path(root), staging)
+        except (RegistryError, KeyError, ValueError, TypeError, OSError) as err:
+            why = re.sub(r"\d{5,}[\w@.\-]*", "<id>", str(err))  # a log line never shows an id
+            raise ConfigError(f"the business bundle cannot be used ({type(err).__name__}: {why})."
+                              " If a person was renamed, the ids learned under the old name are still in"
+                              " local/ids.json") from None
     except ConfigError:
         shutil.rmtree(staging, ignore_errors=True)
         raise
