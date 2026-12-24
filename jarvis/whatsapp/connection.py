@@ -195,12 +195,14 @@ class Connection:
         # Open: no id at all, or an id that was only worked out by elimination.
         guessed = learn.guessed_names(self.jarvis.root, business.key)
         open_names = {m.name.lower(): m.name for m in business.members
-                      if (not m.ids or m.name in guessed) and m.name.lower() in self._learn_names}
+                      if (not learn.real_ids(m.ids) or m.name in guessed) and m.name.lower() in self._learn_names}
         name = learn.claimed_name(msg.text, open_names)
         if name is None:
             return None
-        known = {events.local_part(i) for i in business.jarvis_ids} | {
-            events.local_part(i) for m in business.members for i in m.ids}
+        known = {events.local_part(i) for i in learn.real_ids(business.jarvis_ids)} | {
+            events.local_part(i) for m in business.members for i in learn.real_ids(m.ids)}
+        if business.member_by_sender(msg.sender_id) is not None or msg.sender_id in business.jarvis_ids:
+            return None
         return None if events.local_part(msg.sender_id) in known else name
 
     def _learn_late(self, business: Any, name: str, sender_id: str) -> None:

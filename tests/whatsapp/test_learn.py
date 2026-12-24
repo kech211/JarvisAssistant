@@ -341,3 +341,64 @@ def test_a_guessed_name_can_still_be_claimed_by_the_real_person(lab, root):
     l.hear("A4", "halo lab Bayu @Jarvis", sender="5550666@lid")   # said by the person: final
     l.run(20)
     assert ids(root) == {"Bayu": ["5550003@lid"]}
+
+
+# --- the real business file's shape: everybody also has a simulator id --------
+def sim_roster(root, learned=("Ana", "Adi")):
+    """Like the private business file: each person and Jarvis carry a stand-in
+    id for the simulator ("sim:name"); the WhatsApp ids are in local/ids.json."""
+    from jarvis.context import Registry
+    data = {**ALPHA, "jarvis": {**ALPHA.get("jarvis", {}), "ids": ["sim:jarvis"]},
+            "members": [{**m, "ids": [f"sim:{m['name'].lower()}"]} for m in ALPHA["members"]]
+            + [{"name": "Bayu", "role": "staff", "address_as": "Kak", "ids": ["sim:bayu"], "display_names": [], "called": []}]}
+    (root / "businesses" / "alpha" / "business.json").write_text(json.dumps(data))
+    (root / "local").mkdir(exist_ok=True)
+    wa = {"Ana": ["5550001@lid"], "Adi": ["5550002@lid"], "Bayu": ["5550003@lid"]}
+    (root / "local" / "ids.json").write_text(json.dumps({"alpha": {
+        "groups": {ALPHA["groups"][0]["name"]: [GROUP]}, "jarvis": ["6200000001@c.us", "77700077@lid"],
+        "members": {name: wa[name] for name in learned}}}))
+    return Registry.load(root).get("alpha")
+
+
+def test_simulator_ids_do_not_count_as_knowing_someone_on_whatsapp(root, capsys):
+    from jarvis.context import Registry
+    business = sim_roster(root)
+    assert learn.real_ids(["sim:bayu", "5550003@lid", "628@c.us"]) == ["5550003@lid", "628@c.us"]
+    assert learn.by_elimination(business, EVERYONE, ["Ana", "Adi", "Bayu"])[0] == ("Bayu", ["5550003@lid"])
+    waha = GroupWaha(EVERYONE)
+    learn.label_unnamed(root, None, [GROUP], waha, ["Ana", "Adi", "Bayu"])
+    assert waha.asked == [GROUP], "WAHA is asked although Bayu has a simulator id"
+    assert Registry.load(root).resolve(GROUP, "5550003@lid").member.name == "Bayu"
+    assert "Bayu is known now without an introduction" in capsys.readouterr().out
+    learn.label_unnamed(root, None, [GROUP], waha, ["Ana", "Adi", "Bayu"])
+    assert "nobody is left to label" in capsys.readouterr().out, "the quiet exit says so too"
+
+
+def test_with_simulator_ids_nobody_is_guessed_when_two_people_are_unlearned(root):
+    business = sim_roster(root, learned=("Ana",))
+    assert learn.by_elimination(business, EVERYONE, ["Ana", "Adi", "Bayu"])[0] is None
+
+
+def test_the_code_words_work_for_a_person_who_only_has_a_simulator_id(lab, root):
+    sim_roster(root)
+    l = lab([], learn_names=["Ana", "Adi", "Bayu"])
+    sim_roster(root)  # the lab fixture rewrites ids.json: put the private shape back
+    from jarvis.context import Registry
+    l.jarvis.registry = Registry.load(root)
+    l.conn._map_groups()
+    l.hear("A1", "halo lab Bayu @Jarvis", sender="5550002@lid")   # Adi cannot become Bayu
+    l.hear("A2", "halo lab Ana @Jarvis", sender="5550009@lid")    # Ana has a WhatsApp id: not open
+    l.run(20)
+    assert "Bayu" not in ids(root) and ids(root)["Ana"] == ["5550001@lid"]
+    l.hear("A3", "halo lab Bayu @Jarvis", sender="5550003@lid")
+    l.run(20)
+    assert ids(root)["Bayu"] == ["5550003@lid"] and who(l, "5550003@lid") == "Bayu"
+
+
+def test_the_start_up_step_says_nothing_untrue(root, capsys):
+    sim_roster(root)
+    waha = GroupWaha(EVERYONE)
+    learn.label_unnamed(root, None, [GROUP], waha, [])
+    assert capsys.readouterr().out == "" and waha.asked == []
+    learn.label_unnamed(root, None, [GROUP], waha, ["Ana", "Bayuu"])
+    assert "1 name(s) this business does not know" in capsys.readouterr().out and waha.asked == []
