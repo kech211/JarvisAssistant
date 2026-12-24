@@ -32,7 +32,7 @@ log = logging.getLogger("jarvis")
 
 # Notes that describe the business's files, not one message: written once per distinct text.
 # ("search_limit_reached" has the date in its text, so it is written once per day.)
-ONCE_PER_DETAIL = ("knowledge_too_large", "knowledge_unreadable", "search_limit_reached")
+ONCE_PER_DETAIL = ("knowledge_too_large", "knowledge_unreadable", "search_limit_reached", "free_route_error")
 
 
 class BudgetExceeded(ModelError):
@@ -153,7 +153,7 @@ class Jarvis:
             if bs.message(msg.group_id, msg.message_id)["decided"]:
                 return result  # the same message delivered twice is decided once
             mentioned = self._spoken_to(msg, bs)
-            if self._free_route(msg, found, bs, result):
+            if self._free_route(msg, found, bs, result, notes):
                 return result  # answered by fixed code: no model call was made
             proposed = self._think(msg, found, bs, meter, searches, mentioned, result, notes)
             # Everything this message changes is saved together or not at all.
@@ -223,7 +223,8 @@ class Jarvis:
                 return True
         return False
 
-    def _free_route(self, msg: IncomingMessage, found, bs: BusinessStore, result: Result) -> bool:
+    def _free_route(self, msg: IncomingMessage, found, bs: BusinessStore, result: Result,
+                    notes: list[dict[str, str]]) -> bool:
         """A clear question about the task list is answered from the store
         by fixed code (free_route.py), with no model call. Only when this
         message itself speaks to Jarvis and is the whole burst. It never
@@ -237,7 +238,12 @@ class Jarvis:
         since = msg.sent_at - timedelta(hours=float(caps["recent_window_hours"]))
         if bs.waiting_before(msg.group_id, msg.message_id, since):
             return False  # more bubbles in the burst: the model reads them together
-        answer = free_route.try_answer(found.business, bs, msg, found.member, int(caps["max_reply_chars"]))
+        try:
+            answer = free_route.try_answer(found.business, bs, msg, found.member, int(caps["max_reply_chars"]))
+        except Exception as err:  # a fault in fixed code must not cost the person their answer: the model takes it
+            log.exception("free route failed on %s", msg.message_id)
+            notes.append({"kind": "free_route_error", "detail": f"{type(err).__name__}: {err}"})
+            return False
         if answer is None:
             return False
         rule, text = answer

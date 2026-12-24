@@ -33,7 +33,7 @@ def free(root, text, tasks=(), **more):
 ALL_FORMS = ["apa yang belum beres", "apa aja yang belum beres?", "yang belum beres apa aja", "ada tugas apa aja",
              "list tugas", "daftar tugas", "tugas apa aja yang belum selesai", "tugas apa aja yang belum beres",
              "@Jarvis apa aja yg blm beres ya?", "Jarvis, apa saja yang belom beres dong", "APA AJ YG BLM BERES nih",
-             "@6281200000 list tugas kak"]
+             "@jarvis list tugas kak"]
 
 
 @pytest.mark.parametrize("text", ALL_FORMS)
@@ -182,7 +182,45 @@ def test_a_rule_can_be_added_by_appending(root, monkeypatch):
 
 def test_normalise_folds_chat_spellings():
     from jarvis.context import Registry  # noqa: F401
-    class B:  # only the names are read
+    class B:  # only the names and ids are read
         jarvis_names = ("Jarvis",)
+        jarvis_ids = ("sim:jarvis",)
     assert free_route.normalise("@Jarvis  Apa-aja yg BLM beres, ya?? 🙏", B) == "apa aja yang belum beres"
     assert free_route.normalise("ga gak ngga nggak tdk apa saja", B) == "tidak tidak tidak tidak tidak apa aja"
+
+
+def test_a_bare_question_under_a_quoted_bubble_falls_through(root):
+    j, client = make(root, [reply(kind="answer", text="dari model")])
+    j.handle(msg("ada yang bisa dibantu?", sender="sim:jarvis", mid="j1"))
+    res = j.handle(msg("yang belum beres apa?", reply_to="j1", mid="m2", minute=1))
+    assert res.route == "assistant" and res.reply.text == "dari model" and len(client.calls) == 1
+
+
+def test_jarvis_own_number_is_a_mention_of_jarvis(root):
+    own = copy.deepcopy(ALPHA)
+    own.update(key="gamma", name="Gamma", groups=[{"id": "sim:gamma-group", "name": "G"}])
+    own["jarvis"]["ids"] = ["sim:jarvis", "6281200000@s.whatsapp.net"]
+    write_business(root, own, "g")
+    j, client = make(root, [])
+    res = j.handle(ask("@6281200000 list tugas kak", group="sim:gamma-group"))
+    assert res.route == "free_route" and client.calls == []
+
+
+@pytest.mark.parametrize("text", ["@6281299999 list tugas", "@Jarvis tugas @adi apa aja", "list tugas @628777"])
+def test_a_mention_of_someone_else_falls_through(root, text):
+    j, client = make(root, [reply(kind="answer", text="dari model")])
+    res = j.handle(ask(text))
+    assert res.route == "assistant" and len(client.calls) == 1
+    assert "@" in free_route.without_mention(text, j.registry.get("alpha"))
+
+
+def test_a_fault_in_the_free_route_still_gets_an_answer_from_the_model(root, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("rule broke")
+    monkeypatch.setattr(free_route, "try_answer", boom)
+    j, client = make(root, [reply(kind="answer", text="dari model"), reply(kind="answer", text="lagi")])
+    res = j.handle(ask("list tugas"))
+    assert res.route == "assistant" and res.status == "handled" and res.reply.text == "dari model"
+    j.handle(ask("list tugas", mid="m2", minute=30 * 60))
+    notes = alpha(j).attention()
+    assert [(n["kind"], n["detail"]) for n in notes] == [("free_route_error", "RuntimeError: rule broke")]

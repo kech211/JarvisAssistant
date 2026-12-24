@@ -40,11 +40,24 @@ class Rule:
     answer: Callable[[Business, BusinessStore, Member, datetime, Any], str]
 
 
+def _own_handles(business: Business) -> set[str]:
+    """What follows the "@" when WhatsApp writes a mention of Jarvis: the
+    number (or name) part of each of Jarvis's own ids."""
+    found = set()
+    for own in business.jarvis_ids:
+        head = own.split("@")[0].lstrip("+")
+        found.update(part for part in (head, head.split(":")[0], head.split(":")[-1]) if part)
+    return found
+
+
 def without_mention(text: str, business: Business) -> str:
-    """The message with the mention of Jarvis taken out, trimmed."""
+    """The message with the mention of Jarvis (its names and its own id)
+    taken out, trimmed. A mention of anyone else stays."""
     for name in business.jarvis_names:
         text = re.sub(rf"@?\b{re.escape(name)}\b", " ", text, flags=re.IGNORECASE)
-    return " ".join(re.sub(r"@\d+", " ", text).split())  # WhatsApp writes a mention as @<number>
+    for handle in _own_handles(business):  # WhatsApp writes a mention as @<number>
+        text = re.sub(rf"@\+?{re.escape(handle)}(?!\w)", " ", text, flags=re.IGNORECASE)
+    return " ".join(text.split())
 
 
 def normalise(text: str, business: Business) -> str:
@@ -157,9 +170,14 @@ def try_answer(business: Business, store: BusinessStore, msg: IncomingMessage, s
     Jarvis and stands alone in its burst."""
     if sender is None or msg.kind != "text" or msg.forwarded:
         return None
-    if len(without_mention(msg.text or "", business)) > MAX_QUESTION_CHARS:
+    plain = without_mention(msg.text or "", business)
+    if len(plain) > MAX_QUESTION_CHARS:
         return None
+    if re.search(r"@[^\W_]", plain):
+        return None  # someone else is mentioned: who it is about is the model's to read
     text = normalise(msg.text or "", business)
+    if msg.reply_to and "tugas" not in text.split():
+        return None  # a bare question under a quoted bubble: the quote has to be read
     for rule in RULES:
         match = rule.matcher(text, business)
         if match:
