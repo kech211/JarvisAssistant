@@ -124,7 +124,7 @@ def test_router_prompt_is_short_and_lists_routes(root):
 
 
 PROMPTS = ("router", "router_mentioned", "assistant", "sop_expert", "researcher_query", "researcher_answer")
-PARTS = ("task_actions", "shared_rules")
+PARTS = ("task_actions", "shared_rules", "box")
 
 
 def _prompt_texts():

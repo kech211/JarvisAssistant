@@ -112,6 +112,42 @@ in an optional `"page"` block of `settings.json`:
 Page problems are written to the store's `attention` list with the kinds
 `page_conflict` and `page_rejected_edit`.
 
+## The knowledge box
+
+A fifth tab, "Pengetahuan" ("Knowledge" in English), is where the owner
+types what Jarvis should know: one row = one thing (a price that changed,
+today's stock, a new rule). The SOP expert sees the rows next to the
+business's documents within about a minute. No commit and no restart.
+
+| A: Topik | B: Yang perlu Jarvis tahu | C: Status (diisi Jarvis) | D: Bisnis |
+|---|---|---|---|
+
+- **The owner's text is the original.** Unlike the task tabs, this tab is
+  never redrawn, cleared or written over. Jarvis makes it once, when it does
+  not exist (title, three lines of how-to, the header row, one example row,
+  empty rows up to 200). After that it only sets the status cell in column C
+  of a row, and only when that cell does not already say the right thing.
+- Rows are the ones below the header row ("Topik" in column A, looked for in
+  the first 10 rows, so the lines above it may be deleted). With no header
+  row Jarvis reads nothing, writes nothing and keeps what it knew.
+- Status says what happened to the row: "Terbaca ✓" (used), "Kosong: isi
+  kolom B", "Terlalu panjang: maksimal 600 huruf", "Kotak penuh: belum
+  terbaca", "Isi kolom Bisnis: ..." or "Contoh, tidak dipakai" (a topic that
+  starts with "Contoh" or "Example" is never used).
+- Column D is only needed with more than one business: the business key or
+  name. A row goes to that business and to no other.
+- Emptying or deleting a row makes Jarvis forget it at the next round.
+- Sizes are the caps `max_box_row_chars` (600, topic and text of one row)
+  and `max_box_chars` (4000, all used rows of one business) in
+  `settings.json`. A row is used whole or not at all. The page program
+  reads the caps when it starts.
+- Anything in the box can be repeated to anyone in the group, so no private
+  figures or secrets. Where a row and an older document disagree, Jarvis
+  answers from the row and says that the document differs.
+- Rows are stored in the `box_notes` table; only the SOP expert's prompt
+  gets them (`{{box}}` in `prompts/sop_expert.md`, rules in
+  `prompts/parts/box.md`). With an empty box that prompt is unchanged.
+
 ## Try it without Google
 
 ```

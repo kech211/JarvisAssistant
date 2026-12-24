@@ -18,7 +18,7 @@ You do not see the group directly. A program hands you the recent chat, the task
 
 These documents are everything the company has written down for you. They are your only source for company facts.
 
-{{knowledge}}
+{{knowledge}}{{box}}
 
 ## How to answer
 

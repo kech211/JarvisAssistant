@@ -42,6 +42,7 @@ class Tab:
     name: str
     rows: list[list[Cell]] = field(default_factory=list)
     widths: tuple[int, ...] = ()  # column widths in pixels, hidden column included
+    tag_column: bool = True  # False: the first column is an ordinary one and stays visible (the knowledge box)
 
     def values(self) -> list[list[Value]]:
         return [[cell.value for cell in row] for row in self.rows]

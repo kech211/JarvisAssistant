@@ -27,6 +27,8 @@ DEFAULT_CAPS = {
     "max_notes_shown_per_task": 3,  # the latest ones
     "max_user_prompt_chars": 24000,  # over this, the oldest chat lines are left out
     "max_knowledge_chars": 60000,  # knowledge documents in a prompt; over this, later documents are left out whole
+    "max_box_row_chars": 600,  # one row of the knowledge box on the page; a longer row is not used
+    "max_box_chars": 4000,  # all used rows of one business's knowledge box; rows past this are not used
     "max_search_results": 4,  # web results shown to the Researcher
     "max_search_result_chars": 300,  # each of them is cut at this length
     "free_route": True,  # clear questions about the task list are answered by fixed code, no model call

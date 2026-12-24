@@ -125,3 +125,32 @@ def test_the_sheet_can_be_named_by_its_web_address():
     google = PretendGoogle()
     GoogleSheet("https://docs.google.com/spreadsheets/d/abc123_-x/edit?usp=sharing", google).read()
     assert "/spreadsheets/abc123_-x?" in google.calls[0][1]
+
+
+def test_the_knowledge_box_tab_keeps_its_first_column_visible_and_other_tabs_are_not_in_the_request():
+    from jarvis.page.box import template
+    from jarvis.page.config import WORDS
+    google = PretendGoogle(tabs={"Hari ini": 1, "Semua tugas": 2})
+    GoogleSheet("sheet-1", google).write([template(WORDS["id"])])
+    requests = [r for _, _, body in google.calls if body for r in body["requests"]]
+    assert not any("hiddenByUser" in json.dumps(r) for r in requests)
+    ids = {r[kind]["range"]["sheetId"] for r in requests for kind in r if "range" in r[kind]}
+    assert len(ids) == 1 and not ids & {1, 2}  # only the new tab is written
+    widths = [r for r in requests if "pixelSize" in json.dumps(r)]
+    assert [r["updateDimensionProperties"]["range"]["startIndex"] for r in widths] == [0, 1, 2, 3]
+
+
+def test_a_reply_that_leaves_tabs_out_is_a_problem_not_a_missing_tab():
+    google = PretendGoogle(tabs={"Hari ini": 1, "Pengetahuan": 2})
+    whole = google.__call__
+    sheet = GoogleSheet("sheet-1", lambda m, u, b: {"valueRanges": whole(m, u, b)["valueRanges"][:1]}
+                        if "values:batchGet" in u else whole(m, u, b))
+    with pytest.raises(SheetError):
+        sheet.read()
+
+
+def test_touching_a_status_cell_of_the_box_names_that_one_cell():
+    google = PretendGoogle(tabs={"Pengetahuan": 2})
+    GoogleSheet("sheet-1", google).touch("Pengetahuan", 6, 2, "Terbaca ✓")
+    method, url, body = google.calls[-1]
+    assert method == "PUT" and "'Pengetahuan'!C7?" in url and body == {"values": [["Terbaca ✓"]]}

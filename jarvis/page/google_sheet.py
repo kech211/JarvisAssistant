@@ -187,7 +187,11 @@ class GoogleSheet:
         reply = self._call("GET", f"{API}/{self._id}/values:batchGet?{ranges}&majorDimension=ROWS"
                                   "&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING", None)
         grid: Grid = {}
-        for name, block in zip(names, reply.get("valueRanges", [])):
+        blocks = reply.get("valueRanges", [])
+        if len(blocks) != len(names):
+            # A tab left out here would look like a tab that does not exist.
+            raise SheetError(f"Google answered for {len(blocks)} of {len(names)} tabs")
+        for name, block in zip(names, blocks):
             rows = [[_plain(v) for v in row] for row in block.get("values", [])]
             grid[name] = [row + [""] * (COLUMNS - len(row)) for row in rows]
         return grid
@@ -212,13 +216,16 @@ class GoogleSheet:
             # so nothing from an older drawing is left behind.
             requests.append({"updateCells": {
                 "range": {"sheetId": sheet_id},
-                "rows": [{"values": [cell_data(cell, col) for col, cell in enumerate(row)]} for row in tab.rows],
+                "rows": [{"values": [cell_data(cell, col if tab.tag_column else -1) for col, cell in enumerate(row)]}
+                         for row in tab.rows],
                 "fields": "userEnteredValue,userEnteredFormat,dataValidation"}})
-            requests.append({"updateDimensionProperties": {
-                "range": {"sheetId": sheet_id, "dimension": "COLUMNS", "startIndex": TAG_COL, "endIndex": TAG_COL + 1},
-                "properties": {"hiddenByUser": True}, "fields": "hiddenByUser"}})
+            if tab.tag_column:
+                requests.append({"updateDimensionProperties": {
+                    "range": {"sheetId": sheet_id, "dimension": "COLUMNS", "startIndex": TAG_COL,
+                              "endIndex": TAG_COL + 1},
+                    "properties": {"hiddenByUser": True}, "fields": "hiddenByUser"}})
             for col, width in enumerate(tab.widths):
-                if col != TAG_COL:
+                if col != TAG_COL or not tab.tag_column:
                     requests.append({"updateDimensionProperties": {
                         "range": {"sheetId": sheet_id, "dimension": "COLUMNS", "startIndex": col, "endIndex": col + 1},
                         "properties": {"pixelSize": width}, "fields": "pixelSize"}})

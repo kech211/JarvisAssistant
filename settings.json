@@ -38,6 +38,8 @@
     "max_notes_shown_per_task": 3,
     "max_user_prompt_chars": 24000,
     "max_knowledge_chars": 60000,
+    "max_box_row_chars": 600,
+    "max_box_chars": 4000,
     "max_search_results": 4,
     "max_search_result_chars": 300,
     "free_route": true,

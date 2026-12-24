@@ -60,7 +60,11 @@ class FakeSheet:
 
     def touch(self, tab: str, row: int, col: int, value: str) -> None:
         self.touches += 1
-        self.grid[tab][row][col] = value
+        rows = self.grid[tab]
+        while len(rows) <= row:  # like Google: a cell below or right of what is filled can still be set
+            rows.append([])
+        rows[row] += [""] * (col + 1 - len(rows[row]))
+        rows[row][col] = value
 
     # --- playing the owner ---
     def rows_of(self, business: str, task_id: str) -> list[tuple[str, int, RowTag]]:

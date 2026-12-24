@@ -323,6 +323,10 @@ Another program (the WhatsApp connection) writes to the same file, so:
 - `routine_runs`: business, routine_key, due_date (YYYY-MM-DD), task_id,
   created_at. Primary key (business, routine_key, due_date): one task per
   duty per day. See "Routine duties".
+- `box_notes`: business, position, topic, text, updated_at. What the owner
+  typed into the knowledge box of the page (PAGE.md), replaced whole per
+  business by the page sync. Only the SOP expert reads it, through the
+  `{{box}}` placeholder of its prompt; an empty box adds nothing to it.
 
 ## Routine duties
 

@@ -23,11 +23,13 @@ from typing import Any, Callable
 
 from jarvis import routines
 from jarvis.context import Registry
+from jarvis.page.box import sync_box
 from jarvis.page.config import PageConfig, words
 from jarvis.page.edits import apply_edits, expire_pushes
 from jarvis.page.model import COLUMNS, RowTag, TAG_COL, Tab, Value
 from jarvis.page.sheet import Grid, Sheet, SheetError
 from jarvis.page.view import HEARTBEAT_COL, HEARTBEAT_ROW, Connection, draw
+from jarvis.settings import Settings
 from jarvis.store import Store
 
 MAX_ATTEMPTS = 3
@@ -129,11 +131,33 @@ def sync_once(registry: Registry, store: Store, sheet: Sheet, now: datetime, con
     return report
 
 
+def box_round(registry: Registry, store: Store, sheet: Sheet, now: datetime, config: PageConfig | None = None,
+              settings: Settings | None = None, log: Callable[[str], None] = print,
+              last_problem: str | None = None) -> str | None:
+    """The knowledge box, read once. Always AFTER sync_once has returned and
+    never inside it: setting a status cell there would look like the owner
+    editing while Jarvis worked. Never raises. Returns the problem of this
+    round (None when fine); the same problem as last round is not logged again."""
+    try:
+        report = sync_box(registry, store, sheet, now, config, settings)
+        problem = report.problem
+        if report.created:
+            log("knowledge box: the tab was made")
+        for business, count in report.saved.items():
+            log(f"knowledge box: {count} rows read for {business}")
+    except Exception as broken:  # never let the page loop die over the box
+        problem = repr(broken)
+    if problem and problem != last_problem:
+        log(f"knowledge box problem: {problem}")
+    return problem
+
+
 def run_forever(registry: Registry, store: Store, sheet: Sheet, config: PageConfig | None = None, *,
                 every_seconds: float = 30, connection: Callable[[], Connection] | None = None,
-                log: Callable[[str], None] = print) -> None:
+                log: Callable[[str], None] = print, settings: Settings | None = None) -> None:
     """Sync again and again. A failed round is logged and the next one tries afresh."""
     healthy: bool | None = None  # None: no round finished yet
+    box_problem: str | None = None
     while True:
         try:
             report = sync_once(registry, store, sheet, datetime.now(timezone.utc), config,
@@ -149,6 +173,9 @@ def run_forever(registry: Registry, store: Store, sheet: Sheet, config: PageConf
                 log(f"page sync is working: the Sheet was read and {'redrawn' if report.wrote else 'is up to date'}; "
                     f"checking every {every_seconds:g} seconds")
             healthy = not report.error
+            if not report.error:  # a sheet or store in trouble is left alone until the next round
+                box_problem = box_round(registry, store, sheet, datetime.now(timezone.utc), config, settings, log,
+                                        box_problem)
         except Exception as problem:  # never let the loop die
             healthy = False
             log(f"page sync failed: {problem!r}")

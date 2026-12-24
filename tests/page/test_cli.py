@@ -108,5 +108,6 @@ def test_the_loop_says_once_that_it_works_and_again_after_trouble(world, monkeyp
         sync.run_forever(world.registry, world.store, world.sheet, world.config, log=lines.append)
     except Stop:
         pass
+    lines = [line for line in lines if not line.startswith("knowledge box")]  # the box step has lines of its own
     assert [("working" in line, "sheet problem" in line) for line in lines] == [
         (True, False), (False, True), (True, False)]
