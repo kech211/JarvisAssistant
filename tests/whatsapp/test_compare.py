@@ -340,3 +340,68 @@ def test_a_broken_case_shows_what_kind_of_error_it_was_and_nothing_of_its_text(t
     assert "why broken: rate limit or quota, HTTP 429, RESOURCE_EXHAUSTED, quota generativelanguage" in out
     assert "retry in 23s: E05 E08" in out and "why broken: unusable reply: E09" in out
     assert "RAHASIA" not in out and "exceeded your current" not in out
+
+
+def test_the_gemini_clients_own_error_labels_are_understood():
+    text = ("ModelError: Gemini [rate_limit] HTTP 429 RESOURCE_EXHAUSTED "
+            "quota=GenerateRequestsPerMinutePerProjectPerModel-FreeTier,Other.Quota_Id: RAHASIA retry in 40s")
+    assert compare.error_kind(text) == ("rate limit or quota, HTTP 429, RESOURCE_EXHAUSTED, quota "
+                                        "GenerateRequestsPerMinutePerProjectPerModel-FreeTier Other.Quota_Id, retry in 40s")
+    assert compare.error_kind("ModelError: Gemini [busy] HTTP 503 UNAVAILABLE: high demand") == "server busy, HTTP 503, UNAVAILABLE"
+    assert compare.error_kind("ModelError: Gemini [timeout] no answer") == "timeout"
+    assert compare.error_kind("ModelError: Gemini [http_404] HTTP 404 NOT_FOUND") == "http_404, HTTP 404, NOT_FOUND"
+    assert compare.error_kind("x quota=+6281234567890,Budi_5 y") == "other error"
+
+
+def free_tier_run(tmp_path, monkeypatch, key):
+    monkeypatch.setenv("GEMINI_API_KEY", key)
+
+    def fake(command, **kw):
+        if "jarvis.gemini_client" in command:
+            return type("Done", (), {"returncode": 0, "stdout": "Worked", "stderr": ""})()
+        folder = Path(command[command.index("--out") + 1])
+        folder.mkdir(parents=True)
+        error = "ModelError: Gemini [rate_limit] HTTP 429 RESOURCE_EXHAUSTED quota=GenerateRequestsPerDay-FreeTier"
+        (folder / "results.json").write_text(json.dumps({"cases": [{"id": "E01", "state": "error", "error": error}],
+                                                         "summary": {}}))
+        return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    return run(tmp_path, env(JARVIS_COMPARE_MODELS="gemini:gemini-3.5-flash-lite", GEMINI_API_KEY=key), runner=fake)
+
+
+def test_a_key_seen_on_the_free_tier_never_gets_the_real_chats(tmp_path, monkeypatch):
+    pytest.importorskip("cryptography")
+    out = free_tier_run(tmp_path, monkeypatch, "free-key")
+    assert "THIS GEMINI KEY IS ON THE FREE TIER" in out
+    assert "free-key" not in (tmp_path / "data" / "compare" / "free-tier-keys.json").read_text()
+    calls = []
+    real = dict(JARVIS_COMPARE_REAL_CASES="yes", JARVIS_GEMINI_PAID_KEY="yes", JARVIS_BUNDLE_KEY="k")
+    out = run(tmp_path, env(JARVIS_COMPARE_RUN="real1", JARVIS_COMPARE_MODELS="anthropic,gemini:gemini-3.5-flash-lite",
+                            GEMINI_API_KEY="free-key", **real), runner=lambda *a, **k: calls.append(a))
+    assert calls == [] and "FREE tier" in out, "refused although the guard variable says yes"
+    # the label was not used up, and another key (billing switched on) is not held back by the old finding
+    out = run(tmp_path, env(JARVIS_COMPARE_RUN="real1", JARVIS_COMPARE_MODELS="gemini:gemini-3.5-flash-lite",
+                            GEMINI_API_KEY="paid-key", **real), runner=lambda *a, **k: calls.append(a))
+    assert "FREE tier" not in out
+    # showing the old result again after the key changed must not mark the new key
+    monkeypatch.setenv("GEMINI_API_KEY", "paid-key")
+    again = run(tmp_path, env(JARVIS_COMPARE_MODELS="gemini:gemini-3.5-flash-lite", GEMINI_API_KEY="paid-key"))
+    assert "already ran" in again
+    assert not compare.known_free_tier(tmp_path / "data" / "compare", "paid-key")
+    assert compare.known_free_tier(tmp_path / "data" / "compare", "free-key")
+
+
+def test_the_pause_between_cases_is_passed_on(tmp_path):
+    seen = []
+
+    def fake(command, **kw):
+        seen.append(command)
+        return type("Done", (), {"returncode": 2, "stdout": "", "stderr": ""})()
+
+    run(tmp_path, env(JARVIS_COMPARE_MODELS="anthropic", JARVIS_COMPARE_PAUSE="5"), runner=fake)
+    assert seen[-1][seen[-1].index("--pause") + 1] == "5"
+    run(tmp_path, env(JARVIS_COMPARE_RUN="b", JARVIS_COMPARE_MODELS="anthropic"), runner=fake)
+    assert "--pause" not in seen[-1]
+    n = len(seen)
+    assert "JARVIS_COMPARE_PAUSE" in run(tmp_path, env(JARVIS_COMPARE_RUN="c", JARVIS_COMPARE_PAUSE="forever"), runner=fake)
+    assert len(seen) == n

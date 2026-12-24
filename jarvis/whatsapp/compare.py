@@ -10,6 +10,8 @@ text: the full report stays in the data folder on the server.
   JARVIS_COMPARE_MODELS      what to compare, as `--model` values, comma
                              separated: anthropic,gemini:gemini-3.5-flash
   JARVIS_COMPARE_MAX_USD     cap for EACH model's run, in dollars (default 1)
+  JARVIS_COMPARE_PAUSE       seconds to wait between two cases (default 0);
+                             5 helps a key that allows few requests a minute
   JARVIS_COMPARE_REAL_CASES  "yes" = the real cases from the sealed file
                              deploy/cases.sealed (opened with
                              JARVIS_BUNDLE_KEY) and the real business
@@ -23,6 +25,7 @@ Jarvis's own spending cap: the cap here is its only limit.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -115,7 +118,20 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
             out(f"MODEL COMPARISON not started: JARVIS_COMPARE_MAX_USD must be a number above 0 and at most"
                 f" {MAX_CAP_USD:g}.")
             return
+        try:
+            wait = float(env.get("JARVIS_COMPARE_PAUSE") or 0)
+        except ValueError:
+            wait = math.nan
+        if not (math.isfinite(wait) and 0 <= wait <= 120):
+            out("MODEL COMPARISON not started: JARVIS_COMPARE_PAUSE must be a number of seconds from 0 to 120.")
+            return
         real = env.get("JARVIS_COMPARE_REAL_CASES", "").strip().lower() == "yes"
+        if real and any(m.startswith("gemini:") for m in models) \
+                and known_free_tier(folder.parent, env.get("GEMINI_API_KEY", "")):
+            out("MODEL COMPARISON not started: an earlier run showed that this Gemini key is on the FREE tier, and"
+                " real chats must not be sent with a free-tier key. Switch billing on and use a new key, or run"
+                " the real chats with Claude only.")
+            return
         if real:
             sealed = root / SEALED_CASES
             if not sealed.is_file():
@@ -150,7 +166,7 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
             + ("REAL cases and the real business folders" if real else "the invented example cases")
             + f"; cap ${cap:.2f} for each model. Jarvis keeps running meanwhile.")
         for model in models:
-            _one(code, folder / _safe(model), model, cases_file, businesses, cap, out, runner, pause)
+            _one(code, folder / _safe(model), model, cases_file, businesses, cap, out, runner, pause, wait)
         out(f"MODEL COMPARISON '{label}' is finished.")
     except Exception as err:  # the comparison must never stop Jarvis
         out(f"MODEL COMPARISON '{label}' did not finish ({type(err).__name__}).")
@@ -162,7 +178,8 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
 
 
 def _one(code: Path, folder: Path, model: str, cases: Path, businesses: Path, cap: float,
-         out: Callable[[str], Any], runner: Callable[..., Any], pause: Callable[[float], Any] = time.sleep) -> None:
+         out: Callable[[str], Any], runner: Callable[..., Any], pause: Callable[[float], Any] = time.sleep,
+         wait: float = 0) -> None:
     shutil.rmtree(folder, ignore_errors=True)
     python = [sys.executable, "-m"]
     # The child gets the model keys and nothing else of Jarvis's settings, and gives way to Jarvis on the CPU.
@@ -190,13 +207,14 @@ def _one(code: Path, folder: Path, model: str, cases: Path, businesses: Path, ca
             return
     try:
         done = runner([*python, "jarvis.evals", "--model", model, "--cases", str(cases), "--businesses", str(businesses),
-                       "--out", str(folder), "--judge", "--max-cost", f"{cap:g}"],
+                       "--out", str(folder), "--judge", "--max-cost", f"{cap:g}",
+                       *(["--pause", f"{wait:g}"] if wait else [])],
                       timeout=6 * HOURS, **child)
     except subprocess.TimeoutExpired:
         # One model that hangs must not cost the others their run.
         out(f"  [{_safe(model)}] was stopped after {6 * HOURS // 3600} hours without finishing.")
         return
-    if not _show(folder, model, out):
+    if not _show(folder, model, out, fresh=True):
         # It stopped before any case ran (no key, a refusal to send real data to Google, a bad model id).
         # That message is the program's own words about its set-up, never chat.
         lines = (done.stderr or "").strip().splitlines()
@@ -230,6 +248,11 @@ ERROR_KINDS = (
     ("not a json object", "unusable reply"), ("no text", "unusable reply"), ("no candidates", "unusable reply"),
     ("unexpected shape", "unusable reply"), ("api error", "API error"), ("has no model for role", "no model set"),
     ("did not get to decide", "Jarvis did not decide"))
+GEMINI_KINDS = {"rate_limit": "rate limit or quota", "busy": "server busy", "key": "key missing or refused",
+                "rejected": "request rejected", "blocked": "prompt blocked", "no_text": "unusable reply",
+                "bad_json": "unusable reply", "shape": "unusable reply", "output_limit": "output limit reached",
+                "connection": "connection failed", "timeout": "timeout"}
+FREE_TIER = re.compile(r"free_?tier", re.IGNORECASE)
 GOOGLE_STATUS = ("RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INVALID_ARGUMENT", "PERMISSION_DENIED",
                  "NOT_FOUND", "FAILED_PRECONDITION", "INTERNAL", "UNAUTHENTICATED")
 
@@ -239,7 +262,9 @@ def error_kind(text: Any) -> str:
     "rate limit or quota, HTTP 429, RESOURCE_EXHAUSTED, quota ...free_tier..., retry in 23s"."""
     text = str(text or "")[:4000]  # an error text can be long; the patterns below must stay cheap
     low = text.lower()
-    parts = [next((label for phrase, label in ERROR_KINDS if phrase in low), "other error")]
+    labelled = re.search(r"Gemini \[([a-z_]{1,20}|http_\d{3})\]", text)  # the Gemini client's own label
+    parts = [GEMINI_KINDS.get(labelled.group(1), labelled.group(1)) if labelled
+             else next((label for phrase, label in ERROR_KINDS if phrase in low), "other error")]
     status = re.search(r"(?:HTTP|API error)\s+(\d{3})\b", text)
     if status:
         parts.append(f"HTTP {status.group(1)}")
@@ -252,12 +277,36 @@ def error_kind(text: Any) -> str:
     quotas = sorted({q.strip(".,") for q in re.findall(r"[\w./-]{1,160}", text)
                      if re.search(r"free_tier|PerMinute|PerDay|per_minute|per_day", q)
                      and re.fullmatch(r"(?:[a-z0-9.-]+\.googleapis\.com/)?[A-Za-z_]{1,80}", q.strip(".,"))})
+    named = re.search(r"\bquota=([\w.,\-]{1,400})", text)  # "quota=<quotaId>,..." as the Gemini client writes it
+    quotas += [q for q in (named.group(1).split(",") if named else [])
+               if re.fullmatch(r"[A-Za-z][A-Za-z_.\-]{1,100}", q) and q not in quotas]
     if quotas:
         parts.append("quota " + " ".join(quotas[:3]))
     wait = re.search(r"retry in (\d{1,5}(?:\.\d{1,9})?)\s*s\b", low)
     if wait:
         parts.append(f"retry in {float(wait.group(1)):.0f}s")
     return ", ".join(parts)
+
+
+def _key_mark(key: str) -> str:
+    """A short fingerprint of a key, to recognise it again without keeping it."""
+    return hashlib.sha256(key.strip().encode()).hexdigest()[:16]
+
+
+def _free_tier_file(compare_dir: Path) -> Path:
+    return compare_dir / "free-tier-keys.json"
+
+
+def _remember_free_tier(compare_dir: Path) -> None:
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if key:
+        marks = sorted({*_read(_free_tier_file(compare_dir)).get("keys", []), _key_mark(key)})
+        _free_tier_file(compare_dir).write_text(json.dumps({"keys": marks}))
+
+
+def known_free_tier(compare_dir: Path, key: str) -> bool:
+    """Did an earlier run show that this very key is on Google's free tier?"""
+    return bool(key.strip()) and _key_mark(key) in _read(_free_tier_file(compare_dir)).get("keys", [])
 
 
 def _give_way() -> None:
@@ -268,7 +317,7 @@ def _ids(values: Any) -> str:
     return " ".join(_safe(v) for v in values) if isinstance(values, list) and values else "none"
 
 
-def _show(folder: Path, model: str, out: Callable[[str], Any]) -> bool:
+def _show(folder: Path, model: str, out: Callable[[str], Any], fresh: bool = False) -> bool:
     """Print one model's result from its results.json. Only numbers and
     case ids are taken from it: titles, replies and every other free text
     of the (possibly private) cases stay on the server."""
@@ -308,6 +357,11 @@ def _show(folder: Path, model: str, out: Callable[[str], Any]) -> bool:
             kinds.setdefault(error_kind(case["error"]), []).append(_safe(case.get("id")))
     for kind, ids in sorted(kinds.items()):
         out(f"{tag} why broken: {kind}: {' '.join(ids)}")
+    if any(FREE_TIER.search(kind) for kind in kinds):
+        out(f"{tag} THIS GEMINI KEY IS ON THE FREE TIER (the quota's name says so). Real chats must not be sent"
+            " with it: Google may use free-tier data. Switch billing on for the key's project first.")
+        if fresh:  # a result shown again later may be from another key
+            _remember_free_tier(folder.parent.parent)
     usd = sum(_num(case.get("usd")) for case in cases if isinstance(case, dict))
     unpriced = sorted({_safe(m) for case in cases if isinstance(case, dict) for m in (case.get("unpriced_models") or [])})
     out(f"{tag} Cost of this run: ${usd:.2f} (estimate from the prices in settings.json)"
