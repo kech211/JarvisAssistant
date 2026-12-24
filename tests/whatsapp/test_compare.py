@@ -189,3 +189,12 @@ def test_the_child_program_gets_the_model_keys_and_none_of_jarvis_other_settings
     run(tmp_path, env(JARVIS_COMPARE_MODELS="anthropic"), runner=fake)
     assert seen[0]["env"].get("ANTHROPIC_API_KEY") == "claude-key"
     assert "WAHA_API_KEY" not in seen[0]["env"] and "JARVIS_BUNDLE_KEY" not in seen[0]["env"]
+
+
+def test_a_refusal_to_send_private_data_to_google_is_said_plainly(tmp_path):
+    def fake(command, **kw):
+        return type("Done", (), {"returncode": 2, "stdout": "", "stderr":
+                                 "Refused: this would send private data to Google.\nReal chat ... more lines"})()
+
+    out = run(tmp_path, env(JARVIS_COMPARE_MODELS="gemini:gemini-3.8-flash"), runner=fake)
+    assert "did not run (exit 2): Refused: this would send private data to Google." in out

@@ -62,8 +62,8 @@ def _rate(rate: Any) -> str:
 
 # The only set-up messages of the test that are passed on to the log. They
 # are the program's own words about models and files, never chat.
-SETUP_MESSAGES = ("Could not set up the model", "No test file", "Real chat and private documents",
-                  "The test file names no business", "The test file is written for the business")
+SETUP_MESSAGES = ("Could not set up the model", "No test file", "The test file ",
+                  "Refused: this would send private data to Google", "These ids are not in the test file")
 CHILD_ENV = ("PATH", "HOME", "LANG", "PYTHONPATH", "PYTHONUNBUFFERED", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
              "JARVIS_GEMINI_PAID_KEY", "SSL_CERT_FILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
              "REQUESTS_CA_BUNDLE")
