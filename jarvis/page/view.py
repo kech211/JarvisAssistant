@@ -63,6 +63,7 @@ class _Line:
     due_today: bool = False
     pushed: bool = False
     silent_days: int = 0
+    routine: bool = False  # made from the business's list of routine duties
 
 
 def pushed_on(history: list[dict[str, Any]], business: Business) -> date | None:
@@ -186,7 +187,8 @@ def _summary(business: Business, history: list[dict], lines: list[_Line], day: d
                 hits += 1
         return hits
     return text.format(new=count("new_task"), done=count("done_task"),
-                       late=sum(1 for x in lines if x.late_days), silent=sum(1 for x in lines if x.silent_days),
+                       late=sum(1 for x in lines if x.late_days and not x.routine),
+                       silent=sum(1 for x in lines if x.silent_days and not x.routine),
                        open=len(lines))
 
 
@@ -222,6 +224,9 @@ def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *,
         bs = store.for_business(business.key)
         today = now.astimezone(business.tz).date()
         mine = [_line(business, t, now, config) for t in bs.tasks()]
+        routine_ids = bs.routine_task_ids()
+        for x in mine:
+            x.routine = x.task.id in routine_ids
         still_open = [x for x in mine if x.task.status == "open"]
         open_lines += still_open
         maybe_lines += [x for x in mine if x.task.status == "maybe"]
@@ -266,9 +271,13 @@ def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *,
         today_rows += [_pad([]), _text_row(SECTION, w["sec_notes"])] + _note_rows(fresh[:5], w)
 
     shown: set[tuple[str, str]] = set()
+    # Routine duties get their own section, so daily duties never bury real
+    # tasks. One exception: a routine duty the owner pushed shows under
+    # "pushed" (he asked for it there) and is then not repeated.
     sections: list[tuple[str, Callable[[_Line], Any]]] = [
-        ("sec_late", lambda x: x.late_days), ("sec_due", lambda x: x.due_today),
-        ("sec_push", lambda x: x.pushed), ("sec_silent", lambda x: x.silent_days)]
+        ("sec_late", lambda x: x.late_days and not x.routine), ("sec_due", lambda x: x.due_today and not x.routine),
+        ("sec_push", lambda x: x.pushed), ("sec_silent", lambda x: x.silent_days and not x.routine),
+        ("sec_routine", lambda x: x.routine)]
     any_section = False
     for title, belongs in sections:
         chosen = sorted((x for x in open_lines if belongs(x) and (x.business.key, x.task.id) not in shown),
@@ -286,9 +295,10 @@ def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *,
         today_rows += [_pad([]), _text_row(SECTION, w["sec_maybe"]), _header(w, *MAYBE_HEADER)]
         today_rows += [_maybe_row(x, w, draw_id) for x in sorted(maybe_lines, key=_order)]
 
-    # --- tab 2: every open task, not repeating what tab 1 lets the owner edit ---
+    # --- tab 2: every open task, routine duties after the others, not repeating what tab 1 lets the owner edit ---
     all_rows = [_header(w, *ACTIVE_HEADER)]
-    all_rows += [_active_row(x, w, draw_id) for x in sorted(open_lines, key=_order)] or [_text_row(NOTE, "", w["none"])]
+    all_rows += [_active_row(x, w, draw_id)  # routine duties last
+                 for x in sorted(open_lines, key=lambda x: (x.routine, _order(x)))] or [_text_row(NOTE, "", w["none"])]
 
     # --- tab 3: closed lately, so wrong closings can be undone ---
     done_rows = [_header(w, *DONE_HEADER)]

@@ -11,14 +11,48 @@ message.
 
 | Tab | What is on it |
 |---|---|
-| Hari ini (Today) | Jarvis status, a short summary per business, page problems of the last day, then open tasks that are late, due today, pushed today or silent, then "maybe a task?" |
-| Semua tugas (All tasks) | Every open task |
+| Hari ini (Today) | Jarvis status, a short summary per business, page problems of the last day, then open tasks that are late, due today, pushed today or silent, then routine duties ("🔁 Rutin"), then "maybe a task?" |
+| Semua tugas (All tasks) | Every open task, routine duties last |
 | Selesai (Done) | Tasks closed in the last 7 days, with a "reopen" box |
 | Catatan Jarvis (Jarvis notes) | Everything Jarvis could not do in the last 14 days |
 
 The blue cells are the owner's: **done**, **push today**, **PIC** (owner of
 the task), **deadline**, **task or not** for a "maybe", and **reopen**.
 Everything else is drawn by Jarvis and is redrawn if changed.
+
+## Routine duties
+
+A business can have a list of routine duties in `routines.json` in its
+folder (see DESIGN.md). Every sync round the page asks
+`jarvis.routines.ensure_routines` to make today's duties, for each business,
+after the owner's edits are saved and before the page is drawn. So a duty is
+on the page on its day even when nobody chats. This is fixed code. It calls
+no model and sends nothing to WhatsApp. A problem with one business is
+logged and does not stop the page or the other businesses.
+
+A routine duty is an ordinary open task. The page only shows it in a
+different place:
+
+- On the first tab, open routine duties have their own section "🔁 Rutin",
+  after late, due today, pushed and silent, and before "maybe a task?".
+  They are left out of late, due today and silent, so daily duties never
+  bury real tasks. The "Keterangan" column still says "hari ini" or
+  "telat 2 hari".
+- A routine duty the owner pushed shows under "pushed today" only, not
+  twice.
+- "Nothing urgent today" shows only when no section shows at all. A page
+  with only routine duties does not say it.
+- On "Semua tugas" routine duties come after the other open tasks.
+- The rows are the same blue rows as any task. Done, push, PIC and deadline
+  work the same way, with the same history. A closed duty is on "Selesai"
+  and can be reopened.
+- In the summary line a routine duty counts as "still open", but not as
+  late or silent.
+
+A duty that was still open when its next turn came is cancelled and noted
+as "rutin terlewat" on "Catatan Jarvis". A `routines.json` that cannot be
+read is noted as "daftar rutin tidak terbaca". A business without the file
+gets the same page as before.
 
 Words are in `jarvis/page/config.py` (`WORDS`), Indonesian by default. The
 numbers (silent after 3 days and so on) are in `PageConfig` and can be set

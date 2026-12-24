@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+from jarvis import routines
 from jarvis.context import Registry
 from jarvis.page.config import PageConfig, words
 from jarvis.page.edits import apply_edits, expire_pushes
@@ -40,6 +41,7 @@ class SyncReport:
     wrote: bool = False
     attempts: int = 0
     error: str | None = None  # set when the sheet could not be read or written
+    routine_problems: list[str] = field(default_factory=list)  # businesses whose routine duties could not be made
 
 
 def _new_id() -> str:
@@ -71,6 +73,19 @@ def page_matches(page: list[Tab], seen: Grid) -> bool:
                for n, tab in enumerate(page))
 
 
+def make_routines(registry: Registry, store: Store, now: datetime) -> list[str]:
+    """Today's routine duties become ordinary tasks, for every business.
+    Fixed code: no model call, nothing sent. A problem with one business is
+    returned as a line of text and never stops the others or the page."""
+    problems = []
+    for business in registry.all():
+        try:
+            routines.ensure_routines(store.for_business(business.key), business, now)
+        except Exception as problem:
+            problems.append(f"{business.key}: {problem!r}")
+    return problems
+
+
 def sync_once(registry: Registry, store: Store, sheet: Sheet, now: datetime, config: PageConfig | None = None, *,
               connection: Connection | None = None, new_id: Callable[[], str] = _new_id) -> SyncReport:
     config = config or PageConfig()
@@ -91,6 +106,9 @@ def sync_once(registry: Registry, store: Store, sheet: Sheet, now: datetime, con
             if outcome.busy:
                 report.error = "the task store was busy; edits stay on the page for the next round"
                 return report
+            # After the edits, so a duty ticked "done" on the page is closed
+            # before today's duties are made. Safe to repeat: made once a day.
+            report.routine_problems = make_routines(registry, store, now)
             if config.push_lasts_until_midnight:
                 expire_pushes(registry, store, now)
             page = draw(registry, store, now, config, draw_id=new_id(), connection=connection)
@@ -120,6 +138,8 @@ def run_forever(registry: Registry, store: Store, sheet: Sheet, config: PageConf
         try:
             report = sync_once(registry, store, sheet, datetime.now(timezone.utc), config,
                                connection=connection() if connection else None)
+            for line in report.routine_problems:
+                log(f"page sync: routine duties not made for {line}")
             if report.error or report.applied or report.conflicts or report.rejected:
                 log(f"page sync: {len(report.applied)} saved, {len(report.conflicts)} clashes, "
                     f"{len(report.rejected)} refused" + (f", sheet problem: {report.error}" if report.error else ""))

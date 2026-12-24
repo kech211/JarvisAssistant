@@ -11,13 +11,14 @@ Nothing here sends anything to WhatsApp; replies only land in `outbox`.
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from jarvis import actions, reply_policy, router
 from jarvis.context import Registry
 from jarvis.knowledge import Knowledge
+from jarvis.routines import ensure_routines
 from jarvis.settings import Settings, load_settings
 from jarvis.specialists import assistant as _assistant  # noqa: F401  (each import registers a specialist)
 from jarvis.specialists import researcher as _researcher  # noqa: F401
@@ -33,6 +34,16 @@ log = logging.getLogger("jarvis")
 # Notes that describe the business's files, not one message: written once per distinct text.
 # ("search_limit_reached" has the date in its text, so it is written once per day.)
 ONCE_PER_DETAIL = ("knowledge_too_large", "knowledge_unreadable", "search_limit_reached")
+
+
+# A message whose own time is further than this from the real clock (a backlog
+# delivered late, a phone with a wrong date) makes no routine tasks.
+ROUTINES_CLOCK_SLACK = timedelta(hours=6)
+
+
+def _wall_clock() -> datetime:
+    """The real time now. Its own function so that tests can set it."""
+    return datetime.now(timezone.utc)
 
 
 class BudgetExceeded(ModelError):
@@ -144,6 +155,17 @@ class Jarvis:
         meter = _Meter(self.model, bs, msg.message_id, int(caps["max_model_calls_per_message"]), at,
                        self.settings.models)
         searches = _SearchMeter(self.searcher, bs, msg.message_id, int(caps["max_search_calls_per_message"]), at)
+        try:
+            # Today's routine duties become ordinary open tasks first (fixed
+            # code, no model call), so the Assistant sees them when someone
+            # says one is done. A fault here must never cost the message.
+            # Only for a message that is from about now: one delivered days
+            # late would make duties for past days and call them missed. (The
+            # owner's page makes them on the real clock anyway.)
+            if abs(_wall_clock() - msg.sent_at) <= ROUTINES_CLOCK_SLACK:
+                ensure_routines(bs, found.business, msg.sent_at)
+        except Exception:
+            log.exception("could not make the routine tasks for %s", found.business.key)
         mentioned = False
         notes: list[dict[str, str]] = []  # what a specialist leaves for the owner's page; kept even when the turn fails
         try:

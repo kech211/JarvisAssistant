@@ -1,0 +1,7 @@
+{"routines": [
+  {"key": "tutup-kasir", "name": "Tutup kasir dan cocokkan uang laci", "owner": "Wulan",
+   "notes": ["Hitung uang laci, cocokkan dengan catatan penjualan hari itu"],
+   "when": {"weekdays": ["mon", "thu", "sat"]}},
+  {"key": "cek-stok", "name": "Cek stok gudang dan catat yang hampir habis", "owner": "Dimas",
+   "when": {"month_days": [10, 20, "last"]}}
+]}
