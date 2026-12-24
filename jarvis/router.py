@@ -13,20 +13,14 @@ from jarvis import prompt_parts
 from jarvis.specialists import base
 
 
-def schema(specialists: list[str], allow_quiet: bool = True, documents: list[str] | None = None) -> dict:
-    """`documents`: the file names the router may pick for the document
-    specialist. Only given for someone who spoke to Jarvis."""
-    shape = {
+def schema(specialists: list[str], allow_quiet: bool = True) -> dict:
+    return {
         "type": "object",
         "properties": {"route": {"type": "string", "enum": [*(["quiet"] if allow_quiet else []), *specialists]},
                        "reason": {"type": "string"}},
         "required": ["route", "reason"],
         "additionalProperties": False,
     }
-    if documents:
-        shape["properties"]["documents"] = {"type": "array", "items": {"type": "string", "enum": list(documents)}}
-        shape["required"].append("documents")
-    return shape
 
 
 def choose(turn: base.Turn, specialists: list[str], allow_quiet: bool = True) -> str:
@@ -34,20 +28,13 @@ def choose(turn: base.Turn, specialists: list[str], allow_quiet: bool = True) ->
     Someone who spoke to Jarvis is waiting, so then quiet is not allowed."""
     routes = "\n".join(f"- {name}: {base.get(name).route_description}" for name in specialists)
     # Two prompt files: the one for someone who is waiting never offers "quiet".
-    # Only the prompt for someone who is waiting offers the documents (read once, for names and descriptions).
-    found = [] if allow_quiet else prompt_parts.catalogue(turn.knowledge)
-    names = [name for name, _ in found]
     system = prompt_parts.system_prompt(turn.root, "router" if allow_quiet else "router_mentioned", turn.business,
-                                        turn.knowledge, turn.settings, routes=routes,
-                                        catalogue=prompt_parts.catalogue_text(found))
+                                        turn.knowledge, turn.settings, routes=routes)
     user = prompt_parts.user_prompt(turn.business, turn.store, turn.trigger, turn.mentioned, turn.settings,
                                     brief=True)
-    turn.documents = None  # unless the router picks below, the document specialist reads everything
     answer = turn.model.complete(role="router", system=system, user=user,
-                                 schema=schema(specialists, allow_quiet, names))
+                                 schema=schema(specialists, allow_quiet))
     route = answer.data.get("route") if isinstance(answer.data, dict) else None
-    if route == "sop_expert" and names and isinstance(answer.data.get("documents"), list):
-        turn.documents = answer.data["documents"]  # checked by prompt_parts.question_documents, not here
     if route in specialists or (route == "quiet" and allow_quiet):
         return route
     # Anything else is treated as "hand over": better one extra look by a

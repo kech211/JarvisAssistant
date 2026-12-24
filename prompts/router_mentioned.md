@@ -28,7 +28,4 @@ A few examples (invented people from another company, a small print shop):
 - "@{{jarvis_name}} tugasku tinggal apa?" → the task-list specialist
 - "@{{jarvis_name}} cariin di internet harga deterjen buat laundry" (another business of the owner) → the task-list specialist
 
-The company's documents (file name: what it holds):
-{{catalogue}}
-
-Return JSON: `route` is a specialist name from the list above, and `reason` is a few words. `documents`: only when you pick the company-documents specialist, the one or two file names above that hold the answer ("barang yg segelnya lepas masih bisa ditukar?" → the file about rules). Leave it empty when you are not sure which, when more than two are needed, and for any other specialist; then all of them are read.
+Return JSON: `route` is a specialist name from the list above, and `reason` is a few words.

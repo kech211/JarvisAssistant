@@ -58,7 +58,7 @@ def test_a_research_case_gets_its_web_results_and_a_sop_case_its_documents(case_
                               "knowledge_gap": "two minimums"}])
     result = adapter.play_case(sop, client, EXAMPLE)
     assert result.route == "sop_expert" and grader.grade(sop, result).passed
-    system = client.calls[1]["user"]  # the documents lead the SOP expert's user message
+    system = client.calls[1]["system"]
     assert "Rp 300.000 or more" in system and "Rp 500.000 or more" in system  # both documents are in the prompt
 
 

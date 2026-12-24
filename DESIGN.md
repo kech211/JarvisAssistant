@@ -374,12 +374,8 @@ the model's minimum cacheable size is silently not cached: the sign is
 
 Measured on the live group (24 Dec 2026): Indonesian chat and these prompts come to about 2 characters per token, so the Assistant's prompt is about 9,000 tokens and one uncached call costs about 2 cents. Writing the cache costs a quarter more than plain input and pays when more than about 1 call in 5 comes within five minutes of the previous one. The first live day showed 5 of 9 Assistant calls reading the cache (chat comes in clusters), so the cache stays on (`"5m"`, the default). An estimate from the test cases had said 1 in 11; it was wrong, and the cache was off for a few hours on that basis. Check the cost table before changing this again.
 
-SOP questions. Loading every knowledge document made one SOP answer about
-9,000 tokens and about 6.7 cents. Now the router picks the one or two
-documents a question needs (see "Router output"), and the SOP expert loads
-the people document plus those; when the pick is unclear it loads all, as
-before. The saving is not measured yet: check `python -m jarvis.costs`
-after some real SOP questions.
+Tried on 24 Dec 2026 and not kept: letting the router pick one or two documents for a rule question. In the test it picked a single document 21 times out of 22 and four answers lost a needed detail.
+If retried: require descriptions ('About:' lines) in each document and score it before shipping.
 
 ## The model contract
 
@@ -590,16 +586,6 @@ rules, how-to, prices and stock go to `sop_expert` (even if the answer may be
 `researcher`; tasks, lists, small talk and anything about another business go
 to `assistant`.
 
-Document picks. The router for someone who spoke to Jarvis
-(`router_mentioned.md`) also gets a catalogue: one line per knowledge
-document (file name, then its first heading plus its "About:" line or else
-the first line after the heading, cut to 160 characters; the people
-document is not listed). Its output has one more field, `documents`: file
-names from the catalogue (an enum) that hold the answer, empty when unsure
-or when the route is not `sop_expert`. The picks travel on `Turn.documents`.
-The router for a message that was not addressed to Jarvis (`router.md`) has
-no catalogue and no such field.
-
 ### Specialist output (same shape for every specialist)
 ```json
 {
@@ -641,13 +627,10 @@ Of the knowledge documents it gets only the people document(s): files in
 the SOP expert's.
 
 ### Which prompt gets which documents
-One table decides what a system prompt holds: `DOCUMENTS_FOR` in
-`jarvis/prompt_parts.py` (`sop_expert` and `assistant`: people only). The
-SOP expert's other documents go into its user message, see below. A prompt
-that is not in the table, or whose file has no `{{knowledge}}`, gets none
-and none are loaded: the Researcher and the router for an unaddressed
-message never read the knowledge folder (the other router reads it once,
-for the catalogue). Files are
+One table decides it: `DOCUMENTS_FOR` in `jarvis/prompt_parts.py`
+(`sop_expert`: all, `assistant`: people only). A prompt that is not in the
+table, or whose file has no `{{knowledge}}`, gets none and none are loaded:
+the router and the Researcher never read the knowledge folder. Files are
 read with undecodable bytes replaced; a file that cannot be read is skipped
 with one `attention` row `knowledge_unreadable`, never an exception.
 
@@ -655,27 +638,11 @@ with one `attention` row `knowledge_unreadable`, never an exception.
 Answers "how do we do this / are we allowed / what is the rule / who
 approves" from the business's knowledge documents and nothing else.
 
-- System prompt: persona, people and the people document(s). It is the same
-  for every question, so its cache keeps working.
-- User part: first a block "Company documents for this question", then a
-  line "Documents not loaded for this question: ..." (names, or "(none)"),
-  then the same as the Assistant's.
-- Which documents are in that block is decided by code
-  (`prompt_parts.question_documents`): the router's picks when there are 1
-  or 2 of them and each is a real document name other than the people
-  document; in every other case (no picks, 3 or more, an unknown name, a
-  router answer without the field, any other way of reaching the SOP
-  expert) ALL documents, in name order. A wrong or missing answer costs
-  more than the tokens.
-- The prompt teaches: when the answer may be in a document that was not
-  loaded, say what is known, say that the detail is not in what was read,
-  and do not guess. A `knowledge_gap` row written while documents were left
-  out ends with "(only these documents were loaded: ...)".
-- `max_knowledge_chars` (60000) caps the documents, people document first:
-  they are added whole, in
+- System prompt: persona, people, and ALL `*.md` files of the business's
+  `knowledge/` folder in name order. User part: the same as the Assistant's.
+- `max_knowledge_chars` (60000) caps the documents: they are added whole, in
   order, until the next one would pass the cap; that one and all after it
-  are left out. The documents in the user message do not count against
-  `max_user_prompt_chars`; the chat part keeps that cap for itself. The prompt then names them ("not shown: 04-rules.md"; never
+  are left out. The prompt then names them ("not shown: 04-rules.md"; never
   "(no documents yet)" in that situation), and one `attention` row
   `knowledge_too_large` names them too (once, not on every message).
 - The prompt teaches: answer only from what is written; say the rule in plain

@@ -47,77 +47,17 @@ def _people_documents(file_name: str) -> bool:
     return "people" in file_name.lower()
 
 
-# Which knowledge documents each SYSTEM prompt gets. THE one place that decides it.
-# The Assistant only needs to know who is who (rules and prices are the SOP
-# expert's job), so it gets the people document(s). The SOP expert's system
-# prompt holds the people document(s) too, and stays the same from call to
-# call; its other documents go at the start of its user message, see
-# question_documents(). A prompt that is not listed here gets no documents,
-# and none are loaded for it.
-DOCUMENTS_FOR = {"sop_expert": _people_documents, "assistant": _people_documents}
-CATALOGUE_LINE_CHARS = 160
-MAX_PICKS = 2  # the router may name this many documents; more means "read everything"
-
-
-def catalogue(knowledge: Knowledge) -> list[tuple[str, str]]:
-    """(file name, one-line description) of every document the router may
-    pick: all but the people document(s), which are always loaded. The
-    description comes from the document itself: its first heading plus its
-    "About:" line, or else the first non-empty line after the heading."""
-    found = []
-    for name, text in knowledge.documents(lambda n: not _people_documents(n)):
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
-        at = next((n for n, line in enumerate(lines) if line.startswith("#")), None)
-        heading = lines[at].lstrip("#").strip() if at is not None else ""
-        about = next((line[6:].strip() for line in lines if line.lower().startswith("about:")), None)
-        if about is None:
-            about = next(iter(lines[at + 1 if at is not None else 0:]), "").lstrip("#").strip()
-        found.append((name, ". ".join(x for x in (heading, about) if x)[:CATALOGUE_LINE_CHARS]))
-    return found
-
-
-def catalogue_text(found: list[tuple[str, str]]) -> str:
-    return "\n".join(f"- {name}: {about}" for name, about in found) or "(none)"
-
-
-def question_documents(knowledge: Knowledge, picks: list[str] | None, max_chars: int,
-                       ) -> tuple[list[tuple[str, str]], list[str], list[str]]:
-    """The documents for the start of the SOP expert's user message: (shown,
-    names not loaded for this question, names left out for size). `picks`
-    are the router's file names. They are followed only when there are 1 to
-    MAX_PICKS of them and each is a real document; in every other case all
-    documents are shown, because a missing answer costs more than the
-    tokens. The people document(s) are in the system prompt and count
-    against `max_chars` first."""
-    people, _ = documents_shown(knowledge, max_chars, "sop_expert")
-    others = knowledge.documents(lambda n: not _people_documents(n))
-    names = [name for name, _ in others]
-    # Strings and known names first: a pick that cannot be hashed must not reach set().
-    follow = (isinstance(picks, list) and all(isinstance(p, str) and p in names for p in picks)
-              and 1 <= len(set(picks)) <= MAX_PICKS)
-    used = sum(len(text) for _, text in people)
-    shown: list[tuple[str, str]] = []
-    too_large: list[str] = []
-    for name, text in others:
-        if follow and name not in picks:
-            continue
-        if too_large or used + len(text) > max_chars:
-            too_large.append(name)
-        else:
-            shown.append((name, text))
-            used += len(text)
-    return shown, ([n for n in names if n not in picks] if follow else []), too_large
-
-
-def question_documents_text(shown: list[tuple[str, str]], not_loaded: list[str], too_large: list[str]) -> str:
-    return ("Company documents for this question (the people document is in your instructions):\n\n"
-            + documents_text(shown, too_large)
-            + "\n\nDocuments not loaded for this question: " + (", ".join(not_loaded) or "(none)"))
+# Which knowledge documents each prompt gets. THE one place that decides it.
+# The SOP expert answers from the documents, so it gets all of them. The
+# Assistant only needs to know who is who (rules and prices are the SOP
+# expert's job), so it gets the people document(s). A prompt that is not
+# listed here gets no documents, and none are loaded for it.
+DOCUMENTS_FOR = {"sop_expert": _all_documents, "assistant": _people_documents}
 
 
 def documents_shown(knowledge: Knowledge, max_chars: int, prompt: str = "sop_expert",
                     ) -> tuple[list[tuple[str, str]], list[str]]:
-    """The knowledge documents that go into the system prompt named `prompt`, in
+    """The knowledge documents that go into the prompt named `prompt`, in
     name order, and the names of those left out for size. Documents are
     added whole until the next one would pass `max_chars`; from there on
     they are left out (never cut in the middle: half a rule is worse than
@@ -158,7 +98,7 @@ def _part(root: Path, name: str) -> str:
 
 
 def system_prompt(root: Path, prompt: str, business: Business, knowledge: Knowledge,
-                  settings: Settings | None = None, routes: str = "", catalogue: str = "") -> str:
+                  settings: Settings | None = None, routes: str = "") -> str:
     """`prompt` is the file name in prompts/ without ".md". Only what the
     file asks for with a {{placeholder}} is loaded."""
     template = (Path(root) / "prompts" / f"{prompt}.md").read_text(encoding="utf-8")
@@ -170,7 +110,6 @@ def system_prompt(root: Path, prompt: str, business: Business, knowledge: Knowle
         "knowledge": lambda: documents_text(
             *documents_shown(knowledge, (settings or Settings()).caps["max_knowledge_chars"], prompt)),
         "routes": lambda: routes,
-        "catalogue": lambda: catalogue,
         # Texts shared by every specialist, so they all save tasks the same way.
         "task_actions": lambda: _part(root, "task_actions"),
         "shared_rules": lambda: _part(root, "shared_rules"),

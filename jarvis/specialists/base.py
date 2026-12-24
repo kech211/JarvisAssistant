@@ -40,9 +40,6 @@ class Turn:
     # specialist works. They live on the turn, not in the specialist's
     # answer, so the pipeline still has them when the turn fails later.
     notes: list[dict[str, str]] = field(default_factory=list)
-    # File names of the knowledge documents the router picked for this
-    # question. None: no picks, so the SOP expert reads all of them.
-    documents: list[str] | None = None
 
 
 class Specialist(Protocol):
@@ -130,16 +127,14 @@ def schema_with(**extra: dict[str, Any]) -> dict[str, Any]:
             "required": [*SPECIALIST_SCHEMA["required"], *extra]}
 
 
-def note_knowledge_problems(turn: Turn, prompt: str, also_left_out: tuple[str, ...] | list[str] = ()) -> None:
+def note_knowledge_problems(turn: Turn, prompt: str) -> None:
     """Notes for the owner's page when a knowledge document did not fit in
-    the prompt named `prompt` (`also_left_out`: those that did not fit in
-    its user message), or could not be read. Call it after the
+    the prompt named `prompt`, or could not be read. Call it after the
     prompt was built. The pipeline writes each distinct note once per
     business, not once per message."""
     from jarvis import prompt_parts  # late: prompt_parts does not need to load for the registry
 
     _, left_out = prompt_parts.documents_shown(turn.knowledge, turn.settings.caps["max_knowledge_chars"], prompt)
-    left_out = [*left_out, *also_left_out]
     if left_out:
         turn.notes.append({"kind": "knowledge_too_large", "detail":
                            "these knowledge documents did not fit in the prompt and were left out: " + ", ".join(left_out)})
