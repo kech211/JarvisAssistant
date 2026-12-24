@@ -393,3 +393,12 @@ def test_the_code_words_work_for_a_person_who_only_has_a_simulator_id(lab, root)
     l.hear("A3", "halo lab Bayu @Jarvis", sender="5550003@lid")
     l.run(20)
     assert ids(root)["Bayu"] == ["5550003@lid"] and who(l, "5550003@lid") == "Bayu"
+
+
+def test_the_start_up_step_says_nothing_untrue(root, capsys):
+    sim_roster(root)
+    waha = GroupWaha(EVERYONE)
+    learn.label_unnamed(root, None, [GROUP], waha, [])
+    assert capsys.readouterr().out == "" and waha.asked == []
+    learn.label_unnamed(root, None, [GROUP], waha, ["Ana", "Bayuu"])
+    assert "1 name(s) this business does not know" in capsys.readouterr().out and waha.asked == []

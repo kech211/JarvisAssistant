@@ -184,12 +184,19 @@ def label_unnamed(root: Path, businesses_dir: Any, groups: Iterable[str], waha: 
     from jarvis.context import Registry
 
     names = [str(n) for n in names if str(n).strip()]
+    if not names:
+        return  # nobody was asked for
     try:
         for group in groups:
             found = Registry.load(Path(root), businesses_dir).resolve(group, "")
             if found is None:
                 continue
             wanted = {n.strip().lower() for n in names}
+            roster = {m.name.lower() for m in found.business.members}
+            if wanted - roster:
+                print(f"JARVIS_SETUP_NAMES has {len(wanted - roster)} name(s) this business does not know:"
+                      " nobody is labelled.", flush=True)
+                continue
             if not any(not real_ids(m.ids) and m.name.lower() in wanted for m in found.business.members):
                 # Everybody asked for has a WhatsApp id: nothing to ask WAHA.
                 print("Everybody named in JARVIS_SETUP_NAMES has a WhatsApp id: nobody is left to label.", flush=True)
