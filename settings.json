@@ -42,9 +42,6 @@
     "max_search_result_chars": 300,
     "sqlite_busy_timeout_ms": 5000
   },
-  "cache_ttl": {
-    "assistant": "off"
-  },
   "prices": {
     "web_search_per_use": 0.01,
     "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125},
