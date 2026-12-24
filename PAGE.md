@@ -125,8 +125,24 @@ business's documents within about a minute. No commit and no restart.
 - **The owner's text is the original.** Unlike the task tabs, this tab is
   never redrawn, cleared or written over. Jarvis makes it once, when it does
   not exist (title, three lines of how-to, the header row, one example row,
-  empty rows up to 200). After that it only sets the status cell in column C
-  of a row, and only when that cell does not already say the right thing.
+  empty rows up to 200), or fills it when it exists without a single filled
+  cell. The call used for that cannot write over a filled tab. After that
+  Jarvis only sets status cells in column C, all of a round in one request,
+  and only where a cell does not already say the right thing.
+- The tab is found under either language's name, so changing the page
+  language never makes a second box.
+- The cells of the tab Jarvis makes are plain text, and the tab is read as
+  it is shown, so "08123" or "Rp50.000" arrive as typed. In a tab or in rows
+  the owner made himself, a cell Google treats as a number arrives the way
+  Google shows it ("8123"): format such cells as plain text.
+- Before sending statuses Jarvis looks at the tab once more and sends none
+  if anything moved. A row or column inserted in the second between that
+  look and the request can still get a status in the wrong cell; the next
+  round corrects the statuses.
+- Requests to Google per round (every 30 seconds): 2 reads for the task
+  tabs and 2 for the box when nothing changed; a round with edits and new
+  statuses stays under about 17 reads and 3 writes. Google allows 60 of
+  each per minute.
 - Rows are the ones below the header row ("Topik" in column A, looked for in
   the first 10 rows, so the lines above it may be deleted). With no header
   row Jarvis reads nothing, writes nothing and keeps what it knew.

@@ -20,17 +20,23 @@ class PretendGoogle:
         self.tabs = dict(tabs or {})  # title -> sheetId
         self.values = values or {}
         self.calls = []
+        self.unlisted = set()  # tabs that exist but that the tab list (wrongly) leaves out
 
     def __call__(self, method, url, body):
         self.calls.append((method, unquote(url), body))
+        if method == "GET" and "/values/" in url:
+            tab = unquote(url).split("/values/")[1].split("?")[0].split("!")[0].strip("'")
+            return {"values": self.values[tab]} if tab in self.values else {}
         if method == "GET" and "values:batchGet" in url:
             return {"valueRanges": [{"values": self.values[t]} if t in self.values else {} for t in self.tabs]}
         if method == "GET":
             return {"sheets": [{"properties": {"sheetId": i, "title": t}} for t, i in self.tabs.items()]}
-        if method == "POST" and all("addSheet" in r for r in body["requests"]):
+        if method == "POST" and "requests" in body and all("addSheet" in r for r in body["requests"]):
             replies = []
             for r in body["requests"]:
                 title = r["addSheet"]["properties"]["title"]
+                if title in self.tabs or title in self.unlisted:
+                    raise SheetError(f'Google Sheets said 400: A sheet with the name "{title}" already exists.')
                 self.tabs[title] = 100 + len(self.tabs)
                 replies.append({"addSheet": {"properties": {"title": title, "sheetId": self.tabs[title]}}})
             return {"replies": replies}
@@ -49,8 +55,13 @@ def test_read_gives_text_and_ticks_padded_to_full_width():
     assert "valueRenderOption=UNFORMATTED_VALUE" in url and "dateTimeRenderOption=FORMATTED_STRING" in url
 
 
-def test_read_of_an_empty_spreadsheet():
-    assert GoogleSheet("sheet-id", PretendGoogle()).read() == {}
+def test_an_answer_without_tabs_is_a_problem_not_an_empty_sheet():
+    """A spreadsheet always has a tab. Believing "none" would make every tab look missing."""
+    for answer in ({}, {"sheets": []}):
+        sheet = GoogleSheet("sheet-id", lambda method, url, body: answer)
+        for call in (sheet.read, lambda: sheet.read_as_typed(["Pengetahuan"]), lambda: sheet.write([])):
+            with pytest.raises(SheetError):
+                call()
 
 
 def test_write_adds_missing_tabs_then_sends_everything_in_one_request(world):
@@ -122,22 +133,75 @@ def test_the_key_can_be_pasted_into_the_environment(monkeypatch):
 
 
 def test_the_sheet_can_be_named_by_its_web_address():
-    google = PretendGoogle()
+    google = PretendGoogle({"Sheet1": 0})
     GoogleSheet("https://docs.google.com/spreadsheets/d/abc123_-x/edit?usp=sharing", google).read()
     assert "/spreadsheets/abc123_-x?" in google.calls[0][1]
 
 
-def test_the_knowledge_box_tab_keeps_its_first_column_visible_and_other_tabs_are_not_in_the_request():
+def _box_tab():
     from jarvis.page.box import template
     from jarvis.page.config import WORDS
+    return template(WORDS["id"])
+
+
+def _requests(google):
+    return [r for _, _, body in google.calls if body for r in body.get("requests", [])]
+
+
+def test_creating_the_box_tab_fills_only_the_tab_google_just_added():
     google = PretendGoogle(tabs={"Hari ini": 1, "Semua tugas": 2})
-    GoogleSheet("sheet-1", google).write([template(WORDS["id"])])
-    requests = [r for _, _, body in google.calls if body for r in body["requests"]]
-    assert not any("hiddenByUser" in json.dumps(r) for r in requests)
+    assert GoogleSheet("sheet-1", google).create_tab(_box_tab()) is True
+    requests = _requests(google)
+    assert not any("hiddenByUser" in json.dumps(r) for r in requests)  # column A is the topic, not a tag
     ids = {r[kind]["range"]["sheetId"] for r in requests for kind in r if "range" in r[kind]}
-    assert len(ids) == 1 and not ids & {1, 2}  # only the new tab is written
+    assert ids == {google.tabs["Pengetahuan"]} and not ids & {1, 2}
     widths = [r for r in requests if "pixelSize" in json.dumps(r)]
     assert [r["updateDimensionProperties"]["range"]["startIndex"] for r in widths] == [0, 1, 2, 3]
+    cells = next(r for r in requests if "updateCells" in r)["updateCells"]["rows"]
+    typed = cells[20]["values"]  # an empty row for the owner: plain text, so "08123" stays as typed
+    assert [c["userEnteredFormat"]["numberFormat"]["type"] for c in (typed[0], typed[1], typed[3])] == ["TEXT"] * 3
+
+
+def test_a_tab_that_exists_with_text_is_never_filled_whatever_the_tab_list_said():
+    # The list says the tab is there, and it has text: hands off.
+    google = PretendGoogle(tabs={"Pengetahuan": 2}, values={"Pengetahuan": [["", ""], ["", "", "", "", "", "", "", "", "", "x"]]})
+    assert GoogleSheet("sheet-1", google).create_tab(_box_tab()) is False
+    assert not [c for c in google.calls if c[0] != "GET"]
+    assert "/values/'Pengetahuan'?" in google.calls[-1][1]  # every column was looked at, not only A:I
+    # The list (wrongly) leaves the tab out: Google refuses to add it, and nothing else is sent.
+    google = PretendGoogle(tabs={"Hari ini": 1})
+    google.unlisted.add("Pengetahuan")
+    assert GoogleSheet("sheet-1", google).create_tab(_box_tab()) is False
+    assert not any("updateCells" in r for r in _requests(google))
+
+
+def test_a_tab_without_one_filled_cell_is_filled():
+    google = PretendGoogle(tabs={"Pengetahuan": 2}, values={"Pengetahuan": [["", ""], []]})
+    assert GoogleSheet("sheet-1", google).create_tab(_box_tab()) is True
+    assert not any("addSheet" in r for r in _requests(google))
+    assert next(r for r in _requests(google) if "updateCells" in r)["updateCells"]["range"] == {"sheetId": 2}
+
+
+def test_the_box_is_read_as_typed_and_the_task_tabs_as_before():
+    google = PretendGoogle(tabs={"Hari ini": 1, "Pengetahuan": 2}, values={"Pengetahuan": [["Harga", "Rp50.000"], ["a"]]})
+    sheet = GoogleSheet("sheet-1", google)
+    assert sheet.read_as_typed(["Pengetahuan", "Knowledge"]) == {"Pengetahuan": [["Harga", "Rp50.000"], ["a"]]}
+    gets = [url for _, url, _ in google.calls]
+    assert len(gets) == 2 and "valueRenderOption=FORMATTED_VALUE" in gets[1] and "Hari ini" not in gets[1]
+    sheet.read()
+    assert "valueRenderOption=UNFORMATTED_VALUE" in google.calls[-1][1]
+
+
+def test_statuses_of_a_round_go_in_one_request():
+    google = PretendGoogle(tabs={"Pengetahuan": 2})
+    sheet = GoogleSheet("sheet-1", google)
+    sheet.touch_many("Pengetahuan", [(6, 2, "Terbaca ✓"), (9, 2, "")])
+    assert len(google.calls) == 1
+    method, url, body = google.calls[0]
+    assert method == "POST" and url.endswith("/values:batchUpdate") and body == {"valueInputOption": "RAW", "data": [
+        {"range": "'Pengetahuan'!C7", "values": [["Terbaca ✓"]]}, {"range": "'Pengetahuan'!C10", "values": [[""]]}]}
+    sheet.touch_many("Pengetahuan", [])
+    assert len(google.calls) == 1  # nothing to say: no request
 
 
 def test_a_reply_that_leaves_tabs_out_is_a_problem_not_a_missing_tab():

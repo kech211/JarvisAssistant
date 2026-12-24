@@ -57,11 +57,11 @@ def owner_cells(sheet):
 
 def test_the_tab_is_made_once_when_missing(one, world):
     report = one.sync()
-    assert report.created and world.sheet.writes == 1
+    assert report.created and world.sheet.creates == 1 and world.sheet.writes == 0
     rows = world.sheet.grid[TAB]
     assert len(rows) == 200 and HEAD in rows
     report = one.sync()
-    assert not report.created and world.sheet.writes == 1 and world.sheet.touches == 0
+    assert not report.created and world.sheet.creates == 1 and world.sheet.touches == 0
     assert world.alpha.box_notes() == []  # the example row is not knowledge
 
 
@@ -76,18 +76,63 @@ def test_the_indonesian_tab_says_what_the_owner_must_know(one, world):
 
 
 def test_an_existing_tab_is_never_written_whole_however_it_looks(one, world):
-    for odd in ([], [["only one cell"]], [["", ""], ["x", "y"]]):
+    for odd in ([["only one cell"]], [["", ""], ["x", "y"]], [[], ["", "", "", "", "", "far right"]]):
         world.sheet.grid[TAB] = copy.deepcopy(odd)
         report = one.sync()
-        assert world.sheet.writes == 0 and world.sheet.touches == 0
+        assert world.sheet.writes == 0 and world.sheet.creates == 0 and world.sheet.touches == 0
         assert world.sheet.grid[TAB] == odd and "no header row" in report.problem
+
+
+def test_box_code_has_no_whole_page_write():
+    import inspect
+    assert ".write(" not in inspect.getsource(box)
+
+
+def test_a_half_made_tab_without_one_filled_cell_is_filled(one, world):
+    world.sheet.fail_writes = 1  # the tab is added, then the filling fails
+    assert one.sync().problem == "pretend write failure" and world.sheet.grid[TAB] == []
+    assert one.sync().created and HEAD in world.sheet.grid[TAB]
+    world.sheet.grid[TAB] = [["", ""], [""]]  # empty cells only: still nobody's text
+    assert one.sync().created and world.sheet.creates == 2
+
+
+def test_the_fake_sheet_refuses_to_create_over_a_filled_tab(world):
+    world.sheet.grid[TAB] = [["mine"]]
+    with pytest.raises(AssertionError):
+        world.sheet.create_tab(box.template({"tab_box": TAB, **{k: v for k, v in box.WORDS["en"].items() if k != "tab_box"}}))
+    assert world.sheet.grid[TAB] == [["mine"]]
+
+
+def test_a_tab_from_another_language_is_the_box_and_no_second_one_is_made(one, world):
+    world.sheet.grid["Pengetahuan"] = [["Topik", "Yang perlu Jarvis tahu", "Status (diisi Jarvis)", "Bisnis"],
+                                       ["Retur", "Retur paling lama 10 hari"]]
+    report = one.sync()  # the page is in English now
+    assert not report.created and TAB not in world.sheet.grid and world.sheet.creates == 0
+    assert world.alpha.box_notes() == [("Retur", "Retur paling lama 10 hari")]
+    assert world.sheet.grid["Pengetahuan"][1][STATUS_COL] == "Read ✓"
+    world.sheet.grid["Pengetahuan"] = []  # emptied: filled again under its own name, still no second tab
+    assert one.sync().created and TAB not in world.sheet.grid and world.sheet.grid["Pengetahuan"][4] == HEAD
+
+
+def test_statuses_are_not_sent_when_the_tab_moved_since_it_was_read(one, world):
+    one.rows(["Retur", "Retur paling lama 10 hari"], ["Ongkir", "Gratis ongkir dalam kota"])
+    # Right after Jarvis's first look the owner inserts a column before the status column.
+    world.sheet.after_read.append(lambda: [row.insert(2, "") for row in world.sheet.grid[TAB]])
+    before_statuses = None
+
+    def remember():
+        nonlocal before_statuses
+        before_statuses = copy.deepcopy(world.sheet.grid[TAB])
+    world.sheet.after_read.append(remember)
+    report = one.sync()
+    assert report.touched == 0 and world.sheet.touches == 0 and world.sheet.grid[TAB] == before_statuses
 
 
 def test_the_owner_typing_during_a_round_is_not_lost(one, world):
     one.rows(["Retur", "Retur paling lama 10 hari"])
     world.sheet.after_read.append(lambda: world.sheet.grid[TAB].append(["Ongkir", "Gratis ongkir dalam kota", "", ""]))
-    one.sync()
-    assert world.sheet.writes == 0
+    assert one.sync().touched == 0  # the tab moved: statuses wait for the next round
+    assert world.sheet.writes == 0 and world.sheet.touches == 0
     assert owner_cells(world.sheet) == [[HEAD[0], HEAD[1], HEAD[3]], ["Retur", "Retur paling lama 10 hari"],
                                         ["Ongkir", "Gratis ongkir dalam kota", ""]]
     one.sync()
@@ -104,7 +149,7 @@ def test_rows_edits_and_deletes_reach_the_store(one, world):
     assert one.status(1) == "Read ✓" and one.status(3) == "Read ✓" and one.status(2) == ""
 
     report = one.sync()  # nothing changed: nothing saved, nothing touched
-    assert report.saved == {} and report.touched == 0 and world.sheet.touches == 2
+    assert report.saved == {} and report.touched == 0 and world.sheet.touches == 1  # both statuses in one request
 
     world.sheet.grid[TAB][1][1] = "Retur paling lama 14 hari"
     assert one.sync().saved == {"alpha": 2}
@@ -121,9 +166,9 @@ def test_rows_edits_and_deletes_reach_the_store(one, world):
 
 
 def test_numbers_and_ticks_typed_by_the_owner_are_text(one, world):
-    one.rows(["Minimal order", 50000], [2027, True])
+    one.rows(["Minimal order", 50000], [2027, True], ["Nomor gudang", "08123"])
     one.sync()
-    assert world.alpha.box_notes() == [("Minimal order", "50000"), ("2027", "True")]
+    assert world.alpha.box_notes() == [("Minimal order", "50000"), ("2027", "True"), ("Nomor gudang", "08123")]
 
 
 # --- statuses ----------------------------------------------------------------
@@ -198,17 +243,13 @@ def test_a_sheet_problem_is_reported_not_raised(one, world):
     one.rows(["Retur", "Retur paling lama 10 hari"])
 
     def fail(*a):
-        raise SheetError("pretend touch failure")
-    world.sheet.touch = fail
+        raise SheetError("pretend failure")
+    world.sheet.touch_many = fail
     report = one.sync()
-    assert report.problem == "pretend touch failure"
+    assert report.problem == "pretend failure"
     assert world.alpha.box_notes() == [("Retur", "Retur paling lama 10 hari")]  # saved before the status
-    world.sheet.read = fail
-    assert one.sync().problem == "pretend touch failure"
-    del world.sheet.grid[TAB]
-    world.sheet.read = lambda: {}
-    world.sheet.fail_writes = 1
-    assert one.sync().problem == "pretend write failure"
+    world.sheet.read_as_typed = fail
+    assert one.sync().problem == "pretend failure"
 
 
 def test_a_busy_store_is_reported_and_no_status_is_set(one, world, monkeypatch):
@@ -257,7 +298,7 @@ def test_the_round_logs_changes_and_each_problem_once(one, world):
     world.sheet.grid[TAB][7][:2] = ["Retur", "Retur paling lama 10 hari"]
     assert round_() is None and lines[-1] == "knowledge box: 1 rows read for alpha"
     assert round_() is None and len(lines) == 2  # quiet when nothing changed
-    world.sheet.grid[TAB] = []
+    world.sheet.grid[TAB] = [["something else"]]
     problem = round_()
     assert problem and lines[-1].startswith("knowledge box problem: ") and len(lines) == 3
     assert round_(problem) == problem and len(lines) == 3

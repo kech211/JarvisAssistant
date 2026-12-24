@@ -31,6 +31,19 @@ class Sheet(Protocol):
         """Change one cell and nothing else."""
         ...
 
+    def read_as_typed(self, names: list[str]) -> Grid:
+        """Those of the named tabs that exist, every cell as the text shown in it."""
+        ...
+
+    def create_tab(self, tab: Tab) -> bool:
+        """Make and fill a tab that is not there (or is there without one
+        filled cell). Never writes over a filled tab: False when it would."""
+        ...
+
+    def touch_many(self, tab: str, cells: list[tuple[int, int, str]]) -> None:
+        """Change these (row, column, value) cells of one tab in one request."""
+        ...
+
 
 class FakeSheet:
     """A sheet in memory, with handles for tests to play the owner."""
@@ -39,7 +52,8 @@ class FakeSheet:
         self.grid: Grid = {}
         self.reads = 0
         self.writes = 0
-        self.touches = 0
+        self.touches = 0  # requests that set cells (a touch_many counts once)
+        self.creates = 0
         self.fail_writes = 0  # the next N writes raise SheetError
         self.after_read: list[Callable[[], None]] = []  # run once each, after the next reads
 
@@ -60,11 +74,33 @@ class FakeSheet:
 
     def touch(self, tab: str, row: int, col: int, value: str) -> None:
         self.touches += 1
+        self._set(tab, row, col, value)
+
+    def _set(self, tab: str, row: int, col: int, value: str) -> None:
         rows = self.grid[tab]
         while len(rows) <= row:  # like Google: a cell below or right of what is filled can still be set
             rows.append([])
         rows[row] += [""] * (col + 1 - len(rows[row]))
         rows[row][col] = value
+
+    def read_as_typed(self, names: list[str]) -> Grid:
+        return {tab: [[str(v) for v in row] for row in rows] for tab, rows in self.read().items() if tab in names}
+
+    def create_tab(self, tab: Tab) -> bool:
+        if any(v != "" for row in self.grid.get(tab.name, []) for v in row):
+            raise AssertionError(f'create_tab was asked to write over the filled tab "{tab.name}"')
+        if self.fail_writes:
+            self.fail_writes -= 1
+            self.grid.setdefault(tab.name, [])  # like Google: the tab was added, the filling failed
+            raise SheetError("pretend write failure")
+        self.creates += 1
+        self.grid[tab.name] = tab.values()
+        return True
+
+    def touch_many(self, tab: str, cells: list[tuple[int, int, str]]) -> None:
+        self.touches += 1
+        for row, col, value in cells:
+            self._set(tab, row, col, value)
 
     # --- playing the owner ---
     def rows_of(self, business: str, task_id: str) -> list[tuple[str, int, RowTag]]:

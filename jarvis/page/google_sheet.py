@@ -23,8 +23,8 @@ from datetime import date
 from typing import Any, Callable
 from urllib.parse import quote
 
-from jarvis.page.model import (CHECKBOX, CHOICE, COLUMNS, DATE, HEADER, NOTE, SECTION, TAG_COL, TITLE, WARN, Cell,
-                               Tab, Value)
+from jarvis.page.model import (CHECKBOX, CHOICE, COLUMNS, DATE, HEADER, NOTE, SECTION, TAG_COL, TITLE, TYPED, WARN,
+                               Cell, Tab, Value)
 from jarvis.page.sheet import Grid, SheetError
 
 API = "https://sheets.googleapis.com/v4/spreadsheets"
@@ -45,6 +45,8 @@ LOOKS: dict[str, dict] = {
     SECTION: {"textFormat": {"bold": True, "fontSize": 11}, "backgroundColor": _color(1.0, 0.97, 0.88)},
     NOTE: {"textFormat": {"foregroundColor": _color(0.37, 0.39, 0.41)}},
     WARN: {"textFormat": {"foregroundColor": _color(0.70, 0.15, 0.12)}},
+    # Plain text: "08123" stays "08123" instead of becoming the number 8123.
+    TYPED: {"numberFormat": {"type": "TEXT"}, "wrapStrategy": "WRAP", "verticalAlignment": "TOP"},
 }
 EDITABLE = _color(0.91, 0.94, 1.0)
 
@@ -113,9 +115,12 @@ def env_transport() -> Transport:
     return call
 
 
-def _a1(tab: str, row: int | None = None, col: int | None = None) -> str:
-    """'Tab name'!C4 for one cell, 'Tab name'!A:I for the whole tab."""
+def _a1(tab: str, row: int | None = None, col: int | None = None, whole: bool = False) -> str:
+    """'Tab name'!C4 for one cell, 'Tab name'!A:I for the columns Jarvis
+    uses, 'Tab name' alone (`whole`) for every cell of the tab."""
     name = "'" + tab.replace("'", "''") + "'"
+    if whole:
+        return name
     if row is None or col is None:
         return f"{name}!A:{chr(ord('A') + COLUMNS - 1)}"
     return f"{name}!{chr(ord('A') + col)}{row + 1}"
@@ -175,7 +180,12 @@ class GoogleSheet:
     def _tabs(self) -> dict[str, int]:
         """Tab name -> Google's id of that tab."""
         reply = self._call("GET", f"{API}/{self._id}?fields=sheets.properties(sheetId,title)", None)
-        return {s["properties"]["title"]: s["properties"]["sheetId"] for s in reply.get("sheets", [])}
+        sheets = reply.get("sheets") if isinstance(reply, dict) else None
+        if not sheets:
+            # A spreadsheet always has a tab. "None" is a broken answer, and
+            # believing it would make every tab look missing.
+            raise SheetError("Google did not say which tabs the Sheet has")
+        return {s["properties"]["title"]: s["properties"]["sheetId"] for s in sheets}
 
     def read(self) -> Grid:
         names = list(self._tabs())
@@ -207,30 +217,81 @@ class GoogleSheet:
                 tabs[properties["title"]] = properties["sheetId"]
         requests: list[dict] = []
         for tab in page:
-            sheet_id = tabs[tab.name]
-            requests.append({"updateSheetProperties": {
-                "properties": {"sheetId": sheet_id,
-                               "gridProperties": {"rowCount": len(tab.rows) + SPARE_ROWS, "columnCount": COLUMNS}},
-                "fields": "gridProperties.rowCount,gridProperties.columnCount"}})
-            # No end row or column: the whole tab. Cells not listed are emptied,
-            # so nothing from an older drawing is left behind.
-            requests.append({"updateCells": {
-                "range": {"sheetId": sheet_id},
-                "rows": [{"values": [cell_data(cell, col if tab.tag_column else -1) for col, cell in enumerate(row)]}
-                         for row in tab.rows],
-                "fields": "userEnteredValue,userEnteredFormat,dataValidation"}})
-            if tab.tag_column:
-                requests.append({"updateDimensionProperties": {
-                    "range": {"sheetId": sheet_id, "dimension": "COLUMNS", "startIndex": TAG_COL,
-                              "endIndex": TAG_COL + 1},
-                    "properties": {"hiddenByUser": True}, "fields": "hiddenByUser"}})
-            for col, width in enumerate(tab.widths):
-                if col != TAG_COL or not tab.tag_column:
-                    requests.append({"updateDimensionProperties": {
-                        "range": {"sheetId": sheet_id, "dimension": "COLUMNS", "startIndex": col, "endIndex": col + 1},
-                        "properties": {"pixelSize": width}, "fields": "pixelSize"}})
+            requests += self._drawing(tab, tabs[tab.name])
         # One request: Google applies all of it or none of it.
         self._call("POST", f"{API}/{self._id}:batchUpdate", {"requests": requests})
+
+    @staticmethod
+    def _drawing(tab: Tab, sheet_id: int) -> list[dict]:
+        """The requests that make the tab with this id show `tab`."""
+        requests: list[dict] = [{"updateSheetProperties": {
+            "properties": {"sheetId": sheet_id,
+                           "gridProperties": {"rowCount": len(tab.rows) + SPARE_ROWS, "columnCount": COLUMNS}},
+            "fields": "gridProperties.rowCount,gridProperties.columnCount"}}]
+        # No end row or column: the whole tab. Cells not listed are emptied,
+        # so nothing from an older drawing is left behind.
+        requests.append({"updateCells": {
+            "range": {"sheetId": sheet_id},
+            "rows": [{"values": [cell_data(cell, col if tab.tag_column else -1) for col, cell in enumerate(row)]}
+                     for row in tab.rows],
+            "fields": "userEnteredValue,userEnteredFormat,dataValidation"}})
+        if tab.tag_column:
+            requests.append({"updateDimensionProperties": {
+                "range": {"sheetId": sheet_id, "dimension": "COLUMNS", "startIndex": TAG_COL, "endIndex": TAG_COL + 1},
+                "properties": {"hiddenByUser": True}, "fields": "hiddenByUser"}})
+        for col, width in enumerate(tab.widths):
+            if col != TAG_COL or not tab.tag_column:
+                requests.append({"updateDimensionProperties": {
+                    "range": {"sheetId": sheet_id, "dimension": "COLUMNS", "startIndex": col, "endIndex": col + 1},
+                    "properties": {"pixelSize": width}, "fields": "pixelSize"}})
+        return requests
+
+    def read_as_typed(self, names: list[str]) -> Grid:
+        """Those of the named tabs that exist, with every cell as the text
+        the owner sees in it (a price stays "Rp50.000", not 50000)."""
+        tabs = self._tabs()
+        have = [name for name in names if name in tabs]
+        grid: Grid = {}
+        for name in have:
+            reply = self._call("GET", f"{API}/{self._id}/values/{quote(_a1(name), safe='')}?majorDimension=ROWS"
+                                      "&valueRenderOption=FORMATTED_VALUE", None)
+            grid[name] = [["" if v is None else str(v) for v in row] for row in reply.get("values", [])]
+        return grid
+
+    def create_tab(self, tab: Tab) -> bool:
+        """Make a tab that is not there yet and fill it. This can never write
+        over anything: the tab is added first, and only the tab Google just
+        added (by the id in its answer) is filled. When Google says a tab of
+        that name exists, nothing is done and the answer is False. The one
+        exception: a tab of that name with not a single filled cell (made
+        earlier, when the filling failed) is filled now."""
+        tabs = self._tabs()
+        if tab.name in tabs:
+            reply = self._call("GET", f"{API}/{self._id}/values/{quote(_a1(tab.name, whole=True), safe='')}"
+                                      "?valueRenderOption=FORMATTED_VALUE", None)
+            if any(v not in ("", None) for row in reply.get("values", []) for v in row):
+                return False
+            sheet_id = tabs[tab.name]
+        else:
+            try:
+                reply = self._call("POST", f"{API}/{self._id}:batchUpdate", {"requests": [
+                    {"addSheet": {"properties": {"title": tab.name}}}]})
+            except SheetError as problem:
+                if "already exists" in str(problem):
+                    return False
+                raise
+            try:
+                sheet_id = reply["replies"][0]["addSheet"]["properties"]["sheetId"]
+            except (KeyError, IndexError, TypeError):
+                raise SheetError("Google did not say which tab it added") from None
+        self._call("POST", f"{API}/{self._id}:batchUpdate", {"requests": self._drawing(tab, sheet_id)})
+        return True
+
+    def touch_many(self, tab: str, cells: list[tuple[int, int, str]]) -> None:
+        """Change these cells (row, column, value) of one tab in one request."""
+        if cells:
+            self._call("POST", f"{API}/{self._id}/values:batchUpdate", {"valueInputOption": "RAW", "data": [
+                {"range": _a1(tab, row, col), "values": [[value]]} for row, col, value in cells]})
 
     def touch(self, tab: str, row: int, col: int, value: str) -> None:
         cell = quote(_a1(tab, row, col), safe="")
