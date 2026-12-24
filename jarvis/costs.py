@@ -24,11 +24,18 @@ ROOT = Path(__file__).resolve().parent.parent
 COUNTED = ("calls", "failed", "input", "cache_read", "cache_write", "output", "web_searches")
 
 
+def price_entry(model: str, prices: dict[str, dict[str, float]]) -> str | None:
+    """The name of the "prices" entry used for a model. The API may report a
+    longer id than the one in settings.json (a date at the end), so the
+    longest matching start wins."""
+    names = [name for name in prices if model and model.startswith(name) and isinstance(prices[name], dict)]
+    return max(names, key=len) if names else None
+
+
 def price_for(model: str, prices: dict[str, dict[str, float]]) -> dict[str, float] | None:
-    """The price of a model. The API may report a longer id than the one in
-    settings.json (a date at the end), so the longest matching start wins."""
-    names = [name for name in prices if model and model.startswith(name)]
-    return prices[max(names, key=len)] if names else None
+    """The price of a model, or None when it has none."""
+    name = price_entry(model, prices)
+    return prices[name] if name else None
 
 
 def cost_of(call: dict[str, Any], settings: Settings) -> float | None:

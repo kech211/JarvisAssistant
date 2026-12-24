@@ -185,7 +185,7 @@ def summary_text(summary: dict[str, Any], info: dict[str, Any] | None = None) ->
         lines.append("Tokens NOT in the cost (no price in settings.json for): " + ", ".join(m["unpriced_models"]))
     if m.get("usd") is not None:
         lines.append(f"Estimated cost: ${m['usd']:.4f} for {m['messages']} messages "
-                     f"(${m['usd_per_message']:.4f} per message), judge calls included. "
+                     f"(${m['usd_per_message']:.4f} per message){', judge calls included' if info.get('judge') else ''}. "
                      "An estimate from the prices typed into settings.json.")
     j = s["meaning_checks"]
     if j["total"]:

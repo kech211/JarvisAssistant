@@ -7,7 +7,11 @@
 --model scripted          no real model: shows the plumbing only (default)
 --model replay:<folder>   answers come from files in a folder (see ReplayClient)
 --model anthropic         the real model; needs ANTHROPIC_API_KEY in the environment
-                          (the Researcher then really searches the web)
+                          (the Researcher then really searches the web).
+                          When settings.json names a Gemini model for a role,
+                          only the invented business in businesses/ may be
+                          used, unless JARVIS_GEMINI_PAID_KEY=yes is set (see
+                          "Other model providers" in DESIGN.md).
 
 The business folders are read from --businesses, else from the default place
 (see jarvis/locations.py): the environment variable JARVIS_BUSINESSES_DIR,
@@ -46,20 +50,25 @@ def _offline_brain(role: str, system: str, user: str, schema: dict) -> dict:
 
 def build(root: Path | str, db_path: Path | str, model: str, businesses_dir: Path | str | None = None) -> Jarvis:
     root = Path(root)
+    businesses_dir = businesses_dir or locations.businesses_dir(root)
     searcher = None  # no web search unless the real model is used
     if model == "scripted":
         client: Any = ScriptedClient(_offline_brain)
     elif model.startswith("replay:"):
         client = ReplayClient(model.split(":", 1)[1])
     elif model == "anthropic":
-        from jarvis.live_client import LiveClient
+        from jarvis.live_client import LiveClient, gemini_guard
         from jarvis.websearch import AnthropicWebSearcher
+        # Raises GeminiRefused when a private business would go to Google without the owner's yes.
+        sending = gemini_guard(load_settings(root).models.values(), businesses=businesses_dir)
+        if sending:
+            print(sending, flush=True)
         client = LiveClient(load_settings(root))  # Claude, or Gemini for roles whose model id says so
         searcher = AnthropicWebSearcher(load_settings(root))
     else:
         raise SystemExit(f"unknown --model {model!r}: use scripted, replay:<folder> or anthropic")
     return Jarvis(root=root, db_path=db_path, model=client, searcher=searcher,
-                  businesses_dir=businesses_dir or locations.businesses_dir(root))
+                  businesses_dir=businesses_dir)
 
 
 def default_group(j: Jarvis, business_key: str | None = None) -> str:
@@ -195,11 +204,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="folder with the business folders (default: see jarvis/locations.py)")
     args = parser.parse_args(argv)
 
+    from jarvis.live_client import GeminiRefused
+
     root = Path(args.root)
     try:
         j = build(root, args.db or root / "data" / "jarvis.db", args.model, args.businesses)
     except RegistryError as problem:  # a wrong folder or a broken business.json: one clear line, no traceback
         raise SystemExit(f"Could not load the businesses: {problem}") from None
+    except GeminiRefused as refused:
+        print(refused, file=sys.stderr)
+        return 2
     if not (args.script or args.interactive or args.tasks):
         parser.print_help()
         return 0

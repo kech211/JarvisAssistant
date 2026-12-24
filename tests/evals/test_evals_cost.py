@@ -136,3 +136,119 @@ def test_the_real_settings_file_prices_the_gemini_models():
     assert costs.cost_of(call, settings) == pytest.approx(0.6 * 0.30 + 0.4 * 0.03 + 0.1 * 2.50)
     assert costs.cost_of({**call, "model": "gemini-3.8-flash"}, settings) == pytest.approx(0.6 * 0.75 + 0.4 * 0.075 + 0.1 * 3.75)
     assert costs.cost_of({**call, "model": "gemini-helium"}, settings) == pytest.approx(0.6 * 1.50 + 0.4 * 0.075 + 0.1 * 7.50)
+
+
+# ---------------------------------------------------------------- what may go to Google
+
+GEMINI = ["--model", "gemini:gemini-3.5-flash-lite"]
+
+
+@pytest.fixture
+def private_defaults(monkeypatch, tmp_path):
+    """A copy of the code that has private data: the default cases file and
+    businesses folder are then the private ones (here: copies of the invented ones)."""
+    import shutil
+
+    cases = tmp_path / "private" / "cases" / "toko-understanding-cases.json"
+    cases.parent.mkdir(parents=True)
+    shutil.copy(EXAMPLE[1], cases)
+    shutil.copytree(EXAMPLE[3], tmp_path / "private" / "businesses")
+    monkeypatch.setattr(runner.locations, "cases_file", lambda root: cases)
+    monkeypatch.setenv("JARVIS_BUSINESSES_DIR", str(tmp_path / "private" / "businesses"))
+    monkeypatch.delenv("JARVIS_GEMINI_PAID_KEY", raising=False)
+    return cases
+
+
+def test_the_default_gemini_run_is_refused_because_it_would_send_private_data(private_defaults, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(runner, "build_client", lambda spec, settings=None: pytest.fail("nothing may be set up"))
+    monkeypatch.setattr(runner, "load_cases", lambda path: pytest.fail("nothing may be read"))
+    assert runner.main([*GEMINI, "--out", str(tmp_path / "out")]) == 2
+    said = capsys.readouterr().err
+    assert "JARVIS_GEMINI_PAID_KEY" in said and "billing" in said and "owner" in said
+    assert "--cases evals/cases/example-cases.json --businesses businesses" in said
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("args", [["--cases", EXAMPLE[1]], ["--businesses", EXAMPLE[3]]])
+def test_one_private_place_is_enough_to_refuse(args, private_defaults, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(runner, "build_client", lambda spec, settings=None: pytest.fail("nothing may be set up"))
+    assert runner.main([*GEMINI, *args, "--out", str(tmp_path / "out")]) == 2
+    assert "JARVIS_GEMINI_PAID_KEY" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["YES", "1", "true", " yes", ""])
+def test_only_the_exact_word_yes_opens_the_guard(value, private_defaults, monkeypatch, tmp_path):
+    monkeypatch.setattr(runner, "build_client", lambda spec, settings=None: pytest.fail("nothing may be set up"))
+    monkeypatch.setenv("JARVIS_GEMINI_PAID_KEY", value)
+    assert runner.main([*GEMINI, "--out", str(tmp_path / "out")]) == 2
+
+
+def test_the_guard_variable_lets_private_data_go_and_the_run_says_what_is_sent(private_defaults, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(runner, "build_client", lambda spec, settings=None: (QuietAt("gemini-3.5-flash-lite"), None))
+    monkeypatch.setenv("JARVIS_GEMINI_PAID_KEY", "yes")
+    assert runner.main([*GEMINI, "--out", str(tmp_path / "out")]) == 0
+    first = capsys.readouterr().out.splitlines()[0]
+    assert "Google" in first and str(private_defaults) in first and str(tmp_path / "private" / "businesses") in first
+
+
+def test_the_invented_cases_may_go_to_gemini_without_the_variable(private_defaults, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(runner, "build_client", lambda spec, settings=None: (QuietAt("gemini-3.5-flash-lite"), None))
+    assert runner.main([*GEMINI, *EXAMPLE, "--out", str(tmp_path / "out")]) == 0
+    first = capsys.readouterr().out.splitlines()[0]
+    assert "Google" in first and "gemini-3.5-flash-lite" in first and EXAMPLE[1] in first and EXAMPLE[3] in first
+
+
+def test_the_invented_cases_are_also_known_by_their_short_names(private_defaults, monkeypatch, tmp_path):
+    monkeypatch.setattr(runner, "build_client", lambda spec, settings=None: (QuietAt("gemini-3.5-flash-lite"), None))
+    monkeypatch.chdir(adapter.REPO_ROOT)
+    args = ["--cases", "evals/cases/example-cases.json", "--businesses", "businesses"]
+    assert runner.main([*GEMINI, *args, "--out", str(tmp_path / "out")]) == 0
+
+
+def test_a_run_without_gemini_is_not_guarded_and_names_no_google(private_defaults, tmp_path, capsys):
+    assert runner.main(["--model", "scripted-quiet", "--out", str(tmp_path / "out")]) == 0
+    assert "Google" not in capsys.readouterr().out
+
+
+def test_a_gemini_judge_only_counts_when_the_judge_is_asked_for(private_defaults, monkeypatch, tmp_path, capsys):
+    shipped = runner.settings_for("anthropic")
+    shipped.models["judge"] = "gemini-3.5-flash-lite"
+    monkeypatch.setattr(runner, "settings_for", lambda spec: shipped)
+    monkeypatch.setattr(runner, "build_client", lambda spec, settings=None: (QuietAt("claude-haiku-5-5"), None))
+    assert runner.main(["--model", "anthropic", "--out", str(tmp_path / "a")]) == 0
+    assert runner.main(["--model", "anthropic", "--judge", "--out", str(tmp_path / "b")]) == 2
+
+
+# ---------------------------------------------------------------- prices and the report line
+
+def test_with_a_cap_a_gemini_model_needs_its_own_price_entry(monkeypatch, tmp_path, capsys):
+    """gemini-3.5-flash-lite-2 would otherwise be priced as gemini-3.5-flash-lite."""
+    monkeypatch.setattr(runner, "build_client", lambda spec, settings=None: pytest.fail("nothing may be set up"))
+    args = [*EXAMPLE, "--max-cost", "1", "--out", str(tmp_path / "out")]
+    assert runner.main([*args, "--model", "gemini:gemini-3.5-flash-lite-2"]) == 2
+    assert "gemini-3.5-flash-lite-2" in capsys.readouterr().err
+
+
+def test_a_claude_model_may_still_be_priced_by_the_start_of_its_id():
+    settings = Settings(prices={"claude-x": {"input": 1.0, "output": 1.0}, "gemini-x": {"input": 1.0, "output": 1.0}})
+    assert runner.check_cap(1, {"claude-x-20270101", "gemini-x"}, settings) == {
+        "claude-x-20270101": "claude-x", "gemini-x": "gemini-x"}
+    with pytest.raises(ValueError, match="gemini-x-2"):
+        runner.check_cap(1, {"gemini-x-2"}, settings)
+
+
+def test_a_capped_run_prints_the_price_entry_of_each_paid_model(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(runner, "build_client", lambda spec, settings=None: (QuietAt("gemini-3.5-flash-lite"), None))
+    assert runner.main([*EXAMPLE, *GEMINI, "--judge", "--max-cost", "50", "--out", str(tmp_path / "out")]) == 0
+    printed = capsys.readouterr().out
+    assert 'gemini-3.5-flash-lite: priced by the settings.json entry "gemini-3.5-flash-lite"' in printed
+    assert 'claude-sonnet-5-6: priced by the settings.json entry "claude-sonnet-5-6"' in printed
+
+
+def test_the_report_says_judge_calls_included_only_when_a_judge_ran(example_cases):
+    meter = runner.SpendMeter(QuietAt(), PRICED)
+    summary = report.summarize(runner.run_cases(example_cases, meter, handlers=["none"], spend=meter, **REAL))
+    assert "judge calls included" in report.summary_text(summary, {"judge": True})
+    for info in (None, {"judge": False}):
+        text = report.summary_text(summary, info)
+        assert "Estimated cost" in text and "judge" not in text.split("Estimated cost")[1].splitlines()[0]

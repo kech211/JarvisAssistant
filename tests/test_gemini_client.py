@@ -1,5 +1,6 @@
 """The Gemini client, tested against a fake transport. No network, no real key."""
 
+import http.client
 import json
 
 import pytest
@@ -58,7 +59,8 @@ def test_the_request_is_what_the_documentation_describes():
     assert sent["body"] == {
         "systemInstruction": {"parts": [{"text": "SYS"}]},
         "contents": [{"role": "user", "parts": [{"text": "USR"}]}],
-        "generationConfig": {"maxOutputTokens": 2000, "responseMimeType": "application/json",
+        # The router's 2000 is raised to 4000: a thinking model spends output tokens before it answers.
+        "generationConfig": {"maxOutputTokens": 4000, "responseMimeType": "application/json",
                              "responseJsonSchema": SCHEMA},  # the schema goes unchanged
     }
     assert "thinking" not in json.dumps(sent["body"]).lower()  # effort is for Claude only
@@ -75,7 +77,7 @@ def test_a_400_on_the_first_spelling_tries_the_second_once_and_remembers_it():
     client = GeminiClient(SETTINGS, transport)
     assert ask(client).data == {"route": "quiet"}
     second = transport.sent[1]["body"]["generationConfig"]
-    assert second == {"maxOutputTokens": 2000,
+    assert second == {"maxOutputTokens": 4000,
                       "responseFormat": {"text": {"mimeType": "APPLICATION_JSON", "schema": SCHEMA}}}
     assert client.json_form == "B" and client.requests == 2
     ask(client)
@@ -93,8 +95,9 @@ def test_once_a_spelling_worked_a_later_400_is_not_retried():
 
 
 def test_when_both_spellings_are_refused_the_error_carries_both_reasons():
-    client = GeminiClient(SETTINGS, FakeTransport(refusal(400, "first reason"), refusal(400, "second reason")))
-    with pytest.raises(ModelError, match="first reason.*second reason"):
+    client = GeminiClient(SETTINGS, FakeTransport(refusal(400, "Cannot find field responseMimeType"),
+                                                  refusal(400, "second reason")))
+    with pytest.raises(ModelError, match="Cannot find field.*second reason"):
         ask(client)
     assert client.json_form is None and client.requests == 2
 
@@ -146,10 +149,77 @@ def test_http_errors_become_model_errors_without_a_retry(status, words):
     assert client.requests == 1 and FAKE_KEY not in str(caught.value)  # the key is never repeated
 
 
-@pytest.mark.parametrize("problem", [TimeoutError("timed out"), OSError("no route to host")])
+@pytest.mark.parametrize("problem", [TimeoutError("timed out"), OSError("no route to host"),
+                                     http.client.IncompleteRead(b"half"), http.client.InvalidURL("bad address"),
+                                     ValueError("unknown url type")])
 def test_a_timeout_or_a_broken_connection_is_a_model_error(problem):
     with pytest.raises(ModelError, match="connection to the Gemini API failed"):
         ask(GeminiClient(SETTINGS, FakeTransport(problem)))
+
+
+def test_the_key_is_masked_when_the_connection_fails():
+    with pytest.raises(ModelError, match="connection to the Gemini API failed") as caught:
+        ask(GeminiClient(SETTINGS, FakeTransport(OSError(f"proxy refused header x-goog-api-key: {FAKE_KEY}"))))
+    assert FAKE_KEY not in str(caught.value) and "***" in str(caught.value)
+
+
+def test_the_key_is_masked_when_the_request_is_rejected_with_400():
+    client = GeminiClient(SETTINGS, FakeTransport(refusal(400, f"prompt too long (key {FAKE_KEY})")))
+    with pytest.raises(ModelError, match="rejected the request") as caught:
+        ask(client)
+    assert FAKE_KEY not in str(caught.value) and "***" in str(caught.value) and client.requests == 1
+
+
+@pytest.mark.parametrize("message", ["prompt too long", "Invalid value at 'contents'"])
+def test_a_400_that_is_not_about_the_json_fields_is_not_tried_again(message):
+    client = GeminiClient(SETTINGS, FakeTransport(refusal(400, message)))
+    with pytest.raises(ModelError, match="rejected the request"):
+        ask(client)
+    assert client.requests == 1 and client.json_form is None
+
+
+@pytest.mark.parametrize("message", ['Invalid JSON payload received. Unknown name "responseJsonSchema"',
+                                     "Cannot find field.", "responseMimeType is not supported here"])
+def test_a_400_about_the_json_fields_tries_the_second_spelling(message):
+    client = GeminiClient(SETTINGS, FakeTransport(refusal(400, message), answer()))
+    assert ask(client).data == {"route": "quiet"} and client.requests == 2 and client.json_form == "B"
+
+
+@pytest.mark.parametrize("error", [
+    {"code": 400, "message": "API key not valid. Please pass a valid API key.", "status": "INVALID_ARGUMENT"},
+    {"code": 400, "message": "bad", "details": [{"reason": "API_KEY_INVALID"}]},
+])
+def test_a_400_for_a_key_that_is_not_valid_is_the_key_error_and_is_not_tried_again(error):
+    client = GeminiClient(SETTINGS, FakeTransport((400, {"error": error})))
+    with pytest.raises(ModelError, match="GEMINI_API_KEY in the environment"):
+        ask(client)
+    assert client.requests == 1
+
+
+@pytest.mark.parametrize("reply", [
+    (200, {"candidates": ["not a dict"], "usageMetadata": USAGE}),
+    (200, {"candidates": [{"content": {"parts": ["not a dict"]}}], "usageMetadata": USAGE}),
+    (200, {"candidates": [{"content": {"parts": [{"text": None}]}}], "usageMetadata": USAGE}),
+    (200, {"candidates": [{"content": "not a dict"}], "usageMetadata": USAGE}),
+])
+def test_an_answer_of_an_odd_shape_is_a_model_error_that_carries_what_it_cost(reply):
+    with pytest.raises(ModelError, match="Gemini's reply has an unexpected shape") as caught:
+        ask(GeminiClient(SETTINGS, FakeTransport(reply)))
+    assert (caught.value.usage.input_tokens, caught.value.usage.output_tokens) == (100, 12)
+
+
+@pytest.mark.parametrize("reply", [(200, ["a list"]), (200, {"candidates": [{}], "usageMetadata": "odd"}),
+                                   (200, {"candidates": 7, "usageMetadata": {"promptTokenCount": "many"}})])
+def test_an_answer_with_odd_usage_is_still_a_model_error(reply):
+    with pytest.raises(ModelError):
+        ask(GeminiClient(SETTINGS, FakeTransport(reply)))
+
+
+def test_a_role_with_a_big_output_limit_keeps_it():
+    settings = Settings(models={"router": "gemini-test-small"}, max_output_tokens={"router": 8000})
+    transport = FakeTransport(answer())
+    ask(GeminiClient(settings, transport))
+    assert transport.sent[0]["body"]["generationConfig"]["maxOutputTokens"] == 8000
 
 
 def test_the_real_transport_posts_json_with_a_60_second_timeout(monkeypatch):
@@ -166,7 +236,7 @@ def test_the_real_transport_posts_json_with_a_60_second_timeout(monkeypatch):
                     body=json.loads(request.data), headers=dict(request.header_items()))
         return Reply()
 
-    monkeypatch.setattr(gemini_client.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(gemini_client, "open_without_redirects", fake_urlopen)
     assert gemini_client.send_over_https("https://example.invalid/x", {"X-Test": "1"}, {"a": 1}) == (200, {"ok": True})
     assert (seen["method"], seen["timeout"], seen["body"]) == ("POST", 60, {"a": 1})
     assert seen["headers"]["X-test"] == "1"
@@ -179,12 +249,46 @@ def test_the_real_transport_hands_back_an_http_error_as_status_and_json(monkeypa
     def fake_urlopen(request, timeout):
         raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"error": {"message": "no"}}'))
 
-    monkeypatch.setattr(gemini_client.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(gemini_client, "open_without_redirects", fake_urlopen)
     assert gemini_client.send_over_https("https://example.invalid/x", {}, {}) == (400, {"error": {"message": "no"}})
 
 
+def test_the_real_transport_does_not_follow_a_redirect(monkeypatch):
+    """A redirect would send the key header to another address. Checked on a web server on this machine."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append((self.path, self.headers.get("x-goog-api-key")))
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(302)  # urllib would follow this one, key header and all
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        do_GET = do_POST
+
+        def log_message(self, *args):
+            pass
+
+    for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        status, _ = gemini_client.send_over_https(f"http://127.0.0.1:{server.server_port}/start",
+                                                  {"x-goog-api-key": FAKE_KEY}, {"a": 1})
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert status == 302 and seen == [("/start", FAKE_KEY)]
+
+
 def test_the_check_command_says_what_worked(capsys):
-    transport = FakeTransport(refusal(400, "unknown field"), answer('{"ok": true}'))
+    transport = FakeTransport(refusal(400, 'Unknown name "responseJsonSchema"'), answer('{"ok": true}'))
     assert gemini_client.main(["--check", "gemini-test-small"], transport=transport) == 0
     printed = capsys.readouterr().out
     assert "Worked" in printed and "gemini-test-small" in printed and "form B" in printed

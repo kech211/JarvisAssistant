@@ -374,6 +374,26 @@ in it is changed.
   Claude-only settings no Gemini key is looked for. The web search step
   (role `searcher`) is Claude only. `effort` applies to Claude only; no
   thinking setting is sent to Gemini.
+- **What may go to Google (fixed code, `gemini_guard` in
+  `jarvis/live_client.py`).** Real chat and private documents may only go
+  to a Gemini model when the owner has agreed and the key is a paid-tier
+  key (Google may use what a free-tier key sends to improve its products).
+  The evals and the simulator both call the guard before anything is read
+  or sent. Whenever a Gemini model would get data and the cases file is not
+  `<repo>/evals/cases/example-cases.json` or the businesses folder is not
+  `<repo>/businesses`, the run is refused with exit code 2, unless the
+  environment variable `JARVIS_GEMINI_PAID_KEY` is exactly `yes`. The
+  refusal names the two ways out: set the variable (only after the owner
+  agreed and the key's Google Cloud project has billing switched on), or
+  run the invented cases with
+  `--cases evals/cases/example-cases.json --businesses businesses`. Note
+  that the default cases file and businesses folder are the private ones
+  when they are here, so a Gemini run without those two options is refused.
+  A Gemini run that is allowed starts with one line naming the cases file
+  and the businesses folder that go to Google. The guard cannot know what a
+  typed line or a `--script` file of the simulator holds: use invented chat
+  there too. A new program that builds a `LiveClient` must call the guard
+  first.
 - **The key.** Only in the environment variable `GEMINI_API_KEY`
   (`export GEMINI_API_KEY=...`). It is sent in a request header, never in a
   web address, and is never printed or written to a file. A missing key is a
@@ -384,17 +404,27 @@ in it is changed.
   worked, which JSON spelling the server accepted, and the tokens used.
 - **The request.** `POST .../v1beta/models/<model>:generateContent` with
   `systemInstruction`, one user turn in `contents`, and `generationConfig`
-  holding `maxOutputTokens` (the role's `max_output_tokens`) and the JSON
-  Schema, passed unchanged. Google's documentation shows two spellings for
+  holding `maxOutputTokens` and the JSON Schema, passed unchanged.
+  `maxOutputTokens` is the role's `max_output_tokens`, but never less than
+  4000: thinking counts as output and no thinking setting is sent, so the
+  router's 2000 could be used up before the answer starts. Google's documentation shows two spellings for
   JSON output: form A (`responseMimeType` + `responseJsonSchema`) and form B
   (`responseFormat.text` with `mimeType` and `schema`). The client sends
-  form A; on an HTTP 400 it tries form B once and then remembers which one
-  worked for as long as it lives. Timeout 60 seconds, no other retries.
+  form A. Only when the HTTP 400 points at those fields (it mentions
+  `responseJsonSchema`, `responseMimeType`, "Unknown name" or "Cannot find
+  field") it tries form B once, and then remembers which one worked for as
+  long as it lives. Any other 400 is reported at once. A 400 saying the key
+  is not valid (`API_KEY_INVALID`, "API key not valid") is the same
+  missing-or-refused-key error as a 401 or 403, with no second request.
+  Timeout 60 seconds, no other retries. Redirects are not followed, so the
+  key header is never sent to another address.
 - **The answer.** The text parts of the first candidate are joined (thinking
   parts are skipped) and read as one JSON object. A blocked prompt, no
-  candidate, an answer cut off at the output limit, or text that is not a
-  JSON object is a `ModelError`, with the tokens it cost attached, exactly
-  as for Claude.
+  candidate, an answer cut off at the output limit, text that is not a
+  JSON object, or a reply of an unexpected shape is a `ModelError`, with
+  the tokens it cost attached, exactly as for Claude. A timeout, a broken
+  connection or a bad address is a `ModelError` too; the key is masked in
+  every error message.
 - **Tokens.** Input is `promptTokenCount` (the whole prompt, cached part
   included), cached is `cachedContentTokenCount`, output is
   `candidatesTokenCount` + `thoughtsTokenCount` (thinking is billed as
@@ -409,7 +439,9 @@ in it is changed.
   day**; `gemini-helium` 1.50 / 7.50 / 0.075. Typed in by hand, like the
   Claude prices.
 - **Comparing on the test cases:**
-  `python -m jarvis.evals --model gemini:<model id> --judge --max-cost 2`
+  `python -m jarvis.evals --model gemini:<model id> --judge --max-cost 2 --cases evals/cases/example-cases.json --businesses businesses`
+  (the invented cases; for the private ones leave the last two options out
+  and put `JARVIS_GEMINI_PAID_KEY=yes` in the environment, see above)
   runs every Jarvis role (`router`, `assistant`, `sop_expert`,
   `researcher_query`, `researcher`) on that Gemini model. The judge keeps
   the `judge` model from `settings.json` (Claude, needs
@@ -419,7 +451,12 @@ in it is changed.
   is written for the cases that ran and says that it stopped at the cap and
   which cases were left out. The case that crosses the cap is finished, so
   the run can end slightly above it. With `--max-cost`, a run whose models
-  are not all in the price table is refused at the start. The report shows
+  are not all in the price table is refused at the start, and the run
+  prints which price entry each paid model uses. A Claude id may match an
+  entry by its start (the API adds a date); a `gemini-` id needs an entry
+  under exactly its own name, because different Gemini models start alike.
+  The cost line of the report says "judge calls included" only when
+  `--judge` was given. The report shows
   the estimated dollars and dollars per message whenever prices are known.
   `--model anthropic` has the same cap and the same dollars.
 
@@ -428,7 +465,8 @@ use what is sent with a FREE-tier key to improve its products, and to have
 people read it. This does not apply to a key from a Cloud project that has
 billing switched on. So: real chat and the private test cases may only be
 sent with a paid-tier key that the owner has agreed to. The invented example
-cases are fine with either kind of key.
+cases are fine with either kind of key. The code enforces this: see "What
+may go to Google" above.
 
 ### Router output
 ```json

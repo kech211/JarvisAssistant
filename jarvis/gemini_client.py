@@ -9,12 +9,16 @@ First thing to run on a new server (sends one tiny request):
 
     python -m jarvis.gemini_client --check [model]
 
-Privacy: see "Other model providers" in DESIGN.md before sending real chat.
+Privacy: real chat and private documents may only go to Google when the
+owner has agreed and the key is a paid-tier key. The programs that use this
+client check that first (gemini_guard in live_client.py); see "Other model
+providers" in DESIGN.md.
 """
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -30,18 +34,38 @@ KEY_VARIABLE = "GEMINI_API_KEY"
 NO_KEY = f"the Gemini API key is missing or was refused: set {KEY_VARIABLE} in the environment"
 TIMEOUT_SECONDS = 60
 DEFAULT_MAX_TOKENS = 8000  # thinking is part of the output, so leave room for it
+# No thinking setting is sent, so a thinking model decides by itself how much to
+# think. A role's limit below this (the router's 2000) is raised to it.
+MIN_MAX_TOKENS = 4000
+ODD_SHAPE = "Gemini's reply has an unexpected shape"
+# A 400 that names one of these is about how JSON output was asked for: try the other spelling.
+JSON_FIELD_HINTS = ("responsejsonschema", "responsemimetype", "unknown name", "cannot find field")
+BAD_KEY_HINTS = ("api_key_invalid", "api key not valid")
 CHECK_MODEL = "gemini-3.5-flash-lite"  # the cheapest one in settings.json
 
 # A transport sends one request and returns (HTTP status, the JSON answer).
 Transport = Callable[[str, dict[str, str], dict[str, Any]], tuple[int, dict[str, Any]]]
 
 
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect is never followed: the key header must not be sent again
+    to another address. The redirect comes back as an HTTP error instead."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def open_without_redirects(request: urllib.request.Request, timeout: float) -> Any:
+    return urllib.request.build_opener(NoRedirects).open(request, timeout=timeout)
+
+
 def send_over_https(url: str, headers: dict[str, str], body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    """The real transport: one POST, no retries. An HTTP error comes back as
-    its status and JSON body; a timeout or a broken connection raises OSError."""
+    """The real transport: one POST, no retries, no redirects. An HTTP error
+    comes back as its status and JSON body; a timeout or a broken connection
+    raises OSError (or http.client.HTTPException)."""
     request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+        with open_without_redirects(request, timeout=TIMEOUT_SECONDS) as response:
             status, raw = response.status, response.read()
     except urllib.error.HTTPError as err:
         status, raw = err.code, err.read()
@@ -64,13 +88,18 @@ def json_settings(form: str, schema: dict[str, Any]) -> dict[str, Any]:
 
 def usage_of(answer: dict[str, Any]) -> dict[str, int]:
     """What one answer cost, in the names the call log uses."""
-    usage = answer.get("usageMetadata") or {}
+    usage = answer.get("usageMetadata") if isinstance(answer, dict) else None
+
+    def count(name: str) -> int:  # 0 when the number is missing or is not a number
+        value = usage.get(name) if isinstance(usage, dict) else None
+        return value if isinstance(value, int) else 0
+
     return {
         # promptTokenCount is the whole prompt, the cached part included.
-        "input_tokens": usage.get("promptTokenCount") or 0,
-        "cached_tokens": usage.get("cachedContentTokenCount") or 0,
+        "input_tokens": count("promptTokenCount"),
+        "cached_tokens": count("cachedContentTokenCount"),
         # Thinking is billed as output.
-        "output_tokens": (usage.get("candidatesTokenCount") or 0) + (usage.get("thoughtsTokenCount") or 0),
+        "output_tokens": count("candidatesTokenCount") + count("thoughtsTokenCount"),
         "cache_write_tokens": 0,  # Gemini caches by itself; there is no fee for writing
     }
 
@@ -116,11 +145,16 @@ class GeminiClient:
         key = os.environ.get(KEY_VARIABLE, "").strip()
         if not key:
             raise ModelError(NO_KEY)
-        answer = self._post(model, key, system, user, schema, self._settings.max_output_tokens.get(role, DEFAULT_MAX_TOKENS))
+        max_tokens = max(self._settings.max_output_tokens.get(role, DEFAULT_MAX_TOKENS), MIN_MAX_TOKENS)
+        answer = self._post(model, key, system, user, schema, max_tokens)
         # The id from settings is kept as the model name, so the price table always finds it.
         used = ModelReply(data={}, model=model, **usage_of(answer))
         try:
             used.data = json_object_from(answer)
+        except (AttributeError, TypeError) as err:  # for example a candidate that is not an object
+            problem = ModelError(ODD_SHAPE)
+            problem.usage = used
+            raise problem from err
         except ModelError as err:
             err.usage = used  # an unusable answer was still paid for: the meter logs it as a failed call
             raise
@@ -128,7 +162,8 @@ class GeminiClient:
 
     def _post(self, model: str, key: str, system: str, user: str, schema: dict[str, Any], max_tokens: int) -> dict[str, Any]:
         """Send the request. Only when no JSON spelling is known to work yet,
-        an HTTP 400 on spelling A is followed by one try with spelling B."""
+        an HTTP 400 on spelling A that points at the JSON fields is followed
+        by one try with spelling B."""
         headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
         refusals: list[str] = []
         for form in [self.json_form] if self.json_form else ["A", "B"]:
@@ -138,16 +173,21 @@ class GeminiClient:
             self.requests += 1
             try:
                 status, answer = self._send(API.format(model=model), headers, body)
-            except OSError as err:  # timeouts and connection problems
-                raise ModelError(f"connection to the Gemini API failed: {err}".replace(key, "***")) from err
+            except (OSError, http.client.HTTPException, ValueError) as err:  # timeouts, connection problems, a bad address
+                raise ModelError(f"connection to the Gemini API failed: {err}".replace(key, "***")) from None
             if status == 200:
                 self.json_form = form
                 return answer
             error = answer.get("error") if isinstance(answer, dict) else None
-            message = str((error or {}).get("message") or answer).replace(key, "***")
+            message = str(error.get("message") if isinstance(error, dict) and error.get("message") else answer)
+            message = message.replace(key, "***")
+            if status == 400 and _mentions(error, BAD_KEY_HINTS):
+                raise ModelError(f"{NO_KEY} (HTTP 400: {message})")
             if status != 400:
                 break
             refusals.append(message)
+            if not _mentions(error, JSON_FIELD_HINTS):
+                break
         if status == 400:
             raise ModelError("the Gemini API rejected the request: " + " / second try: ".join(refusals))
         if status in (401, 403):
@@ -155,6 +195,12 @@ class GeminiClient:
         if status == 429:
             raise ModelError(f"Gemini rate limit or quota reached: {message}")
         raise ModelError(f"Gemini API error {status}: {message}")
+
+
+def _mentions(error: Any, hints: tuple[str, ...]) -> bool:
+    """Whether the error object of a refusal says one of the hints, anywhere in it."""
+    said = json.dumps(error).lower() if error is not None else ""
+    return any(hint in said for hint in hints)
 
 
 def main(argv: list[str] | None = None, transport: Transport | None = None) -> int:

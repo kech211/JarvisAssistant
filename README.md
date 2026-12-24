@@ -110,9 +110,14 @@ The code never reads it from anywhere else and never writes it down.
 
 A role can also run on a Google Gemini model: give it a model id starting
 with `gemini-` in `settings.json` and set `GEMINI_API_KEY` the same way.
-Check it first with `python -m jarvis.gemini_client --check`. Read "Other
-model providers" in `DESIGN.md` before sending real chat: only a paid-tier
-Google key may be used for it.
+Check it first with `python -m jarvis.gemini_client --check`.
+
+Real chat and private documents may only go to Google when the owner has
+agreed and the key is a paid-tier key (its Google Cloud project has billing
+switched on). The simulator and the understanding test refuse to send
+anything but the invented cases and the invented business to a Gemini model
+until you say so with `export JARVIS_GEMINI_PAID_KEY=yes`. See "Other model
+providers" in `DESIGN.md`.
 
 Which model each role uses, and the cost caps, are in `settings.json`. The
 caps also limit how much the model is shown: a very long message is shown
@@ -248,12 +253,18 @@ works. Everything under `data/` stays on this machine (it is not put in git).
 python -m jarvis.evals --model scripted-quiet
 python -m jarvis.evals --cases evals/cases/example-cases.json --businesses businesses --model scripted-quiet
 python -m jarvis.evals --model anthropic --judge
-python -m jarvis.evals --model gemini:gemini-3.5-flash-lite --judge --max-cost 2
+python -m jarvis.evals --model gemini:gemini-3.5-flash-lite --judge --max-cost 2 --cases evals/cases/example-cases.json --businesses businesses
+JARVIS_GEMINI_PAID_KEY=yes python -m jarvis.evals --model gemini:gemini-3.5-flash-lite --judge --max-cost 2
 ```
 
-The last line scores a Gemini model on the same cases and stops once about 2
-dollars are spent; the report shows the estimated cost. See "Other model
-providers" in `DESIGN.md`.
+The last two lines score a Gemini model and stop once about 2 dollars are
+spent; the report shows the estimated cost. The first of them sends only the
+invented cases to Google. The second sends the private cases and business
+folders: it is refused (exit code 2) without `JARVIS_GEMINI_PAID_KEY=yes`,
+and that may only be set once the owner has agreed and the key's Google
+Cloud project has billing switched on. A Gemini run starts with one line
+naming the cases file and the businesses folder that go to Google. See
+"Other model providers" in `DESIGN.md`.
 
 Without `--cases` it runs the private test file when there is one, else the
 invented example cases. `scripted-quiet` is a baseline that always stays

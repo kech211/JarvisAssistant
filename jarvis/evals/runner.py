@@ -5,8 +5,13 @@
     python -m jarvis.evals --model scripted-quiet          (smoke baseline)
     python -m jarvis.evals --model anthropic --judge
     python -m jarvis.evals --model gemini:<model id> --judge --max-cost 2
+                           --cases evals/cases/example-cases.json --businesses businesses
                            (Jarvis on a Gemini model, the judge stays as in
                             settings.json; stop once 2 dollars are spent)
+
+A Gemini model only gets the invented cases, as in the line above. The
+private ones go to Google only with JARVIS_GEMINI_PAID_KEY=yes in the
+environment: see gemini_guard in jarvis/live_client.py.
 
 One case can end in six ways:
   passed / failed  it ran and everything there is to check was checked
@@ -35,7 +40,7 @@ from typing import Any, Callable
 from jarvis import costs, locations
 from jarvis.context import RegistryError
 from jarvis.evals import adapter, grader, report
-from jarvis.live_client import is_gemini
+from jarvis.live_client import GeminiRefused, gemini_guard, is_gemini
 from jarvis.settings import Settings, load_settings
 from jarvis.types import MissingReply, ModelClient, ModelReply, Result
 
@@ -429,15 +434,21 @@ def run_cases(
     return records
 
 
-def check_cap(max_cost: float, models: set[str], settings: Settings) -> None:
-    """A cost cap only works when every model of the run has a price."""
+def check_cap(max_cost: float, models: set[str], settings: Settings) -> dict[str, str]:
+    """A cost cap only works when every model of the run has a price.
+    Returns which "prices" entry each model uses. A Gemini model needs an
+    entry under its exact id: Gemini ids of different models start alike
+    (gemini-3.5-flash, gemini-3.5-flash-lite), so the start is no guide."""
     if max_cost <= 0:
         raise ValueError("--max-cost must be more than 0 (dollars)")
-    unpriced = sorted(m for m in models if costs.price_for(m, settings.prices) is None)
+    entries = {m: (m if m in settings.prices else None) if is_gemini(m) else costs.price_entry(m, settings.prices)
+               for m in models}
+    unpriced = sorted(m for m, entry in entries.items() if entry is None)
     if unpriced:
         raise ValueError(f"--max-cost needs a price for every model of the run, and settings.json has none for: "
                          f"{', '.join(unpriced)}. Add it under \"prices\" (USD per million tokens), "
                          "or run without --max-cost.")
+    return entries
 
 
 def new_run_folder(parent: Path, now: datetime) -> Path:
@@ -472,6 +483,18 @@ def main(argv: list[str] | None = None) -> int:
                         help="start no new case once the run has spent this much (estimated from settings.json prices)")
     args = parser.parse_args(argv)
 
+    try:
+        settings = settings_for(args.model)
+        paid = paid_models(args.model, settings, args.judge)
+        # Before anything is read: may this data go to Google at all?
+        sending = gemini_guard(paid, cases=args.cases,
+                               businesses=args.businesses or locations.businesses_dir(adapter.REPO_ROOT))
+    except ValueError as exc:
+        print(f"Could not set up the model: {exc}", file=sys.stderr)
+        return 2
+    except GeminiRefused as refused:
+        print(refused, file=sys.stderr)
+        return 2
     if not Path(args.cases).exists():
         print(f"No test file at {args.cases}. Give one with --cases.", file=sys.stderr)
         return 2
@@ -498,13 +521,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"These ids are not in the test file: {', '.join(unknown)}", file=sys.stderr)
     handlers = [x.strip() for x in args.handlers.split(",") if x.strip()] or [*enabled, "none"]
     try:
-        settings = settings_for(args.model)
-        if args.max_cost is not None:
-            check_cap(args.max_cost, paid_models(args.model, settings, args.judge), settings)
+        price_entries = check_cap(args.max_cost, paid, settings) if args.max_cost is not None else {}
         model, replay_folder = build_client(args.model, settings)
     except (ValueError, ImportError) as exc:
         print(f"Could not set up the model: {exc}", file=sys.stderr)
         return 2
+    if sending:
+        print(sending, flush=True)
+    for name, entry in sorted(price_entries.items()):
+        print(f'{name}: priced by the settings.json entry "{entry}"', flush=True)
     spend = SpendMeter(model, settings, args.max_cost)
     out = Path(args.out) if args.out else new_run_folder(Path("evals/runs"), datetime.now())
 
