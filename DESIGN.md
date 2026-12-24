@@ -57,6 +57,10 @@ IncomingMessage
        unknown sender -> stored, attention row, stop (no model call)
   -> spoken to?                                fixed code: this message, or an
                                                earlier bubble of its burst
+  -> free route (no model call)                fixed code: a clear question about
+                                               the task list is answered from the
+                                               store and the message stops here
+                                               (see "The free route")
   -> router (model call 1)                     quiet, or exactly one specialist
        skipped (no call) when the business has one specialist enabled AND
        Jarvis was mentioned / replied to: goes straight to that specialist
@@ -71,6 +75,44 @@ IncomingMessage
   -> reply_policy.apply(...)                   fixed code decides what may be said
   -> outbox                                    reply text and/or reaction
 ```
+
+### The free route
+
+Before the router, fixed code (`jarvis/free_route.py`) answers CLEAR questions
+about the task list straight from the store, with no model call at all:
+
+- all open tasks: "apa (aja) yang belum beres", "list tugas", "daftar tugas",
+  "ada tugas apa aja", "tugas apa aja yang belum selesai";
+- one person's open tasks: "tugas <name> apa aja", "<name> ada tugas apa",
+  where the name resolves to exactly one member of this business
+  (`Business.find_member`), and the asker's own: "tugasku apa", "tugasku tinggal apa".
+
+It runs only when the trigger is a text message that itself mentions or
+replies to Jarvis, is the only undecided bubble of its burst, is at most 60
+characters without the mention, and matches one rule WHOLE after
+normalising (lower case, no punctuation, "yg"/"blm"/"apa saja"/... folded,
+a trailing "ya"/"dong"/"nih"/"ko"/"kak" dropped). Extra words (a date,
+"kemarin", "yang telat", a second question), an unknown or ambiguous name:
+no match, and the message goes to the router exactly as before. When in
+doubt it falls through.
+
+**The free route never writes a task.** Whether chat creates, changes or
+closes a task is always the model's decision. The free route only reads the
+tasks of the business the group belongs to and writes the same things a
+specialist reply does, in one transaction: an outbox row, the handled note
+`free_route:<rule name>`, and the message marked decided. The `Result` has
+`route == "free_route"`, `status == "handled"` and `model_calls == 0`.
+
+The reply is one opening line and one line per task (name, owner as the
+people list addresses them, day, "(telat)" when past its date, "(belum
+pasti)" for a "maybe" task), cut to whole lines within `max_reply_chars`
+and ended with "+N lagi" when lines were left out.
+
+To add a rule, append one entry to `RULES` in `jarvis/free_route.py`:
+`Rule(name, matcher, answer)`, where `matcher(text, business)` gets the
+normalised text and returns a match or None, and
+`answer(business, store, sender, now, match)` returns the reply text.
+Switch the whole route off with the cap `"free_route": false` in settings.json.
 
 ### One message is decided together or not at all
 The decide step (applying actions, the `attention` notes of the specialist,

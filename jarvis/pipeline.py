@@ -15,7 +15,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from jarvis import actions, reply_policy, router
+from jarvis import actions, free_route, reply_policy, router
 from jarvis.context import Registry
 from jarvis.knowledge import Knowledge
 from jarvis.settings import Settings, load_settings
@@ -153,6 +153,8 @@ class Jarvis:
             if bs.message(msg.group_id, msg.message_id)["decided"]:
                 return result  # the same message delivered twice is decided once
             mentioned = self._spoken_to(msg, bs)
+            if self._free_route(msg, found, bs, result):
+                return result  # answered by fixed code: no model call was made
             proposed = self._think(msg, found, bs, meter, searches, mentioned, result, notes)
             # Everything this message changes is saved together or not at all.
             # After a failure no task is left behind, the message is not
@@ -220,6 +222,32 @@ class Jarvis:
             if row["mentions_jarvis"] or (quoted and quoted["sender"] == "Jarvis"):
                 return True
         return False
+
+    def _free_route(self, msg: IncomingMessage, found, bs: BusinessStore, result: Result) -> bool:
+        """A clear question about the task list is answered from the store
+        by fixed code (free_route.py), with no model call. Only when this
+        message itself speaks to Jarvis and is the whole burst. It never
+        writes a task. False: go on to the router as always."""
+        caps = self.settings.caps
+        if not caps.get("free_route", True) or msg.kind != "text":
+            return False
+        quoted = bs.message(msg.group_id, msg.reply_to) if msg.reply_to else None
+        if not (msg.mentions_jarvis or (quoted and quoted["sender"] == "Jarvis")):
+            return False
+        since = msg.sent_at - timedelta(hours=float(caps["recent_window_hours"]))
+        if bs.waiting_before(msg.group_id, msg.message_id, since):
+            return False  # more bubbles in the burst: the model reads them together
+        answer = free_route.try_answer(found.business, bs, msg, found.member, int(caps["max_reply_chars"]))
+        if answer is None:
+            return False
+        rule, text = answer
+        with bs.transaction():
+            bs.add_outbox(group_id=msg.group_id, kind="text", text=text, in_reply_to=msg.message_id,
+                          at=msg.sent_at.isoformat(timespec="seconds"))
+            bs.set_handled_note(msg.group_id, msg.message_id, f"free_route:{rule}")
+            bs.mark_decided(msg.group_id, msg.message_id)
+        result.status, result.route, result.reply = "handled", "free_route", Reply(kind="answer", text=text)
+        return True
 
     def _think(self, msg: IncomingMessage, found, bs: BusinessStore, meter: _Meter, searches: _SearchMeter,
                mentioned: bool, result: Result, notes: list[dict[str, str]]) -> dict[str, Any] | None:
