@@ -305,3 +305,31 @@ def test_what_a_killed_run_left_behind_is_cleared_at_the_next_start(tmp_path, mo
 
 def test_phone_numbers_written_with_spaces_are_masked_too():
     assert compare._no_ids("member +62 812-3456-7890 and 120363000000000001@g.us") == "member <id> and <id>"
+
+
+def test_a_broken_case_shows_what_kind_of_error_it_was_and_nothing_of_its_text(tmp_path):
+    quota = ("ModelError: Gemini rate limit or quota reached: You exceeded your current quota. Quota exceeded for metric: "
+             "generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-3.5-flash-lite. "
+             "Please retry in 23.4s. RESOURCE_EXHAUSTED RAHASIA isi chat")
+    assert compare.error_kind(quota) == ("rate limit or quota, RESOURCE_EXHAUSTED, quota "
+                                         "generativelanguage.googleapis.com_generate_content_free_tier_requests, retry in 23s")
+    assert compare.error_kind("ModelError: Gemini API error 503: The model is currently experiencing high demand. "
+                              "UNAVAILABLE") == "API error, HTTP 503, UNAVAILABLE"
+    assert compare.error_kind("ModelError: connection to the Gemini API failed: The read operation timed out") == "timeout"
+    assert compare.error_kind("ModelError: the Gemini API rejected the request: unknown name responseJsonSchema "
+                              "INVALID_ARGUMENT") == "request rejected, INVALID_ARGUMENT"
+    assert compare.error_kind("ValueError: RAHASIA pelanggan bilang ...") == "other error"
+
+    def fake(command, **kw):
+        folder = Path(command[command.index("--out") + 1])
+        folder.mkdir(parents=True)
+        cases = [{"id": "E05", "state": "error", "error": quota}, {"id": "E08", "state": "error", "error": quota},
+                 {"id": "E09", "state": "error", "error": "ModelError: Gemini's reply is not valid JSON: RAHASIA"},
+                 {"id": "E01", "state": "passed", "error": None}]
+        (folder / "results.json").write_text(json.dumps({"cases": cases, "summary": {"error_ids": ["E05", "E08", "E09"]}}))
+        return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    out = run(tmp_path, env(JARVIS_COMPARE_MODELS="anthropic"), runner=fake)
+    assert "why broken: rate limit or quota, RESOURCE_EXHAUSTED, quota generativelanguage" in out
+    assert "retry in 23s: E05 E08" in out and "why broken: unusable reply: E09" in out
+    assert "RAHASIA" not in out and "exceeded your current" not in out

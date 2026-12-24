@@ -44,10 +44,10 @@ EXAMPLE_CASES = "evals/cases/example-cases.json"
 HOURS = 3600
 
 
-def _safe(name: Any) -> str:
+def _safe(name: Any, limit: int = 60) -> str:
     """A label, model name or case id as it may appear in a path or the log:
     letters, digits and - _ . only, short, and never a name made of dots."""
-    safe = "".join(ch if ch.isalnum() or ch in "-._" else "_" for ch in str(name))[:60]
+    safe = "".join(ch if ch.isalnum() or ch in "-._" else "_" for ch in str(name))[:limit]
     return safe if safe.strip(".") else "x"
 
 
@@ -218,6 +218,42 @@ def _no_ids(text: str) -> str:
     return re.sub(r"\+?\d[\d \-]{3,}\d[\w@.\-]*", "<id>", text)
 
 
+# What went wrong in a broken case, by fixed phrases of the model clients'
+# own error texts. Only these labels, an HTTP status, Google's status word,
+# the name of a quota and a waiting time are ever taken from an error text:
+# the rest of it could quote a prompt and stays on the server.
+ERROR_KINDS = (
+    ("rate limit", "rate limit or quota"), ("api key is missing or was refused", "key missing or refused"),
+    ("is anthropic_api_key set", "key missing or refused"), ("rejected the request", "request rejected"),
+    ("timed out", "timeout"), ("connection to", "connection failed"), ("blocked the prompt", "prompt blocked"),
+    ("output limit", "output limit reached"), ("stop_reason", "stopped early"), ("not valid json", "unusable reply"),
+    ("not a json object", "unusable reply"), ("no text", "unusable reply"), ("no candidates", "unusable reply"),
+    ("unexpected shape", "unusable reply"), ("api error", "API error"), ("has no model for role", "no model set"),
+    ("did not get to decide", "Jarvis did not decide"))
+GOOGLE_STATUS = ("RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INVALID_ARGUMENT", "PERMISSION_DENIED",
+                 "NOT_FOUND", "FAILED_PRECONDITION", "INTERNAL", "UNAUTHENTICATED")
+
+
+def error_kind(text: Any) -> str:
+    """One safe label for an error text, for example
+    "rate limit or quota, HTTP 429, RESOURCE_EXHAUSTED, quota ...free_tier..., retry in 23s"."""
+    text = str(text or "")
+    low = text.lower()
+    parts = [next((label for phrase, label in ERROR_KINDS if phrase in low), "other error")]
+    status = re.search(r"(?:HTTP|API error)\s+(\d{3})\b", text)
+    if status:
+        parts.append(f"HTTP {status.group(1)}")
+    parts += [word for word in GOOGLE_STATUS if re.search(rf"\b{word}\b", text)][:1]
+    quotas = sorted({_safe(q.strip('.,'), 120) for q in re.findall(r"[\w./-]*(?:free_tier|PerMinute|PerDay|per_minute|per_day)[\w./-]*",
+                                                  text)})
+    if quotas:
+        parts.append("quota " + " ".join(quotas[:3]))
+    wait = re.search(r"retry in (\d+(?:\.\d+)?)\s*s", low)
+    if wait:
+        parts.append(f"retry in {float(wait.group(1)):.0f}s")
+    return ", ".join(parts)
+
+
 def _give_way() -> None:
     os.nice(10)
 
@@ -260,6 +296,12 @@ def _show(folder: Path, model: str, out: Callable[[str], Any]) -> bool:
         by_state.setdefault(_safe(case.get("state")), []).append(_safe(case.get("id")))
     for state, ids in sorted(by_state.items()):
         out(f"{tag} {state}: {' '.join(ids)} ")
+    kinds: dict[str, list[str]] = {}
+    for case in cases:
+        if isinstance(case, dict) and case.get("error"):
+            kinds.setdefault(error_kind(case["error"]), []).append(_safe(case.get("id")))
+    for kind, ids in sorted(kinds.items()):
+        out(f"{tag} why broken: {kind}: {' '.join(ids)}")
     usd = sum(_num(case.get("usd")) for case in cases if isinstance(case, dict))
     unpriced = sorted({_safe(m) for case in cases if isinstance(case, dict) for m in (case.get("unpriced_models") or [])})
     out(f"{tag} Cost of this run: ${usd:.2f} (estimate from the prices in settings.json)"
