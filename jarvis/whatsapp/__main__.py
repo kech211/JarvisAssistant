@@ -105,10 +105,15 @@ def seal(args: argparse.Namespace) -> int:
     """Encrypt the private business folders into one file that may travel
     with the code. The key goes to a private file, never to the screen."""
     if not args.source or not args.key_file:
-        raise ConfigError("seal needs --from <folder with the business folders> and --key-file <private file>")
+        raise ConfigError("seal needs --from <folder with the business folders, or one file> and --key-file <private file>")
     key_file, out = Path(args.key_file), Path(args.out)
     key = key_file.read_text().strip() if key_file.is_file() else None
-    sealed, key = bundle.seal(Path(args.source), key)
+    if Path(args.source).is_file():  # one file, for example a private test file
+        if args.out == bundle.SEALED_FILE:
+            raise ConfigError("sealing one file needs --out, so it cannot replace the business bundle by mistake")
+        sealed, key = bundle.seal_file(Path(args.source), key)
+    else:
+        sealed, key = bundle.seal(Path(args.source), key)
     for path in (key_file, out):
         path.parent.mkdir(parents=True, exist_ok=True)
     with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as handle:
@@ -164,6 +169,10 @@ def serve(args: argparse.Namespace) -> int:
     loop: fix the setting and restart the project."""
     from jarvis.context import RegistryError
     from jarvis.whatsapp.waha import WahaDown, WahaUnknown
+    # A one-off model comparison, when asked for by a setting. Beside Jarvis, never instead of it.
+    from jarvis.whatsapp import compare
+    threading.Thread(target=compare.run, args=(Path(args.root), Path(args.db).parent, dict(os.environ)),
+                     daemon=True, name="model-comparison").start()
     while True:
         try:
             return _serve(args)
