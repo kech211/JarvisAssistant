@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from jarvis.gemini_client import error_kind
+
 OUTCOME_ORDER = ["new_task", "update", "done", "ask", "answer", "quiet"]
 # States of a case that was run and graded. "unjudged": the fixed checks
 # passed but nobody judged what the reply means, so it is not a pass yet.
@@ -49,6 +51,18 @@ def _group(records: list[dict[str, Any]], key: str, order: list[str] | None = No
     return {name: _rate([r for r in records if str(r[key]) == name]) for name in names}
 
 
+def _error_kinds(records: list[dict[str, Any]]) -> dict[str, int]:
+    """How many cases broke, per kind of failure, most frequent first. The
+    kind is the label of a Gemini error ("rate_limit", "busy", ...); anything
+    else is "other". Nothing else of the error text is used."""
+    counts: dict[str, int] = {}
+    for r in records:
+        if r["state"] == "error":
+            kind = error_kind(str(r.get("error") or "")) or "other"
+            counts[kind] = counts.get(kind, 0) + 1
+    return dict(sorted(counts.items(), key=lambda item: (-item[1], item[0] == "other", item[0])))
+
+
 def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
     """All the numbers of a run. Undecided cases never count in a pass rate."""
     decided = [r for r in records if r["decided"]]
@@ -60,6 +74,8 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
     calls = sum(r["model_calls"] for r in sent)
     tokens_in = sum(r["input_tokens"] for r in sent)
     tokens_out = sum(r["output_tokens"] for r in sent)
+    priced = [r["usd"] for r in sent if r.get("usd") is not None]
+    usd = sum(priced) if priced else None  # None: no call of this run had a price (or none was paid for)
     judged = [j for r in ran for j in r["needs_judge"]]
 
     def count(state: str) -> int:
@@ -87,6 +103,7 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
         },
         "pending_ids": [r["id"] for r in records if r["state"] == "pending"],
         "error_ids": [r["id"] for r in records if r["state"] == "error"],
+        "error_kinds": _error_kinds(records),
         "not_built_ids": [r["id"] for r in records if r["state"] == "not_built"],
         "model_use": {
             "messages": len(sent),
@@ -96,6 +113,10 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
             "calls_per_message": round(calls / len(sent), 2) if sent else 0,
             "input_tokens_per_message": round(tokens_in / len(sent)) if sent else 0,
             "output_tokens_per_message": round(tokens_out / len(sent)) if sent else 0,
+            # Estimated from the prices in settings.json; judge calls are in the dollars, not in the tokens above.
+            "usd": usd,
+            "usd_per_message": usd / len(sent) if usd is not None else None,
+            "unpriced_models": sorted({m for r in sent for m in r.get("unpriced_models") or []}),
         },
         # Passed the fixed checks, but the real test of the reply is its
         # meaning and nobody judged that yet. Not passes.
@@ -123,6 +144,9 @@ def summary_text(summary: dict[str, Any], info: dict[str, Any] | None = None) ->
     s = summary
     c = s["counts"]
     lines = []
+    if info.get("stopped_at_cap"):
+        lines += [f"Stopped at the cost cap of ${info['max_cost']:.2f}: {len(info['stopped_at_cap'])} cases were "
+                  f"NOT run ({_ids(info['stopped_at_cap'])}). The numbers below are for the cases that ran.", ""]
     full, fixed = s["decided"], s["decided_fixed_checks_only"]
     lines.append("Decided cases checked in full: "
                  + (f"{full['passed']} of {full['ran']} passed ({full['percent']:.0f}%)" if full["ran"] else "none"))
@@ -172,6 +196,12 @@ def summary_text(summary: dict[str, Any], info: dict[str, Any] | None = None) ->
                  f"({m['calls_per_message']} per message); "
                  f"{m['input_tokens']} tokens in, {m['output_tokens']} out "
                  f"(about {m['input_tokens_per_message']} in and {m['output_tokens_per_message']} out per message).")
+    if m.get("unpriced_models"):
+        lines.append("Tokens NOT in the cost (no price in settings.json for): " + ", ".join(m["unpriced_models"]))
+    if m.get("usd") is not None:
+        lines.append(f"Estimated cost: ${m['usd']:.4f} for {m['messages']} messages "
+                     f"(${m['usd_per_message']:.4f} per message){', judge calls included' if info.get('judge') else ''}. "
+                     "An estimate from the prices typed into settings.json.")
     j = s["meaning_checks"]
     if j["total"]:
         lines.append(f"Replies judged by meaning: {j['total']} "
@@ -259,6 +289,10 @@ def report_markdown(records: list[dict[str, Any]], summary: dict[str, Any], info
 
     errors = [r for r in records if r["state"] == "error"]
     if errors:
+        out += ["## Why cases broke", "", "| Kind | Cases |", "|---|---|"]
+        out += [f"| {kind} | {count} |" for kind, count in _error_kinds(records).items()]
+        out += ["", "rate_limit: more requests than the key's quota allows (try `--pause 5`). busy: Google's "
+                "servers were overloaded. timeout: no answer in time. other: not a labelled Gemini error.", ""]
         out += [f"## Errors ({len(errors)})", ""]
         for r in errors:
             out.append(f"- **{r['id']}** {r['title']}: {_one_line(r['error'] or '')}")

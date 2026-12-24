@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -77,10 +78,19 @@ def documents_shown(knowledge: Knowledge, max_chars: int, prompt: str = "sop_exp
 def documents_text(kept: list[tuple[str, str]], left_out: list[str]) -> str:
     """The documents as the prompt shows them. Documents left out for size
     are named, so the model knows there is more than it can see."""
-    parts = [f'<document name="{name}">\n{text}\n</document>' for name, text in kept]
+    parts = [f'<document name="{_no_blocks(name)}">\n{_no_blocks(text)}\n</document>' for name, text in kept]
     if left_out:
-        parts.append("(not shown: " + ", ".join(left_out) + ")")
+        parts.append("(not shown: " + ", ".join(_no_blocks(name) for name in left_out) + ")")
     return "\n\n".join(parts) or "(no documents yet)"
+
+
+_BLOCK_MARKS = re.compile(r"</document>|<document|</?chat>|</?open_tasks>|</?calendar>", re.IGNORECASE)
+
+
+def _no_blocks(text: str) -> str:
+    """A document must not be able to close its own block or open another:
+    those sequences, and only those, are escaped the way chat text is."""
+    return _BLOCK_MARKS.sub(lambda found: _safe(found.group()), text)
 
 
 def _part(root: Path, name: str) -> str:

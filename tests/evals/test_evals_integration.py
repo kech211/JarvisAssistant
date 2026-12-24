@@ -82,3 +82,20 @@ def test_the_adapter_reads_businesses_from_the_environment(monkeypatch):
     monkeypatch.setenv("JARVIS_BUSINESSES_DIR", str(FIXTURES))
     jarvis = adapter.default_make_jarvis(ScriptedClient([]))
     assert sorted(b.key for b in jarvis.registry.all()) == ["demo-bakery", "demo-toko"]
+
+
+def test_a_case_answered_by_the_free_route_runs_and_grades_with_no_model_call(case_by_id):
+    from jarvis.evals import runner
+    case = dict(case_by_id["E01"], id="F01", title="Asked for the list",
+                open_tasks=[{"id": "T1", "name": "Antar cat", "owner": "Dimas"}],
+                chat=[{"time": "09.12", "from": "Santi", "type": "text", "text": "@Jarvis list tugas",
+                       "mentions": ["Jarvis"]}],
+                expected={"outcome": "answer", "actions": [], "reply": {"kind": "answer"}, "handler": "free_route"})
+    client = ScriptedClient([])  # no replies: a model call would fail
+    result = adapter.play_case(case, client, EXAMPLE)
+    assert (result.status, result.route, result.model_calls) == ("handled", "free_route", 0)
+    assert client.calls == [] and "Antar cat" in result.reply.text
+    graded = grader.grade(case, result)
+    assert graded.check("handler").ok and graded.check("handler").got == "free_route"
+    record = runner.run_case(case, ScriptedClient([]), make_jarvis=EXAMPLE)
+    assert record["state"] != "error" and record["handler_ok"] is True and record["model_calls"] == 0

@@ -29,6 +29,7 @@ DEFAULT_CAPS = {
     "max_knowledge_chars": 60000,  # knowledge documents in a prompt; over this, later documents are left out whole
     "max_search_results": 4,  # web results shown to the Researcher
     "max_search_result_chars": 300,  # each of them is cut at this length
+    "free_route": True,  # clear questions about the task list are answered by fixed code, no model call
     "sqlite_busy_timeout_ms": 5000,  # how long a write waits when another program holds the database
 }
 CACHE_TTLS = ("5m", "1h", "off")

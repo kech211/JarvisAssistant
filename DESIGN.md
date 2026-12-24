@@ -57,6 +57,10 @@ IncomingMessage
        unknown sender -> stored, attention row, stop (no model call)
   -> spoken to?                                fixed code: this message, or an
                                                earlier bubble of its burst
+  -> free route (no model call)                fixed code: a clear question about
+                                               the task list is answered from the
+                                               store and the message stops here
+                                               (see "The free route")
   -> router (model call 1)                     quiet, or exactly one specialist
        skipped (no call) when the business has one specialist enabled AND
        Jarvis was mentioned / replied to: goes straight to that specialist
@@ -71,6 +75,44 @@ IncomingMessage
   -> reply_policy.apply(...)                   fixed code decides what may be said
   -> outbox                                    reply text and/or reaction
 ```
+
+### The free route
+
+Before the router, fixed code (`jarvis/free_route.py`) answers CLEAR questions
+about the task list straight from the store, with no model call at all:
+
+- all open tasks: "apa (aja) yang belum beres", "list tugas", "daftar tugas",
+  "ada tugas apa aja", "tugas apa aja yang belum selesai";
+- one person's open tasks: "tugas <name> apa aja", "<name> ada tugas apa",
+  where the name resolves to exactly one member of this business
+  (`Business.find_member`), and the asker's own: "tugasku apa", "tugasku tinggal apa".
+
+It runs only when the trigger is a text message that itself mentions or
+replies to Jarvis, is the only undecided bubble of its burst, is at most 60
+characters without the mention, and matches one rule WHOLE after
+normalising (lower case, no punctuation, "yg"/"blm"/"apa saja"/... folded,
+a trailing "ya"/"dong"/"nih"/"ko"/"kak" dropped). Extra words (a date,
+"kemarin", "yang telat", a second question), an unknown or ambiguous name:
+no match, and the message goes to the router exactly as before. When in
+doubt it falls through.
+
+**The free route never writes a task.** Whether chat creates, changes or
+closes a task is always the model's decision. The free route only reads the
+tasks of the business the group belongs to and writes the same things a
+specialist reply does, in one transaction: an outbox row, the handled note
+`free_route:<rule name>`, and the message marked decided. The `Result` has
+`route == "free_route"`, `status == "handled"` and `model_calls == 0`.
+
+The reply is one opening line and one line per task (name, owner as the
+people list addresses them, day, "(telat)" when past its date, "(belum
+pasti)" for a "maybe" task), cut to whole lines within `max_reply_chars`
+and ended with "+N lagi" when lines were left out.
+
+To add a rule, append one entry to `RULES` in `jarvis/free_route.py`:
+`Rule(name, matcher, answer)`, where `matcher(text, business)` gets the
+normalised text and returns a match or None, and
+`answer(business, store, sender, now, match)` returns the reply text.
+Switch the whole route off with the cap `"free_route": false` in settings.json.
 
 ### One message is decided together or not at all
 The decide step (applying actions, the `attention` notes of the specialist,
@@ -128,7 +170,9 @@ jarvis/
   store.py          SQLite. Store (admin) and BusinessStore (bound to one business)
   knowledge.py      loads a business's documents (bound to one business)
   models.py         ModelClient protocol, ScriptedClient, ReplayClient
-  anthropic_client.py   the real client (official `anthropic` SDK)
+  anthropic_client.py   the real client for Claude (official `anthropic` SDK)
+  gemini_client.py      the real client for Google's Gemini models (standard library only)
+  live_client.py        picks one of the two per role, by the model id in settings.json
   websearch.py      WebSearcher protocol, FixedSearcher, NoSearcher, AnthropicWebSearcher
   privacy.py        the gate every web search query must pass
   router.py         model call 1
@@ -213,7 +257,8 @@ stops loading with "business folder not found" and the path.
 `private_terms` is optional: words that must never appear in a web search
 (a supplier, a project name). Loading fails loudly if two businesses claim
 the same group id. Real WhatsApp ids come from a git-ignored `local/ids.json`
-overlay keyed by business and member name (optional file).
+overlay keyed by business and member name (optional file). The live program
+and the simulator read it; the evals never do (see "Evals").
 
 ## Storage (SQLite, one file)
 
@@ -410,7 +455,10 @@ table has it), or `"off"` (no `cache_control`). A system prompt shorter than
 the model's minimum cacheable size is silently not cached: the sign is
 `cache_write_tokens` staying 0.
 
-Measured on the live group (24 Dec 2026): Indonesian chat and these prompts come to about 2 characters per token, so the Assistant's prompt is about 9,000 tokens and one uncached call costs about 2 cents. Writing the cache costs a quarter more than plain input and only pays when more than about 1 call in 5 comes within five minutes of the previous one. In the group's real week it was 1 in 11, so the shipped settings switch the cache off for the Assistant. Set it back to `"5m"` if the cost table shows many calls close together.
+Measured on the live group (24 Dec 2026): Indonesian chat and these prompts come to about 2 characters per token, so the Assistant's prompt is about 9,000 tokens and one uncached call costs about 2 cents. Writing the cache costs a quarter more than plain input and pays when more than about 1 call in 5 comes within five minutes of the previous one. The first live day showed 5 of 9 Assistant calls reading the cache (chat comes in clusters), so the cache stays on (`"5m"`, the default). An estimate from the test cases had said 1 in 11; it was wrong, and the cache was off for a few hours on that basis. Check the cost table before changing this again.
+
+Tried on 24 Dec 2026 and not kept: letting the router pick one or two documents for a rule question. In the test it picked a single document 21 times out of 22 and four answers lost a needed detail.
+If retried: require descriptions ('About:' lines) in each document and score it before shipping.
 
 ## The model contract
 
@@ -435,8 +483,174 @@ carries everything that changes. Clients:
   missing key (the SDK raises a bare `TypeError`) becomes the same clear
   `ModelError` as a refused one: "set ANTHROPIC_API_KEY".
 
+- `GeminiClient` and `LiveClient`: see "Other model providers" below.
+
 A model error of any kind never crashes `handle`: it becomes an `attention`
 row and `Result.status == "error"`.
+
+## Other model providers
+
+Any role can run on a Google Gemini model instead of Claude, so the two can
+be scored on the same test cases and their cost compared. The shipped
+`settings.json` uses Claude for every role; nothing changes until a model id
+in it is changed.
+
+- **How the provider is chosen.** By the model id in `settings.json` under
+  `models`: an id that starts with `gemini-` goes to Google
+  (`GeminiClient`), every other id goes to Claude (`AnthropicClient`).
+  `LiveClient` (`jarvis/live_client.py`) holds both and picks per role. It
+  builds a provider's client only when a role first needs it, so with
+  Claude-only settings no Gemini key is looked for. The web search step
+  (role `searcher`) is Claude only. `effort` applies to both: for Gemini
+  it becomes the thinking level (see "The request" below).
+- **What may go to Google (fixed code, `gemini_guard` in
+  `jarvis/live_client.py`).** Real chat and private documents may only go
+  to a Gemini model when the owner has agreed and the key is a paid-tier
+  key (Google may use what a free-tier key sends to improve its products).
+  The evals and the simulator both call the guard before anything is read
+  or sent. Whenever a Gemini model would get data and the cases file is not
+  `<repo>/evals/cases/example-cases.json` or the businesses folder is not
+  `<repo>/businesses`, the run is refused with exit code 2, unless the
+  environment variable `JARVIS_GEMINI_PAID_KEY` is exactly `yes`. The
+  refusal names the two ways out: set the variable (only after the owner
+  agreed and the key's Google Cloud project has billing switched on), or
+  run the invented cases with
+  `--cases evals/cases/example-cases.json --businesses businesses`. Note
+  that the default cases file and businesses folder are the private ones
+  when they are here, so a Gemini run without those two options is refused.
+  A Gemini run that is allowed starts with one line naming the cases file
+  and the businesses folder that go to Google. The guard cannot know what a
+  typed line or a `--script` file of the simulator holds: use invented chat
+  there too. A new program that builds a `LiveClient` must call the guard
+  first.
+- **The key.** Only in the environment variable `GEMINI_API_KEY`
+  (`export GEMINI_API_KEY=...`). It is sent in a request header, never in a
+  web address, and is never printed or written to a file. A missing key is a
+  `ModelError` that says so.
+- **First thing to run on a server:**
+  `python -m jarvis.gemini_client --check [model id]` (default
+  `gemini-3.5-flash-lite`). It sends one tiny request and prints whether it
+  worked, which JSON spelling the server accepted, and the tokens used. It
+  asks for thinking level `low`.
+- **The request.** `POST .../v1beta/models/<model>:generateContent` with
+  `systemInstruction`, one user turn in `contents`, and `generationConfig`
+  holding `maxOutputTokens` and the JSON Schema, passed unchanged.
+  `maxOutputTokens` is the role's `max_output_tokens`, but never less than
+  4000: thinking counts as output, so the router's 2000 could be used up
+  before the answer starts.
+  **Thinking.** Left alone, a Gemini 3.x Flash model thinks at level "high":
+  slow (the first check of `gemini-3.8-flash` timed out) and billed as
+  output. So the role's `effort` from `settings.json` is sent as
+  `generationConfig.thinkingConfig.thinkingLevel`: `low` -> `low`, `medium`
+  -> `medium`, `high`, `xhigh` and `max` -> `high`. A role with no `effort`
+  (or a value not in that list) sends no `thinkingConfig`. Not every model
+  takes every level: when the HTTP 400 names the setting (`thinkingConfig`,
+  `thinkingLevel`, `thinking_config`, `thinking_level` or "thinking level")
+  and a level was sent, the client tries once without `thinkingConfig`, and
+  when that works it remembers, for as long as it lives, that this model does
+  not take this level, and says so in one line on stderr.
+  **JSON output.** Google's documentation shows two spellings for
+  JSON output: form A (`responseMimeType` + `responseJsonSchema`) and form B
+  (`responseFormat.text` with `mimeType` and `schema`). The client sends
+  form A. Only when the HTTP 400 points at those fields (it mentions
+  `responseJsonSchema`, `responseMimeType`, "Unknown name" or "Cannot find
+  field") it tries form B once, and then remembers which one worked for as
+  long as it lives. Any other 400 is reported at once. A 400 saying the key
+  is not valid (`API_KEY_INVALID`, "API key not valid") is the same
+  missing-or-refused-key error as a 401 or 403, with no second request.
+  The two fallbacks are separate and each happens at most once in a call.
+  Timeout 180 seconds (`TIMEOUT_SECONDS`); the error then says the model
+  took longer than that. Redirects are not followed, so the key header is
+  never sent to another address.
+- **Waiting and trying again.** At most 2 times in one call (`MAX_RETRIES`)
+  the same request is sent again:
+  - HTTP 429 (too many requests): after the time Google asks for. That is
+    the `retryDelay` ("17s", "17.5s") of the `google.rpc.RetryInfo` entry in
+    `error.details`, or the `Retry-After` response header in seconds; the
+    longer one when both are there, 20 seconds when neither is. When Google
+    asks for more than 60 seconds (a per-day quota, say) there is no retry:
+    the error is raised at once.
+  - HTTP 500, 503, 504 (busy): after 5 seconds, then after 15.
+  - A timeout: once, without waiting. So a model that never answers costs
+    two times 180 seconds.
+  Nothing else is tried again (a broken connection, a refused key, a 400).
+  With the two fallbacks above, one call never sends more than 5 requests
+  (`MAX_REQUESTS_PER_CALL`); `requests` counts every one. Each wait is one
+  line on stderr (model, HTTP status, seconds). The waiting goes through the
+  `sleep` argument of `GeminiClient`, so tests do not wait.
+- **Error texts.** Every error of the client for a request starts with
+  `Gemini [<kind>]`, so a log or report can count failures by kind without
+  showing anything else. The kinds (`ERROR_KINDS`): `rate_limit` (429),
+  `busy` (500, 503, 504), `timeout`, `key` (missing key, 401, 403, or a 400
+  saying the key is not valid), `rejected` (any other 400), `blocked`
+  (prompt blocked, or an empty reply that ended for `SAFETY`, `RECITATION`,
+  `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII` or `LANGUAGE`), `no_text`,
+  `output_limit`, `bad_json`, `shape`, `connection`, and `http_<status>`
+  for any other HTTP status. An HTTP error goes on with `HTTP <status>`,
+  Google's own status word when it sends one, and for a 429 the quota ids
+  it names: `Gemini [rate_limit] HTTP 429 RESOURCE_EXHAUSTED
+  quota=<quotaId>,...: <Google's message>`. Google's message is cut to 300
+  characters, after the key is masked. `error_kind(text)` reads the kind
+  back from such a text (also when other words stand before the label) and
+  gives `None` for any other text. The one error without a label is
+  "settings.json has no model for role", which is about the settings and is
+  raised before anything is sent.
+- **The answer.** The text parts of the first candidate are joined (thinking
+  parts are skipped) and read as one JSON object. A blocked prompt, no
+  candidate, an answer cut off at the output limit, text that is not a
+  JSON object, or a reply of an unexpected shape is a `ModelError`, with
+  the tokens it cost attached, exactly as for Claude. A timeout, a broken
+  connection or a bad address is a `ModelError` too; the key is masked in
+  every error message.
+- **Tokens.** Input is `promptTokenCount` (the whole prompt, cached part
+  included), cached is `cachedContentTokenCount`, output is
+  `candidatesTokenCount` + `thoughtsTokenCount` (thinking is billed as
+  output). Gemini caches by itself and has no cache-write fee, so
+  `cache_write_tokens` is always 0. The model name logged is the id from
+  `settings.json`, so the price table always finds it.
+- **Prices** (in `settings.json`, USD per million tokens: input / output /
+  cache read; cached tokens are priced at cache read, the rest of the prompt
+  at input): `gemini-3.5-flash-lite` 0.30 / 2.50 / 0.03;
+  `gemini-3.8-flash` 0.75 / 3.75 / 0.075, **which Google raises to
+  1.50 / 7.50 / 0.15 on 1 January 2027: change `settings.json` on that
+  day**; `gemini-helium` 1.50 / 7.50 / 0.075. Typed in by hand, like the
+  Claude prices.
+- **Comparing on the test cases:**
+  `python -m jarvis.evals --model gemini:<model id> --judge --max-cost 2 --cases evals/cases/example-cases.json --businesses businesses`
+  (the invented cases; for the private ones leave the last two options out
+  and put `JARVIS_GEMINI_PAID_KEY=yes` in the environment, see above)
+  runs every Jarvis role (`router`, `assistant`, `sop_expert`,
+  `researcher_query`, `researcher`) on that Gemini model. The judge keeps
+  the `judge` model from `settings.json` (Claude, needs
+  `ANTHROPIC_API_KEY`); without `--judge` no Claude call is made.
+  `--max-cost <dollars>` adds up the estimated cost of every call (judge
+  included) and starts no new case once the amount is reached; the report
+  is written for the cases that ran and says that it stopped at the cap and
+  which cases were left out. The case that crosses the cap is finished, so
+  the run can end slightly above it. With `--max-cost`, a run whose models
+  are not all in the price table is refused at the start, and the run
+  prints which price entry each paid model uses. A Claude id may match an
+  entry by its start (the API adds a date); a `gemini-` id needs an entry
+  under exactly its own name, because different Gemini models start alike.
+  The cost line of the report says "judge calls included" only when
+  `--judge` was given. The report shows
+  the estimated dollars and dollars per message whenever prices are known.
+  `--model anthropic` has the same cap and the same dollars.
+- **Pacing and failures in the test run.** `--pause <seconds>` (default 0)
+  waits that long between two cases that are sent to Jarvis; a free-tier or
+  new key with a small requests-per-minute quota may need `--pause 5`. When
+  cases broke while running, the report has a table "Why cases broke": the
+  broken cases counted per kind (`error_kind` of the error, `other` when it
+  has no Gemini label), and nothing else of the error text. The same counts
+  are in `results.json` under `summary.error_kinds`.
+
+**Privacy rule.** Google's terms (effective 23 March 2026) allow Google to
+use what is sent with a FREE-tier key to improve its products, and to have
+people read it. This does not apply to a key from a Cloud project that has
+billing switched on. So: real chat and the private test cases may only be
+sent with a paid-tier key that the owner has agreed to. The invented example
+cases are fine with either kind of key. The code enforces this: see "What
+may go to Google" above.
 
 ### Router output
 ```json
@@ -803,7 +1017,10 @@ pipeline and grades it (`jarvis/evals/`).
   `business` name in lower case. The adapter runs each case in that
   business's first group, sends each chat line from the first id of the
   member named in `from`, and gives the Researcher a `FixedSearcher` with the
-  case's `web_results`. Nothing in the harness names a business.
+  case's `web_results`. Nothing in the harness names a business. The evals never
+  read `local/ids.json`: on a server that file names the real business,
+  which need not be in the folder given with `--businesses`, and a case
+  uses the ids in `business.json` anyway.
 - `--handlers` defaults to every specialist switched on for the business
   (plus `none`, the cases where nobody should answer). A case meant for a
   handler that is not switched on is reported as "not built yet". Handler
@@ -812,6 +1029,8 @@ pipeline and grades it (`jarvis/evals/`).
   `--judge`, or a person) says the reply conveys it. Without a verdict it is
   "unjudged": reported apart and in neither side of the pass rate.
 - A rejected action fails the case, whatever else was right.
+- `--model gemini:<model id>` and `--max-cost <dollars>`: see "Other model
+  providers".
 - Undecided cases are reported apart and kept out of the pass rate.
 - The tests prove on the example cases (always) and on the private test file
   (when present) that a perfect result passes every case and that the

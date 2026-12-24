@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from jarvis import actions, reply_policy, router
+from jarvis import actions, free_route, reply_policy, router
 from jarvis.context import Registry
 from jarvis.knowledge import Knowledge
 from jarvis.routines import ensure_routines
@@ -33,7 +33,7 @@ log = logging.getLogger("jarvis")
 
 # Notes that describe the business's files, not one message: written once per distinct text.
 # ("search_limit_reached" has the date in its text, so it is written once per day.)
-ONCE_PER_DETAIL = ("knowledge_too_large", "knowledge_unreadable", "search_limit_reached")
+ONCE_PER_DETAIL = ("knowledge_too_large", "knowledge_unreadable", "search_limit_reached", "free_route_error")
 
 
 # A message whose own time is further than this from the real clock (a backlog
@@ -123,15 +123,18 @@ class _SearchMeter:
 
 class Jarvis:
     def __init__(self, root: Path | str, db_path: Path | str, model: ModelClient, settings: Settings | None = None,
-                 businesses_dir: Path | str | None = None, searcher: WebSearcher | None = None):
+                 businesses_dir: Path | str | None = None, searcher: WebSearcher | None = None,
+                 local_ids: bool = True):
         """`root` holds prompts/, settings.json and local/. The business
         folders are read from `businesses_dir` (default: <root>/businesses),
         so private business data can live outside the code. `searcher` is
-        the web search the Researcher may use (default: none set up)."""
+        the web search the Researcher may use (default: none set up).
+        `local_ids=False` leaves the real WhatsApp ids in local/ids.json
+        unread (the evals)."""
         self.searcher: WebSearcher = searcher or NoSearcher()
         self.root = Path(root)
         self.settings = settings or load_settings(self.root)
-        self.registry = Registry.load(self.root, businesses_dir)
+        self.registry = Registry.load(self.root, businesses_dir, local_ids=local_ids)
         self.store = Store(db_path, busy_timeout_ms=int(self.settings.caps["sqlite_busy_timeout_ms"]))
         self.model = model
         self.ignored_unknown_groups = 0
@@ -172,6 +175,8 @@ class Jarvis:
             if bs.message(msg.group_id, msg.message_id)["decided"]:
                 return result  # the same message delivered twice is decided once
             mentioned = self._spoken_to(msg, bs)
+            if self._free_route(msg, found, bs, result, notes):
+                return result  # answered by fixed code: no model call was made
             proposed = self._think(msg, found, bs, meter, searches, mentioned, result, notes)
             # Everything this message changes is saved together or not at all.
             # After a failure no task is left behind, the message is not
@@ -239,6 +244,38 @@ class Jarvis:
             if row["mentions_jarvis"] or (quoted and quoted["sender"] == "Jarvis"):
                 return True
         return False
+
+    def _free_route(self, msg: IncomingMessage, found, bs: BusinessStore, result: Result,
+                    notes: list[dict[str, str]]) -> bool:
+        """A clear question about the task list is answered from the store
+        by fixed code (free_route.py), with no model call. Only when this
+        message itself speaks to Jarvis and is the whole burst. It never
+        writes a task. False: go on to the router as always."""
+        caps = self.settings.caps
+        if not caps.get("free_route", True) or msg.kind != "text":
+            return False
+        quoted = bs.message(msg.group_id, msg.reply_to) if msg.reply_to else None
+        if not (msg.mentions_jarvis or (quoted and quoted["sender"] == "Jarvis")):
+            return False
+        since = msg.sent_at - timedelta(hours=float(caps["recent_window_hours"]))
+        if bs.waiting_before(msg.group_id, msg.message_id, since):
+            return False  # more bubbles in the burst: the model reads them together
+        try:
+            answer = free_route.try_answer(found.business, bs, msg, found.member, int(caps["max_reply_chars"]))
+        except Exception as err:  # a fault in fixed code must not cost the person their answer: the model takes it
+            log.exception("free route failed on %s", msg.message_id)
+            notes.append({"kind": "free_route_error", "detail": f"{type(err).__name__}: {err}"})
+            return False
+        if answer is None:
+            return False
+        rule, text = answer
+        with bs.transaction():
+            bs.add_outbox(group_id=msg.group_id, kind="text", text=text, in_reply_to=msg.message_id,
+                          at=msg.sent_at.isoformat(timespec="seconds"))
+            bs.set_handled_note(msg.group_id, msg.message_id, f"free_route:{rule}")
+            bs.mark_decided(msg.group_id, msg.message_id)
+        result.status, result.route, result.reply = "handled", "free_route", Reply(kind="answer", text=text)
+        return True
 
     def _think(self, msg: IncomingMessage, found, bs: BusinessStore, meter: _Meter, searches: _SearchMeter,
                mentioned: bool, result: Result, notes: list[dict[str, str]]) -> dict[str, Any] | None:
