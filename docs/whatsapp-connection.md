@@ -53,6 +53,13 @@ python -m jarvis.whatsapp status
 test group; it learns the group id, each person's id and Jarvis's own ids,
 and writes the two local files with sending off.
 
+While `discover` listens, each name is saved as it is heard
+(`local/learning.json`), so a restart only needs the people still missing.
+A person named in `JARVIS_SETUP_NAMES` who was away can write the same code
+words later, while Jarvis runs: they are added to `local/ids.json` and
+nobody else has to write again. Only a name without any id can be learned
+this way, and only by a sender who is nobody yet.
+
 `serve` is for a server without a terminal (see
 `deploy/docker-compose.hostinger.yml`): it unpacks the private business
 folders (see below), runs `discover` when the

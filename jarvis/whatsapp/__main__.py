@@ -233,6 +233,8 @@ def discover(args: argparse.Namespace) -> int:
     print(f"\nIn the test group, each person now writes:  {CODE} <name> @Jarvis   (tag Jarvis for real)")
     print(f"Names: {', '.join(names.values())}. Listening for {args.minutes:g} minutes"
           + (f", or until {len(wanted)} people were heard.\n" if wanted else "; Ctrl+C when everyone is done.\n"), flush=True)
+    if args.force:
+        learn.clear_progress(root)
     # What was heard before a restart is kept: those people need not write again.
     groups, more_ids, members = learn.load_progress(root, business.key, args.group_name)
     members = {name: ids for name, ids in members.items() if name in names.values()}
@@ -280,14 +282,9 @@ def discover(args: argparse.Namespace) -> int:
         if sock is not None:
             sock.close()
     if len(groups) != 1 or not members:
+        learn.clear_progress(root)  # never start the next try from notes that cannot be used
         raise ConfigError(f"expected the code words from exactly one group, heard {len(groups)}. Nothing was written.")
-    local.mkdir(parents=True, exist_ok=True)
-    (local / "whatsapp.json").write_text(json.dumps(
-        {"session": cfg.session, "listen_groups": sorted(groups), "dry_run": True}, indent=1), encoding="utf-8")
-    (local / "ids.json").write_text(json.dumps({business.key: {
-        "groups": {args.group_name: sorted(groups)}, "jarvis": sorted(jarvis_ids),
-        "members": {name: sorted(ids) for name, ids in members.items()}}}, indent=1), encoding="utf-8")
-    learn.clear_progress(root)
+    learn.write_result(root, cfg.session, business.key, args.group_name, groups, jarvis_ids, members)
     print(f"\nWritten: local/whatsapp.json and local/ids.json ({len(members)} people, {len(jarvis_ids)} ids for Jarvis)."
           "\nSending is still OFF. Set \"dry_run\": false in local/whatsapp.json when you want Jarvis to answer.")
     return 0

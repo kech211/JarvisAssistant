@@ -185,24 +185,33 @@ class Connection:
                 raise ConfigError("a group in listen_groups belongs to no business. Add its id to local/ids.json.")
             self._business[group] = found.business
 
-    def _learn_late(self, business: Any, msg: events.WaMessage) -> bool:
-        """Someone who was away when the ids were learned writes the code
-        words now. True when the message was the code words of a person who
-        got their id by it (the message is then not a chat message to decide)."""
-        if not self._learn_names or msg.from_me or msg.sender_id in business.jarvis_ids:
-            return False
+    def _claim(self, business: Any, msg: events.WaMessage) -> str | None:
+        """The name a message claims with the code words, when that is
+        allowed: the name is asked for and has no id at all, and the sender
+        is nobody yet. A taken name is never taken over, and somebody who is
+        known (under any form of their id) cannot become a second person."""
+        if not self._learn_names or msg.from_me:
+            return None
         open_names = {m.name.lower(): m.name for m in business.members if not m.ids and m.name.lower() in self._learn_names}
         name = learn.claimed_name(msg.text, open_names)
-        if name is None or business.member_by_sender(msg.sender_id) is not None:
-            return False  # no such open name, or the sender is somebody already: a taken name is never taken over
+        if name is None:
+            return None
+        known = {events.local_part(i) for i in business.jarvis_ids} | {
+            events.local_part(i) for m in business.members for i in m.ids}
+        return None if events.local_part(msg.sender_id) in known else name
+
+    def _learn_late(self, business: Any, name: str, sender_id: str) -> None:
+        """Write the person down and read the people again, so the brain
+        knows this sender from the next message on."""
         root = self.jarvis.root
-        if not learn.add_member_id(root, business.key, name, msg.sender_id):
-            return False
-        # Read the people again, so the brain knows this sender from the next message on.
-        self.jarvis.registry = Registry.load(root, business.folder.parent)
-        self._map_groups()
+        try:
+            learn.add_member_id(root, business.key, name, sender_id)  # False: on disk already, the reload still matters
+            self.jarvis.registry = Registry.load(root, business.folder.parent)
+            self._map_groups()
+        except Exception as err:  # a full disk, a broken file: Jarvis goes on as before
+            log.warning("could not learn %s from the code words (%s)", name, type(err).__name__)
+            return
         log.info("learned %s from the code words (late); nobody else changed", name)
-        return True
 
     def tick(self) -> None:
         """One round of work. Safe to call as often as you like."""
@@ -259,6 +268,17 @@ class Connection:
             for row in rows:
                 self.state.finish_inbox(row["id"], "ignored")
             return
+        # Code words of a person who was away when the ids were learned are
+        # taken out first: they are not chat, and must not wake or silence the rest.
+        for row in list(rows):
+            name = self._claim(business, row["message"])
+            if name:
+                self._learn_late(business, name, row["message"].sender_id)
+                self.state.finish_inbox(row["id"], "done")
+                rows.remove(row)
+                business = self._business.get(row["message"].group_id, business)
+        if not rows:
+            return
         own = lambda m: m.from_me or m.sender_id in business.jarvis_ids
         human = [r for r in rows if not own(r["message"])]
         worded = [r for r in human if r["message"].text.strip()]
@@ -267,10 +287,6 @@ class Connection:
         for row in rows:
             msg: events.WaMessage = row["message"]
             try:
-                if self._learn_late(business, msg):
-                    self.state.finish_inbox(row["id"], "done")
-                    business = self._business[msg.group_id]
-                    continue
                 if own(msg):
                     # Jarvis's own message, echoed by WAHA. Stored so that a quoted
                     # reply to it counts as speaking to Jarvis; never decided.
