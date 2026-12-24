@@ -346,7 +346,7 @@ def test_the_gemini_clients_own_error_labels_are_understood():
     text = ("ModelError: Gemini [rate_limit] HTTP 429 RESOURCE_EXHAUSTED "
             "quota=GenerateRequestsPerMinutePerProjectPerModel-FreeTier,Other.Quota_Id: RAHASIA retry in 40s")
     assert compare.error_kind(text) == ("rate limit or quota, HTTP 429, RESOURCE_EXHAUSTED, quota "
-                                        "GenerateRequestsPerMinutePerProjectPerModel-FreeTier Other.Quota_Id, retry in 40s")
+                                        "GenerateRequestsPerMinutePerProjectPerModel-FreeTier, retry in 40s")
     assert compare.error_kind("ModelError: Gemini [busy] HTTP 503 UNAVAILABLE: high demand") == "server busy, HTTP 503, UNAVAILABLE"
     assert compare.error_kind("ModelError: Gemini [timeout] no answer") == "timeout"
     assert compare.error_kind("ModelError: Gemini [http_404] HTTP 404 NOT_FOUND") == "http_404, HTTP 404, NOT_FOUND"
@@ -380,11 +380,11 @@ def test_a_key_seen_on_the_free_tier_never_gets_the_real_chats(tmp_path, monkeyp
                             GEMINI_API_KEY="free-key", **real), runner=lambda *a, **k: calls.append(a))
     assert calls == [] and "FREE tier" in out, "refused although the guard variable says yes"
     # the label was not used up, and another key (billing switched on) is not held back by the old finding
+    monkeypatch.setenv("GEMINI_API_KEY", "paid-key")
     out = run(tmp_path, env(JARVIS_COMPARE_RUN="real1", JARVIS_COMPARE_MODELS="gemini:gemini-3.5-flash-lite",
                             GEMINI_API_KEY="paid-key", **real), runner=lambda *a, **k: calls.append(a))
     assert "FREE tier" not in out
     # showing the old result again after the key changed must not mark the new key
-    monkeypatch.setenv("GEMINI_API_KEY", "paid-key")
     again = run(tmp_path, env(JARVIS_COMPARE_MODELS="gemini:gemini-3.5-flash-lite", GEMINI_API_KEY="paid-key"))
     assert "already ran" in again
     assert not compare.known_free_tier(tmp_path / "data" / "compare", "paid-key")
@@ -405,3 +405,34 @@ def test_the_pause_between_cases_is_passed_on(tmp_path):
     n = len(seen)
     assert "JARVIS_COMPARE_PAUSE" in run(tmp_path, env(JARVIS_COMPARE_RUN="c", JARVIS_COMPARE_PAUSE="forever"), runner=fake)
     assert len(seen) == n
+
+
+@pytest.mark.parametrize("text", [
+    'Anthropic reply was not valid JSON: {"text": "quota=Ivan.Petrov-Main_Street,free_tier"}',
+    "quota=AIzaSyDabcdefghijklmnopqrstuvwxyzABCDEF_-x",
+    "Gemini [call_me_at_home] reply was",
+    "Gemini [rate_limit] HTTP 429 quota=Ivan.Petrov-Main_Street",
+])
+def test_words_that_only_look_like_a_label_or_a_quota_are_not_printed(text):
+    kind = compare.error_kind(text)
+    for word in ("Ivan", "Petrov", "AIza", "call_me", "free_tier"):
+        assert word not in kind
+
+
+def test_a_claude_run_never_marks_the_gemini_key_and_a_damaged_note_is_harmless(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "paid-key")
+    folder = tmp_path / "data" / "compare" / "x" / "anthropic"
+    folder.mkdir(parents=True)
+    error = "ModelError: Gemini [rate_limit] HTTP 429 quota=GenerateRequestsPerDay-FreeTier"
+    (folder / "results.json").write_text(json.dumps({"cases": [{"id": "E01", "state": "error", "error": error}],
+                                                     "summary": {}}))
+    lines = []
+    compare._show(folder, "anthropic", lines.append, fresh=True, key="paid-key")
+    assert not any("FREE TIER" in line for line in lines)
+    assert not compare.known_free_tier(tmp_path / "data" / "compare", "paid-key")
+    note = tmp_path / "data" / "compare" / "free-tier-keys.json"
+    for damaged in ('{"keys": 5}', '{"keys": [{"a": 1}]}', "not json"):
+        note.write_text(damaged)
+        assert not compare.known_free_tier(note.parent, "paid-key")
+        compare._remember_free_tier(note.parent, "free-key")
+        assert compare.known_free_tier(note.parent, "free-key")

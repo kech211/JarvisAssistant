@@ -122,12 +122,13 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
             wait = float(env.get("JARVIS_COMPARE_PAUSE") or 0)
         except ValueError:
             wait = math.nan
-        if not (math.isfinite(wait) and 0 <= wait <= 120):
-            out("MODEL COMPARISON not started: JARVIS_COMPARE_PAUSE must be a number of seconds from 0 to 120.")
+        if not (math.isfinite(wait) and 0 <= wait <= 30):
+            out("MODEL COMPARISON not started: JARVIS_COMPARE_PAUSE must be a number of seconds from 0 to 30.")
             return
         real = env.get("JARVIS_COMPARE_REAL_CASES", "").strip().lower() == "yes"
         if real and any(m.startswith("gemini:") for m in models) \
-                and known_free_tier(folder.parent, env.get("GEMINI_API_KEY", "")):
+                and any(known_free_tier(folder.parent, k)
+                        for k in (env.get("GEMINI_API_KEY", ""), os.environ.get("GEMINI_API_KEY", ""))):
             out("MODEL COMPARISON not started: an earlier run showed that this Gemini key is on the FREE tier, and"
                 " real chats must not be sent with a free-tier key. Switch billing on and use a new key, or run"
                 " the real chats with Claude only.")
@@ -214,7 +215,8 @@ def _one(code: Path, folder: Path, model: str, cases: Path, businesses: Path, ca
         # One model that hangs must not cost the others their run.
         out(f"  [{_safe(model)}] was stopped after {6 * HOURS // 3600} hours without finishing.")
         return
-    if not _show(folder, model, out, fresh=True):
+    # the child takes the key from this process's environment, so that is the key a free-tier finding is about
+    if not _show(folder, model, out, fresh=True, key=os.environ.get("GEMINI_API_KEY", "")):
         # It stopped before any case ran (no key, a refusal to send real data to Google, a bad model id).
         # That message is the program's own words about its set-up, never chat.
         lines = (done.stderr or "").strip().splitlines()
@@ -252,6 +254,7 @@ GEMINI_KINDS = {"rate_limit": "rate limit or quota", "busy": "server busy", "key
                 "rejected": "request rejected", "blocked": "prompt blocked", "no_text": "unusable reply",
                 "bad_json": "unusable reply", "shape": "unusable reply", "output_limit": "output limit reached",
                 "connection": "connection failed", "timeout": "timeout"}
+QUOTA_ID = re.compile(r"Per(Minute|Day|Model|Project|User)|FreeTier|free_tier|PaidTier|Requests|Tokens")
 FREE_TIER = re.compile(r"free_?tier", re.IGNORECASE)
 GOOGLE_STATUS = ("RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INVALID_ARGUMENT", "PERMISSION_DENIED",
                  "NOT_FOUND", "FAILED_PRECONDITION", "INTERNAL", "UNAUTHENTICATED")
@@ -263,7 +266,9 @@ def error_kind(text: Any) -> str:
     text = str(text or "")[:4000]  # an error text can be long; the patterns below must stay cheap
     low = text.lower()
     labelled = re.search(r"Gemini \[([a-z_]{1,20}|http_\d{3})\]", text)  # the Gemini client's own label
-    parts = [GEMINI_KINDS.get(labelled.group(1), labelled.group(1)) if labelled
+    kind = labelled.group(1) if labelled else ""
+    labelled = kind in GEMINI_KINDS or kind.startswith("http_")  # any other word in the brackets is not a label
+    parts = [GEMINI_KINDS.get(kind, kind) if labelled
              else next((label for phrase, label in ERROR_KINDS if phrase in low), "other error")]
     status = re.search(r"(?:HTTP|API error)\s+(\d{3})\b", text)
     if status:
@@ -276,10 +281,11 @@ def error_kind(text: Any) -> str:
     # happens to contain such a word (a sentence, a link, a number) is left out.
     quotas = sorted({q.strip(".,") for q in re.findall(r"[\w./-]{1,160}", text)
                      if re.search(r"free_tier|PerMinute|PerDay|per_minute|per_day", q)
-                     and re.fullmatch(r"(?:[a-z0-9.-]+\.googleapis\.com/)?[A-Za-z_]{1,80}", q.strip(".,"))})
-    named = re.search(r"\bquota=([\w.,\-]{1,400})", text)  # "quota=<quotaId>,..." as the Gemini client writes it
+                     and re.fullmatch(r"(?:[a-z0-9.-]+\.googleapis\.com/)?[A-Za-z_]{13,80}", q.strip(".,"))})
+    # "quota=<quotaId>,..." as the Gemini client writes it, and only names shaped like Google's quota ids
+    named = re.search(r"\bquota=([\w.,\-]{1,400})", text) if labelled else None
     quotas += [q for q in (named.group(1).split(",") if named else [])
-               if re.fullmatch(r"[A-Za-z][A-Za-z_.\-]{1,100}", q) and q not in quotas]
+               if re.fullmatch(r"[A-Za-z][A-Za-z_.\-]{1,100}", q) and QUOTA_ID.search(q) and q not in quotas]
     if quotas:
         parts.append("quota " + " ".join(quotas[:3]))
     wait = re.search(r"retry in (\d{1,5}(?:\.\d{1,9})?)\s*s\b", low)
@@ -297,16 +303,23 @@ def _free_tier_file(compare_dir: Path) -> Path:
     return compare_dir / "free-tier-keys.json"
 
 
-def _remember_free_tier(compare_dir: Path) -> None:
-    key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if key:
-        marks = sorted({*_read(_free_tier_file(compare_dir)).get("keys", []), _key_mark(key)})
-        _free_tier_file(compare_dir).write_text(json.dumps({"keys": marks}))
+def _free_tier_marks(compare_dir: Path) -> list[str]:
+    keys = _read(_free_tier_file(compare_dir)).get("keys")
+    return [k for k in keys if isinstance(k, str)] if isinstance(keys, list) else []
+
+
+def _remember_free_tier(compare_dir: Path, key: str) -> None:
+    if key.strip():
+        try:
+            marks = sorted({*_free_tier_marks(compare_dir), _key_mark(key)})
+            _free_tier_file(compare_dir).write_text(json.dumps({"keys": marks}))
+        except OSError:
+            pass  # the warning line was printed; the run goes on
 
 
 def known_free_tier(compare_dir: Path, key: str) -> bool:
     """Did an earlier run show that this very key is on Google's free tier?"""
-    return bool(key.strip()) and _key_mark(key) in _read(_free_tier_file(compare_dir)).get("keys", [])
+    return bool(key.strip()) and _key_mark(key) in _free_tier_marks(compare_dir)
 
 
 def _give_way() -> None:
@@ -317,7 +330,7 @@ def _ids(values: Any) -> str:
     return " ".join(_safe(v) for v in values) if isinstance(values, list) and values else "none"
 
 
-def _show(folder: Path, model: str, out: Callable[[str], Any], fresh: bool = False) -> bool:
+def _show(folder: Path, model: str, out: Callable[[str], Any], fresh: bool = False, key: str = "") -> bool:
     """Print one model's result from its results.json. Only numbers and
     case ids are taken from it: titles, replies and every other free text
     of the (possibly private) cases stay on the server."""
@@ -357,11 +370,11 @@ def _show(folder: Path, model: str, out: Callable[[str], Any], fresh: bool = Fal
             kinds.setdefault(error_kind(case["error"]), []).append(_safe(case.get("id")))
     for kind, ids in sorted(kinds.items()):
         out(f"{tag} why broken: {kind}: {' '.join(ids)}")
-    if any(FREE_TIER.search(kind) for kind in kinds):
+    if model.startswith("gemini:") and any("HTTP 429" in kind and FREE_TIER.search(kind) for kind in kinds):
         out(f"{tag} THIS GEMINI KEY IS ON THE FREE TIER (the quota's name says so). Real chats must not be sent"
             " with it: Google may use free-tier data. Switch billing on for the key's project first.")
         if fresh:  # a result shown again later may be from another key
-            _remember_free_tier(folder.parent.parent)
+            _remember_free_tier(folder.parent.parent, key)
     usd = sum(_num(case.get("usd")) for case in cases if isinstance(case, dict))
     unpriced = sorted({_safe(m) for case in cases if isinstance(case, dict) for m in (case.get("unpriced_models") or [])})
     out(f"{tag} Cost of this run: ${usd:.2f} (estimate from the prices in settings.json)"
