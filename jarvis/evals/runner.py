@@ -7,7 +7,9 @@
     python -m jarvis.evals --model gemini:<model id> --judge --max-cost 2
                            --cases evals/cases/example-cases.json --businesses businesses
                            (Jarvis on a Gemini model, the judge stays as in
-                            settings.json; stop once 2 dollars are spent)
+                            settings.json; stop once 2 dollars are spent;
+                            add --pause 5 for a key that allows few requests
+                            a minute)
 
 A Gemini model only gets the invented cases, as in the line above. The
 private ones go to Google only with JARVIS_GEMINI_PAID_KEY=yes in the
@@ -32,6 +34,7 @@ import argparse
 import hashlib
 import json
 import sys
+import time
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -399,14 +402,19 @@ def run_cases(
     make_jarvis: Callable[[ModelClient], Any] | None = None,
     progress: Callable[[str], None] | None = None,
     spend: SpendMeter | None = None,
+    pause: float = 0,
+    sleep: Callable[[float], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Run every selected case. With `handlers` given, a case meant for a
     handler that is not in the list comes back as not_built ("none" stands
     for the cases where nobody should answer). With `spend` (the meter that
     wraps `model`) each record gets its dollars, and once the meter's cap is
-    reached no new case is started: the rest are listed in `spend.not_run`."""
+    reached no new case is started: the rest are listed in `spend.not_run`.
+    With `pause`, that many seconds pass between two cases that are sent to
+    Jarvis, so a model that allows few requests a minute can keep up."""
     allowed = set(handlers) if handlers is not None else None
     records = []
+    sent_one = False
     for case in cases:
         if only and case["id"] not in only:
             continue
@@ -418,6 +426,9 @@ def run_cases(
             record = _base_record(case)
             record["state"] = "not_built"
         else:
+            if sent_one and pause > 0:
+                (sleep or time.sleep)(pause)
+            sent_one = True
             try:
                 record = run_case(case, model, make_jarvis, judge)
             except Exception as exc:  # belt and braces: one case never stops the run
@@ -481,8 +492,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="let the model judge the 'should convey' parts (otherwise: needs a human look)")
     parser.add_argument("--max-cost", type=float, default=None, metavar="DOLLARS",
                         help="start no new case once the run has spent this much (estimated from settings.json prices)")
+    parser.add_argument("--pause", type=float, default=0, metavar="SECONDS",
+                        help="wait this long between two cases (default 0); a free-tier or new Gemini key "
+                             "may need --pause 5 to stay under its requests-per-minute limit")
     args = parser.parse_args(argv)
 
+    if args.pause < 0:
+        print("--pause must be 0 or more (seconds)", file=sys.stderr)
+        return 2
     try:
         settings = settings_for(args.model)
         paid = paid_models(args.model, settings, args.judge)
@@ -535,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:
 
     records = run_cases(cases, spend, handlers=handlers, only=only, judge=args.judge,
                         make_jarvis=adapter.make_jarvis_from(args.businesses or None),
-                        progress=lambda line: print(line, flush=True), spend=spend)
+                        progress=lambda line: print(line, flush=True), spend=spend, pause=args.pause)
     info = {
         "cases_file": str(args.cases),
         "model": args.model,
@@ -546,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         "waiting_prompts": len(waiting_prompts(replay_folder)) if replay_folder else None,
         "replay_folder": str(replay_folder) if replay_folder else None,
         "max_cost": args.max_cost,
+        "pause": args.pause,
         # Set when the run ended early: the ids of the cases that were not started.
         "stopped_at_cap": list(spend.not_run) or None,
     }

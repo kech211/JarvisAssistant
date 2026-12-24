@@ -3,7 +3,7 @@ import json
 import pytest
 
 from jarvis.context import Registry, RegistryError
-from tests.conftest import BETA, write_business
+from tests.conftest import BETA, make, msg, write_business
 
 
 def test_group_and_sender_are_resolved_in_code(root):
@@ -69,3 +69,24 @@ def test_overlay_is_still_read_from_the_root(root):
     (root / "local").mkdir()
     (root / "local" / "ids.json").write_text(json.dumps({"demo-toko": {"members": {"Tia": ["real-tia"]}}}))
     assert Registry.load(root, FIXTURES).resolve("sim:demo-toko", "real-tia").member.name == "Tia"
+
+
+def test_the_overlay_can_be_left_unread(root):
+    """The evals ask for this: their cases carry their own ids."""
+    (root / "local").mkdir()
+    (root / "local" / "ids.json").write_text(json.dumps({"somewhere-else": {"members": {"Ana": ["real-ana"]}},
+                                                         "alpha": {"members": {"Ana": ["real-ana"]}}}))
+    reg = Registry.load(root, local_ids=False)
+    assert reg.resolve("sim:alpha-group", "sim:ana").member.name == "Ana"
+    assert reg.resolve("sim:alpha-group", "real-ana").member is None
+    with pytest.raises(RegistryError, match="unknown businesses"):
+        Registry.load(root)  # the live program still reads it, and still fails loudly
+
+
+def test_the_live_program_reads_the_overlay_by_default(root):
+    """Jarvis built without saying anything about ids must know the real group."""
+    (root / "local").mkdir()
+    (root / "local" / "ids.json").write_text(json.dumps({"alpha": {"groups": {"Alpha staff": ["120363000000000001@g.us"]}}}))
+    jarvis, _ = make(root, [])
+    result = jarvis.store_only(msg(group="120363000000000001@g.us"))
+    assert result.status != "ignored_unknown_group" and result.business == "alpha"

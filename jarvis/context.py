@@ -95,18 +95,20 @@ class Registry:
                 self._by_group[group_id] = b
 
     @classmethod
-    def load(cls, root: Path | str, businesses_dir: Path | str | None = None) -> "Registry":
+    def load(cls, root: Path | str, businesses_dir: Path | str | None = None, local_ids: bool = True) -> "Registry":
         """Read every <businesses_dir>/<folder>/business.json.
 
         The business folders hold private data, so they may live outside the
         code: `businesses_dir` says where (default: <root>/businesses).
+        `local_ids=False` leaves <root>/local/ids.json unread (the evals:
+        their cases use the ids in business.json).
         """
         root = Path(root)
         folder = Path(businesses_dir) if businesses_dir else root / "businesses"
         if not folder.is_dir():
             raise RegistryError(f"business folder not found: {folder} (check the --businesses option and the "
                                 "JARVIS_BUSINESSES_DIR environment variable)")
-        overlay = _read_overlay(root)
+        overlay = _read_overlay(root) if local_ids else {}
         found = []
         for path in sorted(folder.glob("*/business.json")):
             data = json.loads(path.read_text(encoding="utf-8"))

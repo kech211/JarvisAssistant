@@ -373,6 +373,24 @@ def test_a_case_file_without_a_business_runs_in_the_only_business(tmp_path, caps
     assert "business_key" in capsys.readouterr().err
 
 
+def test_the_evals_never_read_the_local_ids_of_the_live_program(root, tmp_path, capsys, monkeypatch):
+    """On a server local/ids.json names the real business, with its real
+    WhatsApp ids. A test case brings its own group and member ids, so a run
+    on another businesses folder must not look at that file."""
+    (root / "local").mkdir()
+    (root / "local" / "ids.json").write_text(json.dumps({
+        "the-real-business": {"groups": {"Staff": ["real-group"]}, "members": {"Somebody": ["real-id"]}},
+        "example-toko": {"members": {"Nobody On The Roster": ["real-id-2"]}}}), encoding="utf-8")
+    monkeypatch.setattr(adapter, "REPO_ROOT", root)  # the code folder of that server
+    repo = adapter.Path(__file__).resolve().parents[2]
+    code = runner.main(["--model", "scripted-quiet", "--out", str(tmp_path / "out"),
+                        "--cases", str(repo / "evals" / "cases" / "example-cases.json"),
+                        "--businesses", str(repo / "businesses")])
+    printed = capsys.readouterr()
+    assert code == 0 and "ids.json" not in printed.err
+    assert "Not built yet (needs another handler): 0" in printed.out and " passed" in printed.out
+
+
 def test_a_mistyped_businesses_folder_is_said_plainly(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("JARVIS_BUSINESSES_DIR", str(tmp_path / "bussineses"))
     code = runner.main(["--model", "scripted-quiet", "--out", str(tmp_path / "out"),
@@ -387,3 +405,56 @@ def test_two_runs_in_the_same_second_get_their_own_folders(tmp_path):
     first, second, third = (runner.new_run_folder(tmp_path, now) for _ in range(3))
     assert first.name == "20270105-100000" and len({first, second, third}) == 3
     assert all(folder.is_dir() and folder.parent == tmp_path for folder in (first, second, third))
+
+
+def test_a_pause_is_kept_between_the_cases_that_run(all_cases, helpers):
+    waits = []
+    make_jarvis = lambda model: helpers.FakeJarvis(model)
+    # E09 needs a handler that is not in the run: nothing is sent for it, so nothing is waited for.
+    records = runner.run_cases(all_cases, None, only=["E01", "E02", "E09", "E03"], handlers=["assistant", "none"],
+                               make_jarvis=make_jarvis, pause=5, sleep=waits.append)
+    assert [r["state"] for r in records].count("not_built") == 1 and len(records) == 4
+    assert waits == [5, 5]  # between three cases that ran: not before the first, not after the last
+
+    runner.run_cases(all_cases, None, only=["E01", "E02"], make_jarvis=make_jarvis,
+                     sleep=lambda seconds: 1 / 0)  # no pause asked for: no waiting at all
+
+
+def test_the_cli_takes_a_pause_and_refuses_a_negative_one(monkeypatch, tmp_path, capsys, helpers):
+    waits = []
+    monkeypatch.setattr(runner.adapter, "make_jarvis_from", lambda folder: lambda model: helpers.FakeJarvis(model))
+    monkeypatch.setattr(runner.adapter, "enabled_handlers", lambda key, folder=None: ["assistant"])
+    monkeypatch.setattr(runner.time, "sleep", waits.append)
+    args = ["--model", "scripted-quiet", "--out", str(tmp_path / "out"), "--only", "E01,E02",
+            "--cases", str(adapter.REPO_ROOT / "evals" / "cases" / "example-cases.json")]
+    assert runner.main([*args, "--pause", "2.5"]) == 0 and waits == [2.5]
+    assert runner.main(args) == 0 and waits == [2.5]
+    assert runner.main([*args, "--pause", "-1"]) == 2
+    assert "--pause" in capsys.readouterr().err
+
+
+def test_the_report_counts_why_cases_broke_and_shows_no_error_text_there(all_cases, helpers, tmp_path):
+    texts = ["ModelError: Gemini [rate_limit] HTTP 429 RESOURCE_EXHAUSTED quota=PerMinute-FreeTier: SECRET CHAT",
+             "ModelError: Gemini [busy] HTTP 503 UNAVAILABLE: high demand",
+             "ModelError: Gemini [rate_limit] HTTP 429: slow down"]
+
+    def make_jarvis(model):
+        def answer(jarvis, msg):
+            if not texts:
+                raise RuntimeError("boom")
+            return Result(status="error", error=texts.pop(0))
+
+        return helpers.FakeJarvis(model, answer)
+
+    records = runner.run_cases(all_cases, None, only=["E01", "E02", "E03", "E04"], make_jarvis=make_jarvis)
+    assert [r["state"] for r in records] == ["error"] * 4
+    summary = report.write_report(records, tmp_path / "run", {})
+    assert summary["error_kinds"] == {"rate_limit": 2, "busy": 1, "other": 1}
+    md = (tmp_path / "run" / "report.md").read_text(encoding="utf-8")
+    table = md.split("## Why cases broke")[1].split("##")[0]
+    assert "| rate_limit | 2 |" in table and "| busy | 1 |" in table and "| other | 1 |" in table
+    assert "SECRET" not in table and "429" not in table and "boom" not in table
+
+    fine = runner.run_cases(all_cases, None, only=["E01"], make_jarvis=lambda model: helpers.FakeJarvis(model))
+    assert report.summarize(fine)["error_kinds"] == {}
+    assert "Why cases broke" not in report.report_markdown(fine, report.summarize(fine))

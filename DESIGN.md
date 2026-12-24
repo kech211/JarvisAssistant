@@ -213,7 +213,8 @@ stops loading with "business folder not found" and the path.
 `private_terms` is optional: words that must never appear in a web search
 (a supplier, a project name). Loading fails loudly if two businesses claim
 the same group id. Real WhatsApp ids come from a git-ignored `local/ids.json`
-overlay keyed by business and member name (optional file).
+overlay keyed by business and member name (optional file). The live program
+and the simulator read it; the evals never do (see "Evals").
 
 ## Storage (SQLite, one file)
 
@@ -372,8 +373,8 @@ in it is changed.
   `LiveClient` (`jarvis/live_client.py`) holds both and picks per role. It
   builds a provider's client only when a role first needs it, so with
   Claude-only settings no Gemini key is looked for. The web search step
-  (role `searcher`) is Claude only. `effort` applies to Claude only; no
-  thinking setting is sent to Gemini.
+  (role `searcher`) is Claude only. `effort` applies to both: for Gemini
+  it becomes the thinking level (see "The request" below).
 - **What may go to Google (fixed code, `gemini_guard` in
   `jarvis/live_client.py`).** Real chat and private documents may only go
   to a Gemini model when the owner has agreed and the key is a paid-tier
@@ -401,13 +402,26 @@ in it is changed.
 - **First thing to run on a server:**
   `python -m jarvis.gemini_client --check [model id]` (default
   `gemini-3.5-flash-lite`). It sends one tiny request and prints whether it
-  worked, which JSON spelling the server accepted, and the tokens used.
+  worked, which JSON spelling the server accepted, and the tokens used. It
+  asks for thinking level `low`.
 - **The request.** `POST .../v1beta/models/<model>:generateContent` with
   `systemInstruction`, one user turn in `contents`, and `generationConfig`
   holding `maxOutputTokens` and the JSON Schema, passed unchanged.
   `maxOutputTokens` is the role's `max_output_tokens`, but never less than
-  4000: thinking counts as output and no thinking setting is sent, so the
-  router's 2000 could be used up before the answer starts. Google's documentation shows two spellings for
+  4000: thinking counts as output, so the router's 2000 could be used up
+  before the answer starts.
+  **Thinking.** Left alone, a Gemini 3.x Flash model thinks at level "high":
+  slow (the first check of `gemini-3.8-flash` timed out) and billed as
+  output. So the role's `effort` from `settings.json` is sent as
+  `generationConfig.thinkingConfig.thinkingLevel`: `low` -> `low`, `medium`
+  -> `medium`, `high`, `xhigh` and `max` -> `high`. A role with no `effort`
+  (or a value not in that list) sends no `thinkingConfig`. Not every model
+  takes every level: when the HTTP 400 names the setting (`thinkingConfig`,
+  `thinkingLevel`, `thinking_config`, `thinking_level` or "thinking level")
+  and a level was sent, the client tries once without `thinkingConfig`, and
+  when that works it remembers, for as long as it lives, that this model does
+  not take this level, and says so in one line on stderr.
+  **JSON output.** Google's documentation shows two spellings for
   JSON output: form A (`responseMimeType` + `responseJsonSchema`) and form B
   (`responseFormat.text` with `mimeType` and `schema`). The client sends
   form A. Only when the HTTP 400 points at those fields (it mentions
@@ -416,8 +430,43 @@ in it is changed.
   long as it lives. Any other 400 is reported at once. A 400 saying the key
   is not valid (`API_KEY_INVALID`, "API key not valid") is the same
   missing-or-refused-key error as a 401 or 403, with no second request.
-  Timeout 60 seconds, no other retries. Redirects are not followed, so the
-  key header is never sent to another address.
+  The two fallbacks are separate and each happens at most once in a call.
+  Timeout 180 seconds (`TIMEOUT_SECONDS`); the error then says the model
+  took longer than that. Redirects are not followed, so the key header is
+  never sent to another address.
+- **Waiting and trying again.** At most 2 times in one call (`MAX_RETRIES`)
+  the same request is sent again:
+  - HTTP 429 (too many requests): after the time Google asks for. That is
+    the `retryDelay` ("17s", "17.5s") of the `google.rpc.RetryInfo` entry in
+    `error.details`, or the `Retry-After` response header in seconds; the
+    longer one when both are there, 20 seconds when neither is. When Google
+    asks for more than 60 seconds (a per-day quota, say) there is no retry:
+    the error is raised at once.
+  - HTTP 500, 503, 504 (busy): after 5 seconds, then after 15.
+  - A timeout: once, without waiting. So a model that never answers costs
+    two times 180 seconds.
+  Nothing else is tried again (a broken connection, a refused key, a 400).
+  With the two fallbacks above, one call never sends more than 5 requests
+  (`MAX_REQUESTS_PER_CALL`); `requests` counts every one. Each wait is one
+  line on stderr (model, HTTP status, seconds). The waiting goes through the
+  `sleep` argument of `GeminiClient`, so tests do not wait.
+- **Error texts.** Every error of the client for a request starts with
+  `Gemini [<kind>]`, so a log or report can count failures by kind without
+  showing anything else. The kinds (`ERROR_KINDS`): `rate_limit` (429),
+  `busy` (500, 503, 504), `timeout`, `key` (missing key, 401, 403, or a 400
+  saying the key is not valid), `rejected` (any other 400), `blocked`
+  (prompt blocked, or an empty reply that ended for `SAFETY`, `RECITATION`,
+  `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII` or `LANGUAGE`), `no_text`,
+  `output_limit`, `bad_json`, `shape`, `connection`, and `http_<status>`
+  for any other HTTP status. An HTTP error goes on with `HTTP <status>`,
+  Google's own status word when it sends one, and for a 429 the quota ids
+  it names: `Gemini [rate_limit] HTTP 429 RESOURCE_EXHAUSTED
+  quota=<quotaId>,...: <Google's message>`. Google's message is cut to 300
+  characters, after the key is masked. `error_kind(text)` reads the kind
+  back from such a text (also when other words stand before the label) and
+  gives `None` for any other text. The one error without a label is
+  "settings.json has no model for role", which is about the settings and is
+  raised before anything is sent.
 - **The answer.** The text parts of the first candidate are joined (thinking
   parts are skipped) and read as one JSON object. A blocked prompt, no
   candidate, an answer cut off at the output limit, text that is not a
@@ -459,6 +508,13 @@ in it is changed.
   `--judge` was given. The report shows
   the estimated dollars and dollars per message whenever prices are known.
   `--model anthropic` has the same cap and the same dollars.
+- **Pacing and failures in the test run.** `--pause <seconds>` (default 0)
+  waits that long between two cases that are sent to Jarvis; a free-tier or
+  new key with a small requests-per-minute quota may need `--pause 5`. When
+  cases broke while running, the report has a table "Why cases broke": the
+  broken cases counted per kind (`error_kind` of the error, `other` when it
+  has no Gemini label), and nothing else of the error text. The same counts
+  are in `results.json` under `summary.error_kinds`.
 
 **Privacy rule.** Google's terms (effective 23 March 2026) allow Google to
 use what is sent with a FREE-tier key to improve its products, and to have
@@ -829,7 +885,10 @@ pipeline and grades it (`jarvis/evals/`).
   `business` name in lower case. The adapter runs each case in that
   business's first group, sends each chat line from the first id of the
   member named in `from`, and gives the Researcher a `FixedSearcher` with the
-  case's `web_results`. Nothing in the harness names a business.
+  case's `web_results`. Nothing in the harness names a business. The evals never
+  read `local/ids.json`: on a server that file names the real business,
+  which need not be in the folder given with `--businesses`, and a case
+  uses the ids in `business.json` anyway.
 - `--handlers` defaults to every specialist switched on for the business
   (plus `none`, the cases where nobody should answer). A case meant for a
   handler that is not switched on is reported as "not built yet". Handler

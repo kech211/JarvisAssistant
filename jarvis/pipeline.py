@@ -112,15 +112,18 @@ class _SearchMeter:
 
 class Jarvis:
     def __init__(self, root: Path | str, db_path: Path | str, model: ModelClient, settings: Settings | None = None,
-                 businesses_dir: Path | str | None = None, searcher: WebSearcher | None = None):
+                 businesses_dir: Path | str | None = None, searcher: WebSearcher | None = None,
+                 local_ids: bool = True):
         """`root` holds prompts/, settings.json and local/. The business
         folders are read from `businesses_dir` (default: <root>/businesses),
         so private business data can live outside the code. `searcher` is
-        the web search the Researcher may use (default: none set up)."""
+        the web search the Researcher may use (default: none set up).
+        `local_ids=False` leaves the real WhatsApp ids in local/ids.json
+        unread (the evals)."""
         self.searcher: WebSearcher = searcher or NoSearcher()
         self.root = Path(root)
         self.settings = settings or load_settings(self.root)
-        self.registry = Registry.load(self.root, businesses_dir)
+        self.registry = Registry.load(self.root, businesses_dir, local_ids=local_ids)
         self.store = Store(db_path, busy_timeout_ms=int(self.settings.caps["sqlite_busy_timeout_ms"]))
         self.model = model
         self.ignored_unknown_groups = 0

@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from jarvis.gemini_client import error_kind
+
 OUTCOME_ORDER = ["new_task", "update", "done", "ask", "answer", "quiet"]
 # States of a case that was run and graded. "unjudged": the fixed checks
 # passed but nobody judged what the reply means, so it is not a pass yet.
@@ -47,6 +49,18 @@ def _group(records: list[dict[str, Any]], key: str, order: list[str] | None = No
     if order:
         names = [n for n in order if n in names] + [n for n in names if n not in order]
     return {name: _rate([r for r in records if str(r[key]) == name]) for name in names}
+
+
+def _error_kinds(records: list[dict[str, Any]]) -> dict[str, int]:
+    """How many cases broke, per kind of failure, most frequent first. The
+    kind is the label of a Gemini error ("rate_limit", "busy", ...); anything
+    else is "other". Nothing else of the error text is used."""
+    counts: dict[str, int] = {}
+    for r in records:
+        if r["state"] == "error":
+            kind = error_kind(str(r.get("error") or "")) or "other"
+            counts[kind] = counts.get(kind, 0) + 1
+    return dict(sorted(counts.items(), key=lambda item: (-item[1], item[0] == "other", item[0])))
 
 
 def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -89,6 +103,7 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
         },
         "pending_ids": [r["id"] for r in records if r["state"] == "pending"],
         "error_ids": [r["id"] for r in records if r["state"] == "error"],
+        "error_kinds": _error_kinds(records),
         "not_built_ids": [r["id"] for r in records if r["state"] == "not_built"],
         "model_use": {
             "messages": len(sent),
@@ -274,6 +289,10 @@ def report_markdown(records: list[dict[str, Any]], summary: dict[str, Any], info
 
     errors = [r for r in records if r["state"] == "error"]
     if errors:
+        out += ["## Why cases broke", "", "| Kind | Cases |", "|---|---|"]
+        out += [f"| {kind} | {count} |" for kind, count in _error_kinds(records).items()]
+        out += ["", "rate_limit: more requests than the key's quota allows (try `--pause 5`). busy: Google's "
+                "servers were overloaded. timeout: no answer in time. other: not a labelled Gemini error.", ""]
         out += [f"## Errors ({len(errors)})", ""]
         for r in errors:
             out.append(f"- **{r['id']}** {r['title']}: {_one_line(r['error'] or '')}")
