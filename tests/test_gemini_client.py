@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import urllib.error
 
 import pytest
 
@@ -61,9 +62,9 @@ def test_the_request_is_what_the_documentation_describes():
         "contents": [{"role": "user", "parts": [{"text": "USR"}]}],
         # The router's 2000 is raised to 4000: a thinking model spends output tokens before it answers.
         "generationConfig": {"maxOutputTokens": 4000, "responseMimeType": "application/json",
-                             "responseJsonSchema": SCHEMA},  # the schema goes unchanged
+                             "responseJsonSchema": SCHEMA,  # the schema goes unchanged
+                             "thinkingConfig": {"thinkingLevel": "low"}},  # the router's effort in settings
     }
-    assert "thinking" not in json.dumps(sent["body"]).lower()  # effort is for Claude only
     assert out.data == {"route": "quiet"} and out.model == "gemini-test-small"
 
 
@@ -77,7 +78,7 @@ def test_a_400_on_the_first_spelling_tries_the_second_once_and_remembers_it():
     client = GeminiClient(SETTINGS, transport)
     assert ask(client).data == {"route": "quiet"}
     second = transport.sent[1]["body"]["generationConfig"]
-    assert second == {"maxOutputTokens": 4000,
+    assert second == {"maxOutputTokens": 4000, "thinkingConfig": {"thinkingLevel": "low"},
                       "responseFormat": {"text": {"mimeType": "APPLICATION_JSON", "schema": SCHEMA}}}
     assert client.json_form == "B" and client.requests == 2
     ask(client)
@@ -149,11 +150,17 @@ def test_http_errors_become_model_errors_without_a_retry(status, words):
     assert client.requests == 1 and FAKE_KEY not in str(caught.value)  # the key is never repeated
 
 
-@pytest.mark.parametrize("problem", [TimeoutError("timed out"), OSError("no route to host"),
+@pytest.mark.parametrize("problem", [OSError("no route to host"),
                                      http.client.IncompleteRead(b"half"), http.client.InvalidURL("bad address"),
                                      ValueError("unknown url type")])
 def test_a_timeout_or_a_broken_connection_is_a_model_error(problem):
     with pytest.raises(ModelError, match="connection to the Gemini API failed"):
+        ask(GeminiClient(SETTINGS, FakeTransport(problem)))
+
+
+@pytest.mark.parametrize("problem", [TimeoutError("timed out"), urllib.error.URLError(TimeoutError("timed out"))])
+def test_a_timeout_says_the_model_took_longer_than_the_limit(problem):
+    with pytest.raises(ModelError, match="gemini-test-small took longer than 180 seconds"):
         ask(GeminiClient(SETTINGS, FakeTransport(problem)))
 
 
@@ -215,6 +222,87 @@ def test_an_answer_with_odd_usage_is_still_a_model_error(reply):
         ask(GeminiClient(SETTINGS, FakeTransport(reply)))
 
 
+def thinking_sent(transport):
+    """The thinkingConfig of every request sent (None where there was none)."""
+    return [sent["body"]["generationConfig"].get("thinkingConfig") for sent in transport.sent]
+
+
+@pytest.mark.parametrize("effort, level", [("low", "low"), ("medium", "medium"), ("high", "high"),
+                                           ("xhigh", "high"), ("max", "high")])
+def test_the_thinking_level_comes_from_the_effort_of_the_role(effort, level):
+    transport = FakeTransport(answer())
+    ask(GeminiClient(Settings(models={"router": "gemini-test-small"}, effort={"router": effort}), transport))
+    assert thinking_sent(transport) == [{"thinkingLevel": level}]
+
+
+@pytest.mark.parametrize("effort", [{}, {"assistant": "low"}, {"router": "minimal"}, {"router": ""}])
+def test_a_role_without_a_known_effort_sends_no_thinking_setting(effort):
+    transport = FakeTransport(answer())
+    ask(GeminiClient(Settings(models={"router": "gemini-test-small"}, effort=effort), transport))
+    assert "thinking" not in json.dumps(transport.sent[0]["body"]).lower()
+
+
+@pytest.mark.parametrize("message", ['Unknown name "thinkingConfig" at \'generation_config\': Cannot find field.',
+                                     "Invalid value at thinkingLevel", "Thinking level low is not supported"])
+def test_a_400_about_thinking_is_tried_once_without_it_and_remembered_for_the_model(message):
+    transport = FakeTransport(refusal(400, message), answer(), answer())
+    client = GeminiClient(SETTINGS, transport)
+    assert ask(client).data == {"route": "quiet"}
+    assert thinking_sent(transport) == [{"thinkingLevel": "low"}, None]
+    assert client.requests == 2 and client.json_form == "A"  # same JSON spelling: this was not about JSON
+    assert client.no_thinking == {"gemini-test-small"}
+    ask(client)
+    assert client.requests == 3 and thinking_sent(transport)[2] is None
+
+
+def test_only_the_model_that_refused_thinking_goes_without_it():
+    settings = Settings(models={"router": "gemini-test-small", "assistant": "gemini-test-big"},
+                        effort={"router": "low", "assistant": "medium"})
+    transport = FakeTransport(refusal(400, "thinkingLevel is not supported"), answer(), answer())
+    client = GeminiClient(settings, transport)
+    ask(client)
+    client.complete(role="assistant", system="SYS", user="USR", schema=SCHEMA)
+    assert thinking_sent(transport) == [{"thinkingLevel": "low"}, None, {"thinkingLevel": "medium"}]
+
+
+def test_a_400_about_thinking_when_none_was_sent_is_not_tried_again():
+    client = GeminiClient(Settings(models={"router": "gemini-test-small"}), FakeTransport(refusal(400, "thinking failed")))
+    with pytest.raises(ModelError, match="rejected the request"):
+        ask(client)
+    assert client.requests == 1
+
+
+def test_when_the_try_without_thinking_fails_too_nothing_is_remembered():
+    transport = FakeTransport(refusal(400, "thinkingConfig is wrong"), refusal(400, "prompt too long"))
+    client = GeminiClient(SETTINGS, transport)
+    with pytest.raises(ModelError, match="thinkingConfig is wrong.*prompt too long"):
+        ask(client)
+    assert client.requests == 2 and client.no_thinking == set()
+
+
+@pytest.mark.parametrize("first, second, sent_second", [
+    ("thinkingLevel is not supported", 'Unknown name "responseJsonSchema"', ("responseJsonSchema", None)),
+    ('Unknown name "responseJsonSchema"', "thinkingLevel is not supported", ("responseFormat", {"thinkingLevel": "low"})),
+])
+def test_both_fallbacks_in_one_call_make_three_requests(first, second, sent_second):
+    transport = FakeTransport(refusal(400, first), refusal(400, second), answer())
+    client = GeminiClient(SETTINGS, transport)
+    assert ask(client).data == {"route": "quiet"}
+    assert client.requests == 3 and client.json_form == "B" and client.no_thinking == {"gemini-test-small"}
+    middle = transport.sent[1]["body"]["generationConfig"]
+    assert sent_second[0] in middle and middle.get("thinkingConfig") == sent_second[1]
+    last = transport.sent[2]["body"]["generationConfig"]
+    assert "responseFormat" in last and "thinkingConfig" not in last
+
+
+def test_a_server_that_refuses_everything_gets_at_most_three_requests():
+    stubborn = [refusal(400, 'Unknown name "responseJsonSchema" near thinkingConfig')] * 6
+    client = GeminiClient(SETTINGS, FakeTransport(*stubborn))
+    with pytest.raises(ModelError, match="rejected the request"):
+        ask(client)
+    assert client.requests == 3 and client.json_form is None and client.no_thinking == set()
+
+
 def test_a_role_with_a_big_output_limit_keeps_it():
     settings = Settings(models={"router": "gemini-test-small"}, max_output_tokens={"router": 8000})
     transport = FakeTransport(answer())
@@ -222,7 +310,7 @@ def test_a_role_with_a_big_output_limit_keeps_it():
     assert transport.sent[0]["body"]["generationConfig"]["maxOutputTokens"] == 8000
 
 
-def test_the_real_transport_posts_json_with_a_60_second_timeout(monkeypatch):
+def test_the_real_transport_posts_json_with_a_180_second_timeout(monkeypatch):
     seen = {}
 
     class Reply:
@@ -238,7 +326,8 @@ def test_the_real_transport_posts_json_with_a_60_second_timeout(monkeypatch):
 
     monkeypatch.setattr(gemini_client, "open_without_redirects", fake_urlopen)
     assert gemini_client.send_over_https("https://example.invalid/x", {"X-Test": "1"}, {"a": 1}) == (200, {"ok": True})
-    assert (seen["method"], seen["timeout"], seen["body"]) == ("POST", 60, {"a": 1})
+    assert (seen["method"], seen["timeout"], seen["body"]) == ("POST", 180, {"a": 1})
+    assert gemini_client.TIMEOUT_SECONDS == 180
     assert seen["headers"]["X-test"] == "1"
 
 
@@ -294,6 +383,8 @@ def test_the_check_command_says_what_worked(capsys):
     assert "Worked" in printed and "gemini-test-small" in printed and "form B" in printed
     assert "100 in" in printed and "12 out" in printed and "2 requests" in printed and FAKE_KEY not in printed
     assert transport.sent[0]["body"]["generationConfig"]["maxOutputTokens"] > 0
+    # A tiny check must not wait for a model that thinks hard by default.
+    assert [s["body"]["generationConfig"]["thinkingConfig"] for s in transport.sent] == [{"thinkingLevel": "low"}] * 2
 
 
 def test_the_check_command_says_what_went_wrong(capsys, monkeypatch):

@@ -373,6 +373,24 @@ def test_a_case_file_without_a_business_runs_in_the_only_business(tmp_path, caps
     assert "business_key" in capsys.readouterr().err
 
 
+def test_the_evals_never_read_the_local_ids_of_the_live_program(root, tmp_path, capsys, monkeypatch):
+    """On a server local/ids.json names the real business, with its real
+    WhatsApp ids. A test case brings its own group and member ids, so a run
+    on another businesses folder must not look at that file."""
+    (root / "local").mkdir()
+    (root / "local" / "ids.json").write_text(json.dumps({
+        "the-real-business": {"groups": {"Staff": ["real-group"]}, "members": {"Somebody": ["real-id"]}},
+        "example-toko": {"members": {"Nobody On The Roster": ["real-id-2"]}}}), encoding="utf-8")
+    monkeypatch.setattr(adapter, "REPO_ROOT", root)  # the code folder of that server
+    repo = adapter.Path(__file__).resolve().parents[2]
+    code = runner.main(["--model", "scripted-quiet", "--out", str(tmp_path / "out"),
+                        "--cases", str(repo / "evals" / "cases" / "example-cases.json"),
+                        "--businesses", str(repo / "businesses")])
+    printed = capsys.readouterr()
+    assert code == 0 and "ids.json" not in printed.err
+    assert "Not built yet (needs another handler): 0" in printed.out and " passed" in printed.out
+
+
 def test_a_mistyped_businesses_folder_is_said_plainly(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("JARVIS_BUSINESSES_DIR", str(tmp_path / "bussineses"))
     code = runner.main(["--model", "scripted-quiet", "--out", str(tmp_path / "out"),

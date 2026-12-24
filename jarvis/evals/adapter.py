@@ -6,7 +6,8 @@ except the last as history, and let Jarvis handle the last one.
 
 Nothing here names a business. The case file says which business it is
 written for; the group and the sender ids are looked up in that business's
-own folder.
+own folder. The live program's local/ids.json (real WhatsApp ids) is never
+read here: a case brings its own group and member ids.
 """
 
 from __future__ import annotations
@@ -111,7 +112,7 @@ def make_jarvis_from(businesses_dir: Path | str | None = None) -> Callable[[Mode
         from jarvis.pipeline import Jarvis  # imported late: the evals load without the core
 
         return Jarvis(root=REPO_ROOT, db_path=":memory:", model=model,
-                      businesses_dir=businesses_dir or locations.businesses_dir(REPO_ROOT))
+                      businesses_dir=businesses_dir or locations.businesses_dir(REPO_ROOT), local_ids=False)
     return make
 
 
@@ -127,7 +128,7 @@ def enabled_handlers(business_key: str, businesses_dir: Path | str | None = None
     from jarvis import locations
     from jarvis.context import Registry
 
-    businesses = Registry.load(REPO_ROOT, businesses_dir or locations.businesses_dir(REPO_ROOT)).all()
+    businesses = Registry.load(REPO_ROOT, businesses_dir or locations.businesses_dir(REPO_ROOT), local_ids=False).all()
     if business_key:
         businesses = [b for b in businesses if b.key == business_key]
     return list(dict.fromkeys(businesses[0].specialists)) if len(businesses) == 1 else None

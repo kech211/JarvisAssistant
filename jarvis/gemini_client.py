@@ -32,11 +32,21 @@ from jarvis.types import ModelError, ModelReply
 API = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 KEY_VARIABLE = "GEMINI_API_KEY"
 NO_KEY = f"the Gemini API key is missing or was refused: set {KEY_VARIABLE} in the environment"
-TIMEOUT_SECONDS = 60
+TIMEOUT_SECONDS = 180  # a model that thinks hard can take minutes
 DEFAULT_MAX_TOKENS = 8000  # thinking is part of the output, so leave room for it
-# No thinking setting is sent, so a thinking model decides by itself how much to
-# think. A role's limit below this (the router's 2000) is raised to it.
+# Thinking is spent from the output limit before the answer starts. A role's
+# limit below this (the router's 2000) is raised to it.
 MIN_MAX_TOKENS = 4000
+# How hard the model thinks: the role's `effort` in settings.json -> Gemini's
+# thinkingLevel. Left alone, a Gemini 3.x Flash model thinks at "high", which
+# is slow and billed as output. An effort not listed here sends no setting.
+THINKING_LEVELS = {"low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
+# A 400 that says this is about the thinking setting (thinkingConfig,
+# thinkingLevel, "thinking ..."): try once without it.
+THINKING_HINTS = ("thinking",)
+# One call sends at most this many requests: the first, one without the
+# thinking setting, and one with the other JSON spelling.
+MAX_REQUESTS_PER_CALL = 3
 ODD_SHAPE = "Gemini's reply has an unexpected shape"
 # A 400 that names one of these is about how JSON output was asked for: try the other spelling.
 JSON_FIELD_HINTS = ("responsejsonschema", "responsemimetype", "unknown name", "cannot find field")
@@ -136,6 +146,7 @@ class GeminiClient:
         self._settings = settings
         self._send = transport or send_over_https  # tests pass a fake here
         self.json_form: str | None = None  # "A" or "B", once the server has accepted one
+        self.no_thinking: set[str] = set()  # models that refused the thinking setting and answered without it
         self.requests = 0  # every HTTP request sent, the fallback ones included
 
     def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
@@ -146,7 +157,8 @@ class GeminiClient:
         if not key:
             raise ModelError(NO_KEY)
         max_tokens = max(self._settings.max_output_tokens.get(role, DEFAULT_MAX_TOKENS), MIN_MAX_TOKENS)
-        answer = self._post(model, key, system, user, schema, max_tokens)
+        thinking = THINKING_LEVELS.get(self._settings.effort.get(role, ""))
+        answer = self._post(model, key, system, user, schema, max_tokens, thinking)
         # The id from settings is kept as the model name, so the price table always finds it.
         used = ModelReply(data={}, model=model, **usage_of(answer))
         try:
@@ -160,23 +172,40 @@ class GeminiClient:
             raise
         return used
 
-    def _post(self, model: str, key: str, system: str, user: str, schema: dict[str, Any], max_tokens: int) -> dict[str, Any]:
-        """Send the request. Only when no JSON spelling is known to work yet,
-        an HTTP 400 on spelling A that points at the JSON fields is followed
-        by one try with spelling B."""
+    def _post(self, model: str, key: str, system: str, user: str, schema: dict[str, Any], max_tokens: int,
+              thinking: str | None = None) -> dict[str, Any]:
+        """Send the request. An HTTP 400 is followed by another try in two
+        cases only, each at most once in a call:
+        - it points at the thinking setting and one was sent: the same
+          request without it. When that works, the model is remembered as
+          one that takes no thinking setting.
+        - it points at the JSON fields, spelling A was sent and no spelling
+          is known to work yet: the same request with spelling B."""
         headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
+        form = self.json_form or "A"
+        if model in self.no_thinking:
+            thinking = None
+        dropped_thinking = False
         refusals: list[str] = []
-        for form in [self.json_form] if self.json_form else ["A", "B"]:
+        for _ in range(MAX_REQUESTS_PER_CALL):
+            config = {"maxOutputTokens": max_tokens, **json_settings(form, schema)}
+            if thinking:
+                config["thinkingConfig"] = {"thinkingLevel": thinking}
             body = {"systemInstruction": {"parts": [{"text": system}]},
                     "contents": [{"role": "user", "parts": [{"text": user}]}],
-                    "generationConfig": {"maxOutputTokens": max_tokens, **json_settings(form, schema)}}
+                    "generationConfig": config}
             self.requests += 1
             try:
                 status, answer = self._send(API.format(model=model), headers, body)
             except (OSError, http.client.HTTPException, ValueError) as err:  # timeouts, connection problems, a bad address
+                if isinstance(err, TimeoutError) or isinstance(getattr(err, "reason", None), TimeoutError):
+                    raise ModelError(f"the Gemini model {model} took longer than {TIMEOUT_SECONDS} seconds "
+                                     "to answer") from None
                 raise ModelError(f"connection to the Gemini API failed: {err}".replace(key, "***")) from None
             if status == 200:
                 self.json_form = form
+                if dropped_thinking:
+                    self.no_thinking.add(model)
                 return answer
             error = answer.get("error") if isinstance(answer, dict) else None
             message = str(error.get("message") if isinstance(error, dict) and error.get("message") else answer)
@@ -186,10 +215,14 @@ class GeminiClient:
             if status != 400:
                 break
             refusals.append(message)
-            if not _mentions(error, JSON_FIELD_HINTS):
+            if thinking and _mentions(error, THINKING_HINTS):
+                thinking, dropped_thinking = None, True
+            elif form == "A" and not self.json_form and _mentions(error, JSON_FIELD_HINTS):
+                form = "B"
+            else:
                 break
         if status == 400:
-            raise ModelError("the Gemini API rejected the request: " + " / second try: ".join(refusals))
+            raise ModelError("the Gemini API rejected the request: " + " / next try: ".join(refusals))
         if status in (401, 403):
             raise ModelError(f"{NO_KEY} (HTTP {status}: {message})")
         if status == 429:
@@ -209,7 +242,8 @@ def main(argv: list[str] | None = None, transport: Transport | None = None) -> i
     parser.add_argument("--check", nargs="?", const=CHECK_MODEL, default=CHECK_MODEL, metavar="MODEL",
                         help=f"the model id to try (default {CHECK_MODEL})")
     model = parser.parse_args(argv).check
-    client = GeminiClient(Settings(models={"check": model}, max_output_tokens={"check": 2000}), transport)
+    client = GeminiClient(Settings(models={"check": model}, max_output_tokens={"check": 2000},
+                                   effort={"check": "low"}), transport)
     schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"],
               "additionalProperties": False}
     try:

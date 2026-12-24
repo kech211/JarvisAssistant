@@ -213,7 +213,8 @@ stops loading with "business folder not found" and the path.
 `private_terms` is optional: words that must never appear in a web search
 (a supplier, a project name). Loading fails loudly if two businesses claim
 the same group id. Real WhatsApp ids come from a git-ignored `local/ids.json`
-overlay keyed by business and member name (optional file).
+overlay keyed by business and member name (optional file). The live program
+and the simulator read it; the evals never do (see "Evals").
 
 ## Storage (SQLite, one file)
 
@@ -372,8 +373,8 @@ in it is changed.
   `LiveClient` (`jarvis/live_client.py`) holds both and picks per role. It
   builds a provider's client only when a role first needs it, so with
   Claude-only settings no Gemini key is looked for. The web search step
-  (role `searcher`) is Claude only. `effort` applies to Claude only; no
-  thinking setting is sent to Gemini.
+  (role `searcher`) is Claude only. `effort` applies to both: for Gemini
+  it becomes the thinking level (see "The request" below).
 - **What may go to Google (fixed code, `gemini_guard` in
   `jarvis/live_client.py`).** Real chat and private documents may only go
   to a Gemini model when the owner has agreed and the key is a paid-tier
@@ -401,13 +402,24 @@ in it is changed.
 - **First thing to run on a server:**
   `python -m jarvis.gemini_client --check [model id]` (default
   `gemini-3.5-flash-lite`). It sends one tiny request and prints whether it
-  worked, which JSON spelling the server accepted, and the tokens used.
+  worked, which JSON spelling the server accepted, and the tokens used. It
+  asks for thinking level `low`.
 - **The request.** `POST .../v1beta/models/<model>:generateContent` with
   `systemInstruction`, one user turn in `contents`, and `generationConfig`
   holding `maxOutputTokens` and the JSON Schema, passed unchanged.
   `maxOutputTokens` is the role's `max_output_tokens`, but never less than
-  4000: thinking counts as output and no thinking setting is sent, so the
-  router's 2000 could be used up before the answer starts. Google's documentation shows two spellings for
+  4000: thinking counts as output, so the router's 2000 could be used up
+  before the answer starts.
+  **Thinking.** Left alone, a Gemini 3.x Flash model thinks at level "high":
+  slow (the first check of `gemini-3.8-flash` timed out) and billed as
+  output. So the role's `effort` from `settings.json` is sent as
+  `generationConfig.thinkingConfig.thinkingLevel`: `low` -> `low`, `medium`
+  -> `medium`, `high`, `xhigh` and `max` -> `high`. A role with no `effort`
+  (or a value not in that list) sends no `thinkingConfig`. Not every model
+  takes every level: when the HTTP 400 mentions thinking and a level was
+  sent, the client tries once without `thinkingConfig`, and when that works
+  it remembers, for as long as it lives, that this model takes none.
+  **JSON output.** Google's documentation shows two spellings for
   JSON output: form A (`responseMimeType` + `responseJsonSchema`) and form B
   (`responseFormat.text` with `mimeType` and `schema`). The client sends
   form A. Only when the HTTP 400 points at those fields (it mentions
@@ -416,7 +428,10 @@ in it is changed.
   long as it lives. Any other 400 is reported at once. A 400 saying the key
   is not valid (`API_KEY_INVALID`, "API key not valid") is the same
   missing-or-refused-key error as a 401 or 403, with no second request.
-  Timeout 60 seconds, no other retries. Redirects are not followed, so the
+  The two fallbacks are separate and each happens at most once in a call,
+  so one call never sends more than 3 requests. Timeout 180 seconds
+  (`TIMEOUT_SECONDS`); the error then says the model took longer than that.
+  No other retries. Redirects are not followed, so the
   key header is never sent to another address.
 - **The answer.** The text parts of the first candidate are joined (thinking
   parts are skipped) and read as one JSON object. A blocked prompt, no
@@ -829,7 +844,10 @@ pipeline and grades it (`jarvis/evals/`).
   `business` name in lower case. The adapter runs each case in that
   business's first group, sends each chat line from the first id of the
   member named in `from`, and gives the Researcher a `FixedSearcher` with the
-  case's `web_results`. Nothing in the harness names a business.
+  case's `web_results`. Nothing in the harness names a business. The evals never
+  read `local/ids.json`: on a server that file names the real business,
+  which need not be in the folder given with `--businesses`, and a case
+  uses the ids in `business.json` anyway.
 - `--handlers` defaults to every specialist switched on for the business
   (plus `none`, the cases where nobody should answer). A case meant for a
   handler that is not switched on is reported as "not built yet". Handler

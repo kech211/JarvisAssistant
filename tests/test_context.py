@@ -69,3 +69,15 @@ def test_overlay_is_still_read_from_the_root(root):
     (root / "local").mkdir()
     (root / "local" / "ids.json").write_text(json.dumps({"demo-toko": {"members": {"Tia": ["real-tia"]}}}))
     assert Registry.load(root, FIXTURES).resolve("sim:demo-toko", "real-tia").member.name == "Tia"
+
+
+def test_the_overlay_can_be_left_unread(root):
+    """The evals ask for this: their cases carry their own ids."""
+    (root / "local").mkdir()
+    (root / "local" / "ids.json").write_text(json.dumps({"somewhere-else": {"members": {"Ana": ["real-ana"]}},
+                                                         "alpha": {"members": {"Ana": ["real-ana"]}}}))
+    reg = Registry.load(root, local_ids=False)
+    assert reg.resolve("sim:alpha-group", "sim:ana").member.name == "Ana"
+    assert reg.resolve("sim:alpha-group", "real-ana").member is None
+    with pytest.raises(RegistryError, match="unknown businesses"):
+        Registry.load(root)  # the live program still reads it, and still fails loudly
