@@ -329,7 +329,7 @@ table has it), or `"off"` (no `cache_control`). A system prompt shorter than
 the model's minimum cacheable size is silently not cached: the sign is
 `cache_write_tokens` staying 0.
 
-Measured on the live group (24 Dec 2026): Indonesian chat and these prompts come to about 2 characters per token, so the Assistant's prompt is about 9,000 tokens and one uncached call costs about 2 cents. Writing the cache costs a quarter more than plain input and only pays when more than about 1 call in 5 comes within five minutes of the previous one. In the group's real week it was 1 in 11, so the shipped settings switch the cache off for the Assistant. Set it back to `"5m"` if the cost table shows many calls close together.
+Measured on the live group (24 Dec 2026): Indonesian chat and these prompts come to about 2 characters per token, so the Assistant's prompt is about 9,000 tokens and one uncached call costs about 2 cents. Writing the cache costs a quarter more than plain input and pays when more than about 1 call in 5 comes within five minutes of the previous one. The first live day showed 5 of 9 Assistant calls reading the cache (chat comes in clusters), so the cache stays on (`"5m"`, the default). An estimate from the test cases had said 1 in 11; it was wrong, and the cache was off for a few hours on that basis. Check the cost table before changing this again.
 
 ## The model contract
 
