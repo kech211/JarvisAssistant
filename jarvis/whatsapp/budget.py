@@ -21,11 +21,13 @@ from jarvis.whatsapp.state import State
 
 log = logging.getLogger("jarvis.whatsapp")
 
-# model id starts with -> (input incl. cache write, cache read, output)
+# model id starts with -> (plain input, cache read, output), USD per million tokens.
+# Tokens written to the cache are charged at twice the input price: that is
+# the dearest cache there is (kept for an hour), so the cap never undercounts.
 PRICES = {
-    "claude-haiku-5-5": (0.125, 0.01, 0.50),
-    "claude-sonnet-5": (2.50, 0.10, 10.0),
-    "claude-opus-5": (5.0, 0.20, 20.0),
+    "claude-haiku-5-5": (0.10, 0.01, 0.50),
+    "claude-sonnet-5": (2.00, 0.10, 10.0),
+    "claude-opus-5": (4.0, 0.20, 20.0),
 }
 UNKNOWN_MODEL = (12.50, 0.25, 50.0)  # a model not listed is charged like the dearest, never like a free one
 SEARCH_USD = 0.01  # one web search
@@ -36,12 +38,14 @@ NEVER_RAN = ("API key was refused", "rate limit", "rejected the request", "API e
              "could not call the API", "has no model for role", "no more replies")
 
 
-def cost_usd(model: str, input_tokens: int, output_tokens: int, cached_tokens: int = 0) -> float:
-    """`input_tokens` is the whole prompt, of which `cached_tokens` were read from the cache."""
-    fresh_price, cached_price, out_price = next(
+def cost_usd(model: str, input_tokens: int, output_tokens: int, cached_tokens: int = 0, cache_write_tokens: int = 0) -> float:
+    """`input_tokens` is the whole prompt, of which `cached_tokens` were
+    read from the cache and `cache_write_tokens` were written to it."""
+    plain_price, cached_price, out_price = next(
         (p for name, p in PRICES.items() if (model or "").startswith(name)), UNKNOWN_MODEL)
-    fresh = max(0, input_tokens - cached_tokens)
-    return (fresh * fresh_price + cached_tokens * cached_price + output_tokens * out_price) / 1_000_000
+    plain = max(0, input_tokens - cached_tokens - cache_write_tokens)
+    return (plain * plain_price + cache_write_tokens * 2 * plain_price + cached_tokens * cached_price
+            + output_tokens * out_price) / 1_000_000
 
 
 class Budget:
@@ -82,10 +86,12 @@ class BudgetedClient:
                 # The model answered but the answer was unusable (cut off,
                 # not JSON). That call was billed, and its token counts are
                 # lost, so charge a generous guess: the cap must still hold.
-                guess = cost_usd(self._models.get(role, ""), (len(system) + len(user)) // 2, GUESSED_OUTPUT_TOKENS)
+                size = (len(system) + len(user)) // 2
+                guess = cost_usd(self._models.get(role, ""), size, GUESSED_OUTPUT_TOKENS, cache_write_tokens=size)
                 self._budget.add(guess, f"failed model call ({role}), estimated")
             raise
-        self._budget.add(cost_usd(answer.model, answer.input_tokens, answer.output_tokens, answer.cached_tokens),
+        self._budget.add(cost_usd(answer.model, answer.input_tokens, answer.output_tokens, answer.cached_tokens,
+                                  getattr(answer, "cache_write_tokens", 0) or 0),
                          f"model call ({role})")
         return answer
 

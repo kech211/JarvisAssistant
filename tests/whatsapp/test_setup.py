@@ -115,11 +115,12 @@ def test_the_spending_cap_stops_model_calls_and_survives_a_restart(tmp_path, cap
     from jarvis.whatsapp.state import State
     from jarvis.whatsapp.status import read_status
 
-    assert cost_usd("claude-sonnet-5-6", 1_000_000, 0) == 2.5 and cost_usd("claude-haiku-5-5", 0, 1_000_000) == 0.5
+    assert cost_usd("claude-sonnet-5-6", 1_000_000, 0) == 2.0 and cost_usd("claude-haiku-5-5", 0, 1_000_000) == 0.5
     assert cost_usd("claude-sonnet-5-6", 1_000_000, 0, cached_tokens=1_000_000) == pytest.approx(0.10)
+    assert cost_usd("claude-sonnet-5-6", 1_000_000, 0, cache_write_tokens=1_000_000) == pytest.approx(4.0), "writes: dearest rate"
     assert cost_usd("some-new-model", 1_000_000, 0) > cost_usd("claude-opus-5-6", 1_000_000, 0), "unknown is never cheap"
     db = tmp_path / "j.db"
-    big = ModelReply(data={}, model="claude-sonnet-5-6", input_tokens=100_000, output_tokens=5_000)  # $0.30
+    big = ModelReply(data={}, model="claude-sonnet-5-6", input_tokens=100_000, output_tokens=5_000)  # $0.25
     client = BudgetedClient(ScriptedClient(lambda *a: big), Budget(State(db), 0.50))
     call = lambda c: c.complete(role="assistant", system="s", user="u", schema={})
     call(client), call(client)
@@ -129,7 +130,7 @@ def test_the_spending_cap_stops_model_calls_and_survives_a_restart(tmp_path, cap
     with pytest.raises(ModelError):
         call(again)
     assert "SPENDING LIMIT REACHED" in caplog.text
-    assert read_status(db)["spent_usd"] == pytest.approx(0.60) and read_status(db)["spend_limit_usd"] == 0.5
+    assert read_status(db)["spent_usd"] == pytest.approx(0.50) and read_status(db)["spend_limit_usd"] == 0.5
     call(BudgetedClient(ScriptedClient(lambda *a: big), Budget(State(db), 5)))  # the limit was raised
 
 
