@@ -430,11 +430,43 @@ in it is changed.
   long as it lives. Any other 400 is reported at once. A 400 saying the key
   is not valid (`API_KEY_INVALID`, "API key not valid") is the same
   missing-or-refused-key error as a 401 or 403, with no second request.
-  The two fallbacks are separate and each happens at most once in a call,
-  so one call never sends more than 3 requests. Timeout 180 seconds
-  (`TIMEOUT_SECONDS`); the error then says the model took longer than that.
-  No other retries. Redirects are not followed, so the
-  key header is never sent to another address.
+  The two fallbacks are separate and each happens at most once in a call.
+  Timeout 180 seconds (`TIMEOUT_SECONDS`); the error then says the model
+  took longer than that. Redirects are not followed, so the key header is
+  never sent to another address.
+- **Waiting and trying again.** At most 2 times in one call (`MAX_RETRIES`)
+  the same request is sent again:
+  - HTTP 429 (too many requests): after the time Google asks for. That is
+    the `retryDelay` ("17s", "17.5s") of the `google.rpc.RetryInfo` entry in
+    `error.details`, or the `Retry-After` response header in seconds; the
+    longer one when both are there, 20 seconds when neither is. When Google
+    asks for more than 60 seconds (a per-day quota, say) there is no retry:
+    the error is raised at once.
+  - HTTP 500, 503, 504 (busy): after 5 seconds, then after 15.
+  - A timeout: once, without waiting. So a model that never answers costs
+    two times 180 seconds.
+  Nothing else is tried again (a broken connection, a refused key, a 400).
+  With the two fallbacks above, one call never sends more than 5 requests
+  (`MAX_REQUESTS_PER_CALL`); `requests` counts every one. Each wait is one
+  line on stderr (model, HTTP status, seconds). The waiting goes through the
+  `sleep` argument of `GeminiClient`, so tests do not wait.
+- **Error texts.** Every error of the client for a request starts with
+  `Gemini [<kind>]`, so a log or report can count failures by kind without
+  showing anything else. The kinds (`ERROR_KINDS`): `rate_limit` (429),
+  `busy` (500, 503, 504), `timeout`, `key` (missing key, 401, 403, or a 400
+  saying the key is not valid), `rejected` (any other 400), `blocked`
+  (prompt blocked, or an empty reply that ended for `SAFETY`, `RECITATION`,
+  `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII` or `LANGUAGE`), `no_text`,
+  `output_limit`, `bad_json`, `shape`, `connection`, and `http_<status>`
+  for any other HTTP status. An HTTP error goes on with `HTTP <status>`,
+  Google's own status word when it sends one, and for a 429 the quota ids
+  it names: `Gemini [rate_limit] HTTP 429 RESOURCE_EXHAUSTED
+  quota=<quotaId>,...: <Google's message>`. Google's message is cut to 300
+  characters, after the key is masked. `error_kind(text)` reads the kind
+  back from such a text (also when other words stand before the label) and
+  gives `None` for any other text. The one error without a label is
+  "settings.json has no model for role", which is about the settings and is
+  raised before anything is sent.
 - **The answer.** The text parts of the first candidate are joined (thinking
   parts are skipped) and read as one JSON object. A blocked prompt, no
   candidate, an answer cut off at the output limit, text that is not a
@@ -476,6 +508,13 @@ in it is changed.
   `--judge` was given. The report shows
   the estimated dollars and dollars per message whenever prices are known.
   `--model anthropic` has the same cap and the same dollars.
+- **Pacing and failures in the test run.** `--pause <seconds>` (default 0)
+  waits that long between two cases that are sent to Jarvis; a free-tier or
+  new key with a small requests-per-minute quota may need `--pause 5`. When
+  cases broke while running, the report has a table "Why cases broke": the
+  broken cases counted per kind (`error_kind` of the error, `other` when it
+  has no Gemini label), and nothing else of the error text. The same counts
+  are in `results.json` under `summary.error_kinds`.
 
 **Privacy rule.** Google's terms (effective 23 March 2026) allow Google to
 use what is sent with a FREE-tier key to improve its products, and to have

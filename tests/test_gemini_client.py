@@ -42,6 +42,38 @@ class FakeTransport:
         return reply
 
 
+def no_sleep(seconds):
+    raise AssertionError(f"this test must not wait, and was asked to wait {seconds} seconds")
+
+
+class Waits(list):
+    """A sleep function for tests: it notes the seconds and does not wait."""
+
+    def __call__(self, seconds):
+        self.append(seconds)
+
+
+RETRY_INFO = "type.googleapis.com/google.rpc.RetryInfo"
+QUOTA_FAILURE = "type.googleapis.com/google.rpc.QuotaFailure"
+
+
+def too_many(message="Quota exceeded.", delay=None, quotas=(), headers=None):
+    """An HTTP 429 as Google sends it, with the details asked for."""
+    details = []
+    if quotas:
+        details.append({"@type": QUOTA_FAILURE, "violations": [
+            {"quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests", "quotaId": q}
+            for q in quotas]})
+    if delay:
+        details.append({"@type": RETRY_INFO, "retryDelay": delay})
+    reply = (429, {"error": {"code": 429, "message": message, "status": "RESOURCE_EXHAUSTED", "details": details}})
+    return reply if headers is None else (*reply, headers)
+
+
+def busy(status=503, message="The model is overloaded. Please try again later."):
+    return status, {"error": {"code": status, "message": message, "status": "UNAVAILABLE"}}
+
+
 @pytest.fixture(autouse=True)
 def key(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
@@ -106,7 +138,7 @@ def test_when_both_spellings_are_refused_the_error_carries_both_reasons():
 def test_a_missing_key_is_said_plainly_and_nothing_is_sent(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY")
     transport = FakeTransport()
-    with pytest.raises(ModelError, match="GEMINI_API_KEY"):
+    with pytest.raises(ModelError, match=r"^Gemini \[key\] .*GEMINI_API_KEY"):
         ask(GeminiClient(SETTINGS, transport))
     assert transport.sent == []
 
@@ -127,12 +159,13 @@ def test_a_json_fence_around_the_answer_is_tolerated():
 
 
 @pytest.mark.parametrize("reply, words", [
-    ((200, {"promptFeedback": {"blockReason": "SAFETY"}, "usageMetadata": USAGE}), "blocked.*SAFETY"),
-    ((200, {"candidates": [], "usageMetadata": USAGE}), "no answer"),
-    (answer('{"route": "qui', finish="MAX_TOKENS"), "output limit"),
-    (answer("not json at all"), "not valid JSON"),
-    (answer("[1, 2]"), "not a JSON object"),
-    (answer("", finish="SAFETY"), "no text.*SAFETY"),
+    ((200, {"promptFeedback": {"blockReason": "SAFETY"}, "usageMetadata": USAGE}), r"^Gemini \[blocked\] .*SAFETY"),
+    ((200, {"candidates": [], "usageMetadata": USAGE}), r"^Gemini \[no_text\] no answer"),
+    (answer('{"route": "qui', finish="MAX_TOKENS"), r"^Gemini \[output_limit\] "),
+    (answer("not json at all"), r"^Gemini \[bad_json\] .*not valid JSON"),
+    (answer("[1, 2]"), r"^Gemini \[bad_json\] .*not a JSON object"),
+    (answer("", finish="SAFETY"), r"^Gemini \[blocked\] .*finishReason=SAFETY"),
+    (answer("", finish="STOP"), r"^Gemini \[no_text\] .*finishReason=STOP"),
 ])
 def test_an_unusable_answer_is_a_model_error_that_still_carries_what_it_cost(reply, words):
     with pytest.raises(ModelError, match=words) as caught:
@@ -141,10 +174,12 @@ def test_an_unusable_answer_is_a_model_error_that_still_carries_what_it_cost(rep
     assert (used.model, used.input_tokens, used.output_tokens) == ("gemini-test-small", 100, 12)
 
 
-@pytest.mark.parametrize("status, words", [(401, "GEMINI_API_KEY"), (403, "GEMINI_API_KEY"), (429, "rate limit"),
-                                           (500, "API error 500"), (503, "API error 503")])
+@pytest.mark.parametrize("status, words", [(401, r"Gemini \[key\] HTTP 401: .*GEMINI_API_KEY"),
+                                           (403, r"Gemini \[key\] HTTP 403: .*GEMINI_API_KEY"),
+                                           (404, r"Gemini \[http_404\] HTTP 404: the key"),
+                                           (502, r"Gemini \[http_502\] HTTP 502: the key")])
 def test_http_errors_become_model_errors_without_a_retry(status, words):
-    client = GeminiClient(SETTINGS, FakeTransport(refusal(status, f"the key {FAKE_KEY} is no good")))
+    client = GeminiClient(SETTINGS, FakeTransport(refusal(status, f"the key {FAKE_KEY} is no good")), sleep=no_sleep)
     with pytest.raises(ModelError, match=words) as caught:
         ask(client)
     assert client.requests == 1 and FAKE_KEY not in str(caught.value)  # the key is never repeated
@@ -154,25 +189,27 @@ def test_http_errors_become_model_errors_without_a_retry(status, words):
                                      http.client.IncompleteRead(b"half"), http.client.InvalidURL("bad address"),
                                      ValueError("unknown url type")])
 def test_a_timeout_or_a_broken_connection_is_a_model_error(problem):
-    with pytest.raises(ModelError, match="connection to the Gemini API failed"):
+    with pytest.raises(ModelError, match=r"^Gemini \[connection\] connection to the Gemini API failed"):
         ask(GeminiClient(SETTINGS, FakeTransport(problem)))
 
 
 @pytest.mark.parametrize("problem", [TimeoutError("timed out"), urllib.error.URLError(TimeoutError("timed out"))])
 def test_a_timeout_says_the_model_took_longer_than_the_limit(problem):
+    client = GeminiClient(SETTINGS, FakeTransport(problem, problem, answer()))
     with pytest.raises(ModelError, match="gemini-test-small took longer than 180 seconds"):
-        ask(GeminiClient(SETTINGS, FakeTransport(problem)))
+        ask(client)
+    assert client.requests == 2  # tried again once, not twice
 
 
 def test_the_key_is_masked_when_the_connection_fails():
-    with pytest.raises(ModelError, match="connection to the Gemini API failed") as caught:
+    with pytest.raises(ModelError, match=r"^Gemini \[connection\] connection to the Gemini API failed") as caught:
         ask(GeminiClient(SETTINGS, FakeTransport(OSError(f"proxy refused header x-goog-api-key: {FAKE_KEY}"))))
     assert FAKE_KEY not in str(caught.value) and "***" in str(caught.value)
 
 
 def test_the_key_is_masked_when_the_request_is_rejected_with_400():
     client = GeminiClient(SETTINGS, FakeTransport(refusal(400, f"prompt too long (key {FAKE_KEY})")))
-    with pytest.raises(ModelError, match="rejected the request") as caught:
+    with pytest.raises(ModelError, match=r"^Gemini \[rejected\] HTTP 400: ") as caught:
         ask(client)
     assert FAKE_KEY not in str(caught.value) and "***" in str(caught.value) and client.requests == 1
 
@@ -180,7 +217,7 @@ def test_the_key_is_masked_when_the_request_is_rejected_with_400():
 @pytest.mark.parametrize("message", ["prompt too long", "Invalid value at 'contents'"])
 def test_a_400_that_is_not_about_the_json_fields_is_not_tried_again(message):
     client = GeminiClient(SETTINGS, FakeTransport(refusal(400, message)))
-    with pytest.raises(ModelError, match="rejected the request"):
+    with pytest.raises(ModelError, match=r"^Gemini \[rejected\] HTTP 400: "):
         ask(client)
     assert client.requests == 1 and client.json_form is None
 
@@ -198,7 +235,7 @@ def test_a_400_about_the_json_fields_tries_the_second_spelling(message):
 ])
 def test_a_400_for_a_key_that_is_not_valid_is_the_key_error_and_is_not_tried_again(error):
     client = GeminiClient(SETTINGS, FakeTransport((400, {"error": error})))
-    with pytest.raises(ModelError, match="GEMINI_API_KEY in the environment"):
+    with pytest.raises(ModelError, match=r"^Gemini \[key\] HTTP 400.*GEMINI_API_KEY in the environment"):
         ask(client)
     assert client.requests == 1
 
@@ -210,7 +247,7 @@ def test_a_400_for_a_key_that_is_not_valid_is_the_key_error_and_is_not_tried_aga
     (200, {"candidates": [{"content": "not a dict"}], "usageMetadata": USAGE}),
 ])
 def test_an_answer_of_an_odd_shape_is_a_model_error_that_carries_what_it_cost(reply):
-    with pytest.raises(ModelError, match="Gemini's reply has an unexpected shape") as caught:
+    with pytest.raises(ModelError, match=r"^Gemini \[shape\] ") as caught:
         ask(GeminiClient(SETTINGS, FakeTransport(reply)))
     assert (caught.value.usage.input_tokens, caught.value.usage.output_tokens) == (100, 12)
 
@@ -290,14 +327,14 @@ def test_every_spelling_of_the_thinking_setting_is_recognised(message):
 
 def test_a_400_that_only_says_thinking_keeps_the_setting(capsys):
     client = GeminiClient(SETTINGS, FakeTransport(refusal(400, "the model was still thinking")))
-    with pytest.raises(ModelError, match="rejected the request"):
+    with pytest.raises(ModelError, match=r"^Gemini \[rejected\] HTTP 400: "):
         ask(client)
     assert client.requests == 1 and client.no_thinking == set() and capsys.readouterr().err == ""
 
 
 def test_a_400_about_thinking_when_none_was_sent_is_not_tried_again():
     client = GeminiClient(Settings(models={"router": "gemini-test-small"}), FakeTransport(refusal(400, "thinkingConfig failed")))
-    with pytest.raises(ModelError, match="rejected the request"):
+    with pytest.raises(ModelError, match=r"^Gemini \[rejected\] HTTP 400: "):
         ask(client)
     assert client.requests == 1
 
@@ -325,10 +362,10 @@ def test_both_fallbacks_in_one_call_make_three_requests(first, second, sent_seco
     assert "responseFormat" in last and "thinkingConfig" not in last
 
 
-def test_a_server_that_refuses_everything_gets_at_most_three_requests():
+def test_a_server_that_refuses_every_form_gets_at_most_three_requests():
     stubborn = [refusal(400, 'Unknown name "responseJsonSchema" near thinkingConfig')] * 6
     client = GeminiClient(SETTINGS, FakeTransport(*stubborn))
-    with pytest.raises(ModelError, match="rejected the request"):
+    with pytest.raises(ModelError, match=r"^Gemini \[rejected\] HTTP 400: "):
         ask(client)
     assert client.requests == 3 and client.json_form is None and client.no_thinking == set()
 
@@ -355,7 +392,7 @@ def test_the_real_transport_posts_json_with_a_180_second_timeout(monkeypatch):
         return Reply()
 
     monkeypatch.setattr(gemini_client, "open_without_redirects", fake_urlopen)
-    assert gemini_client.send_over_https("https://example.invalid/x", {"X-Test": "1"}, {"a": 1}) == (200, {"ok": True})
+    assert gemini_client.send_over_https("https://example.invalid/x", {"X-Test": "1"}, {"a": 1}) == (200, {"ok": True}, {})
     assert (seen["method"], seen["timeout"], seen["body"]) == ("POST", 180, {"a": 1})
     assert gemini_client.TIMEOUT_SECONDS == 180
     assert seen["headers"]["X-test"] == "1"
@@ -369,7 +406,20 @@ def test_the_real_transport_hands_back_an_http_error_as_status_and_json(monkeypa
         raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(b'{"error": {"message": "no"}}'))
 
     monkeypatch.setattr(gemini_client, "open_without_redirects", fake_urlopen)
-    assert gemini_client.send_over_https("https://example.invalid/x", {}, {}) == (400, {"error": {"message": "no"}})
+    assert gemini_client.send_over_https("https://example.invalid/x", {}, {}) == (400, {"error": {"message": "no"}}, {})
+
+
+def test_the_real_transport_hands_back_the_retry_after_header(monkeypatch):
+    import email.message
+    import io
+
+    def fake_urlopen(request, timeout):
+        sent_back = email.message.Message()
+        sent_back["Retry-After"] = "7"
+        raise urllib.error.HTTPError(request.full_url, 429, "Too Many", sent_back, io.BytesIO(b'{"error": {}}'))
+
+    monkeypatch.setattr(gemini_client, "open_without_redirects", fake_urlopen)
+    assert gemini_client.send_over_https("https://example.invalid/x", {}, {}) == (429, {"error": {}}, {"Retry-After": "7"})
 
 
 def test_the_real_transport_does_not_follow_a_redirect(monkeypatch):
@@ -398,7 +448,7 @@ def test_the_real_transport_does_not_follow_a_redirect(monkeypatch):
     server = HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        status, _ = gemini_client.send_over_https(f"http://127.0.0.1:{server.server_port}/start",
+        status, *_ = gemini_client.send_over_https(f"http://127.0.0.1:{server.server_port}/start",
                                                   {"x-goog-api-key": FAKE_KEY}, {"a": 1})
     finally:
         server.shutdown()
@@ -421,3 +471,159 @@ def test_the_check_command_says_what_went_wrong(capsys, monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY")
     assert gemini_client.main(["--check"], transport=FakeTransport()) == 1
     assert "Did NOT work" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- waiting and trying again
+
+@pytest.mark.parametrize("reply, waited", [
+    (too_many(delay="17s"), 17), (too_many(delay="17.5s"), 17.5),
+    (too_many(headers={"Retry-After": "9"}), 9), (too_many(headers={"retry-after": "9"}), 9),
+    (too_many(delay="17s", headers={"Retry-After": "30"}), 30),  # the longer of the two
+    (too_many(), 20), (too_many(delay="soon"), 20), (too_many(headers={"Retry-After": "Fri, 25 Dec 2026 10:00:00 GMT"}), 20),
+])
+def test_a_429_waits_as_long_as_google_asks_and_tries_again(reply, waited, capsys):
+    waits = Waits()
+    client = GeminiClient(SETTINGS, FakeTransport(reply, answer()), sleep=waits)
+    assert ask(client).data == {"route": "quiet"}
+    assert waits == [waited] and client.requests == 2
+    said = capsys.readouterr().err
+    assert "429" in said and "SYS" not in said and "USR" not in said
+
+
+@pytest.mark.parametrize("reply", [too_many(delay="61s"), too_many(delay="3600s"), too_many(headers={"Retry-After": "86400"})])
+def test_a_429_that_asks_for_more_than_a_minute_is_raised_at_once(reply):
+    client = GeminiClient(SETTINGS, FakeTransport(reply), sleep=no_sleep)
+    with pytest.raises(ModelError, match=r"^Gemini \[rate_limit\] HTTP 429 RESOURCE_EXHAUSTED"):
+        ask(client)
+    assert client.requests == 1
+
+
+def test_a_429_is_tried_again_twice_and_then_raised():
+    waits = Waits()
+    client = GeminiClient(SETTINGS, FakeTransport(*[too_many(delay="60s")] * 5), sleep=waits)
+    with pytest.raises(ModelError, match=r"^Gemini \[rate_limit\] "):
+        ask(client)
+    assert waits == [60, 60] and client.requests == 3
+
+
+@pytest.mark.parametrize("status", [500, 503, 504])
+def test_a_busy_server_is_tried_again_after_5_and_then_15_seconds(status):
+    waits = Waits()
+    client = GeminiClient(SETTINGS, FakeTransport(busy(status), busy(status), answer()), sleep=waits)
+    assert ask(client).data == {"route": "quiet"}
+    assert waits == [5, 15] and client.requests == 3
+
+    waits = Waits()
+    client = GeminiClient(SETTINGS, FakeTransport(*[busy(status)] * 5), sleep=waits)
+    with pytest.raises(ModelError, match=rf"^Gemini \[busy\] HTTP {status} UNAVAILABLE: The model is overloaded"):
+        ask(client)
+    assert waits == [5, 15] and client.requests == 3
+
+
+def test_a_timeout_is_tried_again_once_without_waiting():
+    client = GeminiClient(SETTINGS, FakeTransport(TimeoutError("timed out"), answer()), sleep=no_sleep)
+    assert ask(client).data == {"route": "quiet"} and client.requests == 2
+
+
+def test_different_troubles_share_the_two_retries_of_a_call():
+    waits = Waits()
+    client = GeminiClient(SETTINGS, FakeTransport(busy(), TimeoutError("timed out"), too_many(), answer()), sleep=waits)
+    with pytest.raises(ModelError, match=r"^Gemini \[rate_limit\] "):
+        ask(client)
+    assert waits == [5] and client.requests == 3
+
+
+def test_a_broken_connection_is_not_tried_again():
+    client = GeminiClient(SETTINGS, FakeTransport(OSError("no route to host"), answer()), sleep=no_sleep)
+    with pytest.raises(ModelError, match=r"^Gemini \[connection\] "):
+        ask(client)
+    assert client.requests == 1
+
+
+def test_a_server_that_always_refuses_gets_at_most_five_requests():
+    """Both one-time fallbacks, then two retries: the most one call can send."""
+    assert gemini_client.MAX_REQUESTS_PER_CALL == 5
+    for always in (busy(), too_many(), TimeoutError("timed out"), refusal(400, "thinkingConfig responseJsonSchema")):
+        waits = Waits()
+        transport = FakeTransport(refusal(400, "thinkingLevel is not supported"),
+                                  refusal(400, 'Unknown name "responseJsonSchema"'), *[always] * 20)
+        client = GeminiClient(SETTINGS, transport, sleep=waits)
+        with pytest.raises(ModelError, match=r"^Gemini \["):
+            ask(client)
+        assert client.requests == len(transport.sent) <= 5
+        assert client.json_form is None and client.no_thinking == set()
+    assert client.requests == 3  # the last one: a 400 has no retries
+    stubborn = GeminiClient(SETTINGS, FakeTransport(refusal(400, "thinkingLevel is not supported"),
+                                                    refusal(400, 'Unknown name "responseJsonSchema"'), *[busy()] * 20),
+                            sleep=Waits())
+    with pytest.raises(ModelError, match=r"^Gemini \[busy\] "):
+        ask(stubborn)
+    assert stubborn.requests == 5
+
+
+def test_a_retry_keeps_what_the_fallbacks_learned():
+    transport = FakeTransport(refusal(400, "thinkingLevel is not supported"), busy(), answer())
+    client = GeminiClient(SETTINGS, transport, sleep=Waits())
+    assert ask(client).data == {"route": "quiet"}
+    assert thinking_sent(transport) == [{"thinkingLevel": "low"}, None, None]
+    assert client.no_thinking == {("gemini-test-small", "low")}
+
+
+# ---------------------------------------------------------------- the error texts
+
+def test_the_text_of_a_429_names_the_status_and_the_quotas():
+    reply = too_many("You exceeded your current quota.", delay="90s",
+                     quotas=["GenerateRequestsPerMinutePerProjectPerModel-FreeTier",
+                             "GenerateRequestsPerDayPerProjectPerModel-FreeTier"])
+    with pytest.raises(ModelError) as caught:
+        ask(GeminiClient(SETTINGS, FakeTransport(reply), sleep=no_sleep))
+    assert str(caught.value) == (
+        "Gemini [rate_limit] HTTP 429 RESOURCE_EXHAUSTED "
+        "quota=GenerateRequestsPerMinutePerProjectPerModel-FreeTier,GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+        ": You exceeded your current quota.")
+
+
+def test_the_text_of_a_503_and_of_a_timeout():
+    with pytest.raises(ModelError) as caught:
+        ask(GeminiClient(SETTINGS, FakeTransport(*[busy(message="This model is currently experiencing high demand.")] * 3),
+                         sleep=Waits()))
+    assert str(caught.value) == "Gemini [busy] HTTP 503 UNAVAILABLE: This model is currently experiencing high demand."
+    with pytest.raises(ModelError) as caught:
+        ask(GeminiClient(SETTINGS, FakeTransport(TimeoutError(), TimeoutError())))
+    assert str(caught.value) == "Gemini [timeout] the model gemini-test-small took longer than 180 seconds to answer"
+
+
+def test_the_message_of_google_is_cut_to_300_characters_after_the_key_is_masked():
+    long = f"{FAKE_KEY} " + "x" * 290 + f" {FAKE_KEY}" + "y" * 500
+    with pytest.raises(ModelError) as caught:
+        ask(GeminiClient(SETTINGS, FakeTransport(refusal(404, long))))
+    text = str(caught.value)
+    assert text.startswith("Gemini [http_404] HTTP 404: *** xxx") and len(text.split(": ", 1)[1]) == 300
+    assert FAKE_KEY not in text and FAKE_KEY[:6] not in text
+
+
+@pytest.mark.parametrize("error", [{"status": "not a NAME", "details": "odd"}, {"details": [7, {"@type": QUOTA_FAILURE}]},
+                                   {"details": [{"@type": QUOTA_FAILURE, "violations": [3, {"quotaId": "has space"}]},
+                                                {"@type": RETRY_INFO, "retryDelay": 17}]}])
+def test_odd_error_details_are_left_out_of_the_text(error):
+    with pytest.raises(ModelError) as caught:
+        ask(GeminiClient(SETTINGS, FakeTransport(*[(429, {"error": {"message": "slow down", **error}})] * 3), sleep=Waits()))
+    assert str(caught.value) == "Gemini [rate_limit] HTTP 429: slow down"
+
+
+@pytest.mark.parametrize("text, kind", [
+    ("Gemini [rate_limit] HTTP 429 RESOURCE_EXHAUSTED: slow down", "rate_limit"),
+    ("Gemini [busy] HTTP 503 UNAVAILABLE: busy", "busy"),
+    ("Jarvis did not get to decide (status 'error'): ModelError: Gemini [timeout] the model took long", "timeout"),
+    ("Gemini [http_404] HTTP 404 NOT_FOUND: no such model", "http_404"),
+    ("Gemini [made_up] something", None), ("rate limit reached even after the SDK's retries", None), ("", None),
+])
+def test_the_kind_can_be_read_back_from_an_error_text(text, kind):
+    assert gemini_client.error_kind(text) == kind
+
+
+def test_every_kind_in_the_list_can_be_read_back():
+    assert gemini_client.ERROR_KINDS == ("rate_limit", "busy", "timeout", "key", "rejected", "blocked", "no_text",
+                                         "output_limit", "bad_json", "shape", "connection")
+    for kind in gemini_client.ERROR_KINDS:
+        assert gemini_client.error_kind(f"Gemini [{kind}] details") == kind

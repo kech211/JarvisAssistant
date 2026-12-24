@@ -263,8 +263,11 @@ invented cases to Google. The second sends the private cases and business
 folders: it is refused (exit code 2) without `JARVIS_GEMINI_PAID_KEY=yes`,
 and that may only be set once the owner has agreed and the key's Google
 Cloud project has billing switched on. A Gemini run starts with one line
-naming the cases file and the businesses folder that go to Google. See
-"Other model providers" in `DESIGN.md`.
+naming the cases file and the businesses folder that go to Google. A
+free-tier or new key allows only a few requests a minute and may need
+`--pause 5` added (five seconds between cases); when cases break, the report
+counts why under "Why cases broke". See "Other model providers" in
+`DESIGN.md`.
 
 Without `--cases` it runs the private test file when there is one, else the
 invented example cases. `scripted-quiet` is a baseline that always stays
