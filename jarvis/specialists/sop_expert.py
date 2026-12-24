@@ -24,14 +24,21 @@ class SopExpert:
 
     def run(self, turn: base.Turn) -> dict[str, Any]:
         system = prompt_parts.system_prompt(turn.root, self.name, turn.business, turn.knowledge, turn.settings)
-        base.note_knowledge_problems(turn, self.name)  # before the model call, so a failing call keeps the note
-        user = prompt_parts.user_prompt(turn.business, turn.store, turn.trigger, turn.mentioned, turn.settings)
+        # The system prompt (instructions + people document) is the same for every question, so it stays
+        # cached. The documents for THIS question lead the user message. They count against the knowledge
+        # cap only; the chat part keeps its own cap, so documents never push chat out.
+        shown, not_loaded, too_large = prompt_parts.question_documents(
+            turn.knowledge, turn.documents, turn.settings.caps["max_knowledge_chars"])
+        base.note_knowledge_problems(turn, self.name, too_large)  # before the model call, so a failing call keeps the note
+        user = (prompt_parts.question_documents_text(shown, not_loaded, too_large) + "\n\n"
+                + prompt_parts.user_prompt(turn.business, turn.store, turn.trigger, turn.mentioned, turn.settings))
         answer = turn.model.complete(role=self.name, system=system, user=user, schema=SCHEMA)
         output = base.check_output(answer.data)
         gap = answer.data.get("knowledge_gap")
         if isinstance(gap, str) and gap.strip():
             # Shown on the owner's page as "Jarvis did not know", so the document can be completed.
-            turn.notes.append({"kind": "knowledge_gap", "detail": clean(gap.strip())})
+            read = f" (only these documents were loaded: {', '.join(n for n, _ in shown) or 'none'})" if not_loaded else ""
+            turn.notes.append({"kind": "knowledge_gap", "detail": clean(gap.strip()) + read})
         return output
 
 
