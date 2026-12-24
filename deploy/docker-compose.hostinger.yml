@@ -1,0 +1,88 @@
+# For a server where compose projects are created through a panel or an API
+# and images cannot be built: a plain Python image fetches one pinned commit
+# of this repository at start. Use a project name of its own (jarvis-lab).
+# It publishes no port and touches no other project.
+#
+# Two programs share the data: "jarvis" (WhatsApp) and "page" (the owner's
+# Google Sheet). The page waits quietly until its two settings are there.
+#
+# Environment to set in the panel (never in this file):
+#   JARVIS_COMMIT             the commit to run (full hash)
+#   ANTHROPIC_API_KEY, WAHA_URL, WAHA_API_KEY, WAHA_SESSION
+#   JARVIS_SETUP_BUSINESS, JARVIS_SETUP_GROUP_NAME, JARVIS_SETUP_NAMES   first start only
+#   JARVIS_BUSINESS_BUNDLE    base64 tar of the private business folders (small ones)
+#   JARVIS_BUNDLE_KEY         opens deploy/business-bundle.sealed, which then replaces the line above
+#   JARVIS_DRY_RUN            true = listen only, false = may answer
+#   JARVIS_SPEND_LIMIT_USD    hard cap on model spending, in dollars (default 5)
+#   JARVIS_SHEET_ID, JARVIS_SHEET_KEY_JSON   the owner's page; leave empty to keep it off
+x-start: &start
+  image: python:3.13-slim
+  restart: unless-stopped
+  working_dir: /app
+  logging:
+    options: {max-size: "5m", max-file: "3"}
+  command:
+    - sh
+    - -c
+    - |
+      fail() { echo "START FAILED: $$1. Trying again in 5 minutes."; sleep 300; exit 1; }
+      [ -n "$$JARVIS_COMMIT" ] || fail "JARVIS_COMMIT is not set"
+      pip install -q --no-cache-dir "anthropic<1" google-auth requests cryptography tzdata || fail "could not install the Python packages"
+      python - <<'PY' || fail "could not download the code from GitHub"
+      import io, os, tarfile, urllib.request
+      url = f"https://codeload.github.com/{os.environ['JARVIS_REPO']}/tar.gz/{os.environ['JARVIS_COMMIT']}"
+      with tarfile.open(fileobj=io.BytesIO(urllib.request.urlopen(url, timeout=60).read()), mode="r:gz") as t:
+          for m in t.getmembers():
+              m.name = m.name.split("/", 1)[1] if "/" in m.name else ""
+              if m.name and not m.name.startswith(("local/", "data/")):
+                  t.extract(m, "/app", filter="data")
+      PY
+      exec python -m $$JARVIS_RUN
+services:
+  jarvis:
+    <<: *start
+    mem_limit: 400m
+    environment:
+      PYTHONUNBUFFERED: "1"
+      JARVIS_RUN: jarvis.whatsapp serve --root /app --db /app/data/jarvis.db
+      JARVIS_REPO: ${JARVIS_REPO:-kech211/JarvisAssistant}
+      JARVIS_COMMIT: ${JARVIS_COMMIT}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      WAHA_URL: ${WAHA_URL}
+      WAHA_API_KEY: ${WAHA_API_KEY}
+      WAHA_SESSION: ${WAHA_SESSION:-default}
+      JARVIS_SETUP_BUSINESS: ${JARVIS_SETUP_BUSINESS:-}
+      JARVIS_SETUP_GROUP_NAME: ${JARVIS_SETUP_GROUP_NAME:-}
+      JARVIS_SETUP_NAMES: ${JARVIS_SETUP_NAMES:-}
+      JARVIS_BUSINESS_BUNDLE: ${JARVIS_BUSINESS_BUNDLE:-}
+      JARVIS_BUNDLE_KEY: ${JARVIS_BUNDLE_KEY:-}
+      # a one-off model comparison, see jarvis/whatsapp/compare.py
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      JARVIS_GEMINI_PAID_KEY: ${JARVIS_GEMINI_PAID_KEY:-}
+      JARVIS_GEMINI_BILLING_ON: ${JARVIS_GEMINI_BILLING_ON:-}
+      JARVIS_COMPARE_RUN: ${JARVIS_COMPARE_RUN:-}
+      JARVIS_COMPARE_MODELS: ${JARVIS_COMPARE_MODELS:-}
+      JARVIS_COMPARE_MAX_USD: ${JARVIS_COMPARE_MAX_USD:-1}
+      JARVIS_COMPARE_REAL_CASES: ${JARVIS_COMPARE_REAL_CASES:-}
+      JARVIS_COMPARE_PAUSE: ${JARVIS_COMPARE_PAUSE:-0}
+      JARVIS_DRY_RUN: ${JARVIS_DRY_RUN:-true}
+      JARVIS_SPEND_LIMIT_USD: ${JARVIS_SPEND_LIMIT_USD:-5}
+    volumes:
+      - jarvis_local:/app/local   # ids, whatsapp.json, private business folders
+      - jarvis_data:/app/data     # the SQLite file: tasks, messages, what was sent
+  page:
+    <<: *start
+    mem_limit: 200m
+    environment:
+      PYTHONUNBUFFERED: "1"
+      JARVIS_RUN: jarvis.page sync --every 30 --root /app --db /app/data/jarvis.db --connection-file /app/data/connection.json --businesses /app/local/businesses
+      JARVIS_REPO: ${JARVIS_REPO:-kech211/JarvisAssistant}
+      JARVIS_COMMIT: ${JARVIS_COMMIT}
+      JARVIS_SHEET_ID: ${JARVIS_SHEET_ID:-}
+      JARVIS_SHEET_KEY_JSON: ${JARVIS_SHEET_KEY_JSON:-}
+    volumes:
+      - jarvis_local:/app/local:ro
+      - jarvis_data:/app/data
+volumes:
+  jarvis_local:
+  jarvis_data:
