@@ -72,6 +72,7 @@ SETUP_MESSAGES = ("Could not set up the model", "No test file", "The test file "
 # own business folders fail to load.
 NOT_FOR_THE_TEST = ("local", "data", "private", "deploy", "tests", ".git", "__pycache__", "runs")
 CHECK_TRIES = 3
+TEMP_PREFIX = "jarvis-compare-"
 CHILD_ENV = ("PATH", "HOME", "LANG", "PYTHONUNBUFFERED", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
              "JARVIS_GEMINI_PAID_KEY", "SSL_CERT_FILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
              "REQUESTS_CA_BUNDLE")
@@ -91,6 +92,10 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
     mark = folder / "started.json"
     label = _safe(label)
     cases, workdir = None, None
+    # Left behind when the program was killed in the middle of an earlier run.
+    (folder / "cases.json").unlink(missing_ok=True)
+    for stale in Path(tempfile.gettempdir()).glob(TEMP_PREFIX + "*"):
+        shutil.rmtree(stale, ignore_errors=True)
     try:
         if mark.exists():
             out(f"MODEL COMPARISON '{label}' already ran (started {_safe(_read(mark).get('at', 'earlier'))}): not run"
@@ -131,7 +136,7 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
             with os.fdopen(os.open(cases, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
                 handle.write(data)  # readable by this program only, and removed when the run ends
         # The test runs in a clean copy of the code, without the live program's local/ and data/.
-        workdir = Path(tempfile.mkdtemp(prefix="jarvis-compare-"))
+        workdir = Path(tempfile.mkdtemp(prefix=TEMP_PREFIX))
         code = workdir / "app"
         shutil.copytree(root, code, ignore=lambda folder, names: [n for n in names if n in NOT_FOR_THE_TEST])
         if real:
@@ -167,10 +172,15 @@ def _one(code: Path, folder: Path, model: str, cases: Path, businesses: Path, ca
         # One tiny request first: a wrong key or model shows as one clear line instead of a row of
         # broken cases. A first request can be slow, so it is tried again before giving up.
         for attempt in range(1, CHECK_TRIES + 1):
-            check = runner([*python, "jarvis.gemini_client", "--check", model[len("gemini:"):]], timeout=300, **child)
-            for line in (check.stdout or "").strip().splitlines()[:6]:
+            try:
+                check = runner([*python, "jarvis.gemini_client", "--check", model[len("gemini:"):]], timeout=300,
+                               **child)
+            except subprocess.TimeoutExpired:
+                out(f"  [{_safe(model)}] key check, try {attempt}: no answer within 5 minutes")
+                check = None
+            for line in ((check.stdout if check else "") or "").strip().splitlines()[:6]:
                 out(f"  [{_safe(model)}] key check, try {attempt}: {_no_ids(line)[:300]}")
-            if check.returncode == 0:
+            if check is not None and check.returncode == 0:
                 break
             if attempt < CHECK_TRIES:
                 pause(10 * attempt)
@@ -178,9 +188,14 @@ def _one(code: Path, folder: Path, model: str, cases: Path, businesses: Path, ca
             out(f"  [{_safe(model)}] did not run: the key check failed {CHECK_TRIES} times, so no case was sent"
                 " and nothing was spent on it.")
             return
-    done = runner([*python, "jarvis.evals", "--model", model, "--cases", str(cases), "--businesses", str(businesses),
-                   "--out", str(folder), "--judge", "--max-cost", f"{cap:g}"],
-                  timeout=6 * HOURS, **child)
+    try:
+        done = runner([*python, "jarvis.evals", "--model", model, "--cases", str(cases), "--businesses", str(businesses),
+                       "--out", str(folder), "--judge", "--max-cost", f"{cap:g}"],
+                      timeout=6 * HOURS, **child)
+    except subprocess.TimeoutExpired:
+        # One model that hangs must not cost the others their run.
+        out(f"  [{_safe(model)}] was stopped after {6 * HOURS // 3600} hours without finishing.")
+        return
     if not _show(folder, model, out):
         # It stopped before any case ran (no key, a refusal to send real data to Google, a bad model id).
         # That message is the program's own words about its set-up, never chat.
@@ -200,7 +215,7 @@ def _read(path: Path) -> dict:
 
 def _no_ids(text: str) -> str:
     """A log line never shows a WhatsApp id or a phone number."""
-    return re.sub(r"\d{5,}[\w@.\-]*", "<id>", text)
+    return re.sub(r"\+?\d[\d \-]{3,}\d[\w@.\-]*", "<id>", text)
 
 
 def _give_way() -> None:

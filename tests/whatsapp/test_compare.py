@@ -274,3 +274,34 @@ def test_a_gemini_key_check_that_fails_is_tried_again_and_then_the_model_is_skip
     evals = [c[c.index("--model") + 1] for c in seen if "jarvis.evals" in c]
     assert evals == ["gemini:gemini-ok"], "a model whose key check keeps failing is not run (and not paid for)"
     assert "key check failed 3 times" in out and "try 2" in out
+
+
+def test_a_model_that_hangs_does_not_cost_the_others_their_run(tmp_path):
+    import subprocess
+    ran = []
+
+    def fake(command, **kw):
+        if "gemini-hangs" in " ".join(command):
+            raise subprocess.TimeoutExpired(command, 1)
+        ran.append(command[command.index("--model") + 1] if "--model" in command else "check")
+        return type("Done", (), {"returncode": 2, "stdout": "", "stderr": ""})()
+
+    out = run(tmp_path, env(JARVIS_COMPARE_MODELS="gemini:gemini-hangs,anthropic"), runner=fake)
+    assert ran == ["anthropic"] and "no answer within 5 minutes" in out and "is finished" in out
+
+
+def test_what_a_killed_run_left_behind_is_cleared_at_the_next_start(tmp_path, monkeypatch):
+    import tempfile
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    stale = tmp_path / (compare.TEMP_PREFIX + "old")
+    stale.mkdir()
+    left = tmp_path / "data" / "compare" / "first" / "cases.json"
+    left.parent.mkdir(parents=True)
+    left.write_text("real cases, opened")
+    (left.parent / "started.json").write_text("{}")
+    out = run(tmp_path, env())
+    assert "already ran" in out and not left.exists() and not stale.exists()
+
+
+def test_phone_numbers_written_with_spaces_are_masked_too():
+    assert compare._no_ids("member +62 812-3456-7890 and 120363000000000001@g.us") == "member <id> and <id>"
