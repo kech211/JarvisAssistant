@@ -30,12 +30,12 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
-from jarvis.whatsapp import bundle, events, ws
+from jarvis.whatsapp import bundle, events, learn, ws
 from jarvis.whatsapp.config import ConfigError, load_config, make_config
 from jarvis.whatsapp.status import read_status
 from jarvis.whatsapp.waha import Waha, WahaError
 
-CODE = "halo lab"
+CODE = learn.CODE
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -94,7 +94,8 @@ def run(args: argparse.Namespace) -> int:
     print(f"Jarvis is starting. Sending is {'OFF (dry run)' if cfg.dry_run else 'ON'}."
           f" Model spending so far ${budget.spent():.2f} of ${limit:.2f}.", flush=True)
     threading.Thread(target=_log_costs_daily, args=(root, args.db), daemon=True, name="cost-log").start()
-    Connection(jarvis, cfg, waha, args.db).run_forever()
+    late = [n.strip() for n in os.environ.get("JARVIS_SETUP_NAMES", "").split(",") if n.strip()]
+    Connection(jarvis, cfg, waha, args.db, learn_names=late).run_forever()
     return 0
 
 
@@ -232,8 +233,12 @@ def discover(args: argparse.Namespace) -> int:
     print(f"\nIn the test group, each person now writes:  {CODE} <name> @Jarvis   (tag Jarvis for real)")
     print(f"Names: {', '.join(names.values())}. Listening for {args.minutes:g} minutes"
           + (f", or until {len(wanted)} people were heard.\n" if wanted else "; Ctrl+C when everyone is done.\n"), flush=True)
-    groups: set[str] = set()
-    members: dict[str, set[str]] = {}
+    # What was heard before a restart is kept: those people need not write again.
+    groups, more_ids, members = learn.load_progress(root, business.key, args.group_name)
+    members = {name: ids for name, ids in members.items() if name in names.values()}
+    jarvis_ids |= more_ids
+    if members:
+        print(f"  already heard: {', '.join(sorted(members))}", flush=True)
     sock = None
     end = time.time() + args.minutes * 60
     try:
@@ -258,8 +263,7 @@ def discover(args: argparse.Namespace) -> int:
             msg = events.parse_message(event, cfg.session, [payload.get("from"), payload.get("to")])
             if msg is None or msg.from_me or not msg.text.lower().strip().startswith(CODE):
                 continue
-            words = msg.text.lower().replace(CODE, "", 1).split()
-            name = names.get(words[0]) if words else None
+            name = learn.claimed_name(msg.text, names)
             if name is None:
                 print(f"  heard the code words, but no known name after them. Names: {', '.join(names.values())}", flush=True)
                 continue
@@ -268,6 +272,7 @@ def discover(args: argparse.Namespace) -> int:
             known = {events.local_part(i) for i in jarvis_ids}
             tagged = set(msg.mentioned) | set(re.findall(r"(?<!\w)@(\d{5,})", msg.text))
             jarvis_ids |= {t if "@" in t else f"{t}@lid" for t in tagged if events.local_part(t) not in known}
+            learn.save_progress(root, business.key, args.group_name, groups, jarvis_ids, members)
             print(f"  got {name}", flush=True)
     except KeyboardInterrupt:
         pass
@@ -282,6 +287,7 @@ def discover(args: argparse.Namespace) -> int:
     (local / "ids.json").write_text(json.dumps({business.key: {
         "groups": {args.group_name: sorted(groups)}, "jarvis": sorted(jarvis_ids),
         "members": {name: sorted(ids) for name, ids in members.items()}}}, indent=1), encoding="utf-8")
+    learn.clear_progress(root)
     print(f"\nWritten: local/whatsapp.json and local/ids.json ({len(members)} people, {len(jarvis_ids)} ids for Jarvis)."
           "\nSending is still OFF. Set \"dry_run\": false in local/whatsapp.json when you want Jarvis to answer.")
     return 0

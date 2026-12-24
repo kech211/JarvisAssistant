@@ -66,7 +66,7 @@ class FakeWaha:
 class Lab:
     """A Jarvis with businesses alpha and beta, wired to a fake WAHA."""
 
-    def __init__(self, root, replies, dry_run=False, groups=(GROUP,), **limits):
+    def __init__(self, root, replies, dry_run=False, groups=(GROUP,), learn_names=(), **limits):
         (root / "local").mkdir(exist_ok=True)
         (root / "local" / "ids.json").write_text(json.dumps({
             "alpha": {"groups": {ALPHA["groups"][0]["name"]: [GROUP]}},
@@ -79,7 +79,7 @@ class Lab:
         self.clock = Clock()
         self.waha = FakeWaha(groups)
         self.conn = Connection(self.jarvis, self.cfg, self.waha, self.db, now=self.clock, sleep=self.clock.sleep,
-                               rng=random.Random(7))
+                               rng=random.Random(7), learn_names=learn_names)
         self.state = self.conn.state
         self.intake = Intake(self.cfg, State(self.db), self.clock)
         self.intake.connected("WORKING")

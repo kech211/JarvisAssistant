@@ -22,8 +22,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from jarvis.context import Registry
 from jarvis.pipeline import Jarvis
-from jarvis.whatsapp import events, ws
+from jarvis.whatsapp import events, learn, ws
 from jarvis.whatsapp.config import Config, ConfigError
 from jarvis.whatsapp.sender import Sender
 from jarvis.whatsapp.state import State
@@ -152,17 +153,15 @@ def listen(cfg: Config, intake: Intake, waha: Any, stop: threading.Event,
 
 class Connection:
     def __init__(self, jarvis: Jarvis, cfg: Config, waha: Any, db_path: Any, now: Callable[[], float] = time.time,
-                 sleep: Callable[[float], None] = time.sleep, rng: Any = None):
-        """`db_path` is the same SQLite file the brain uses (a real file, not ":memory:")."""
+                 sleep: Callable[[float], None] = time.sleep, rng: Any = None, learn_names: Any = ()):
+        """`db_path` is the same SQLite file the brain uses (a real file, not ":memory:").
+        `learn_names`: people who may still be learned from the code words
+        while Jarvis runs, as long as they have no id yet."""
+        self._learn_names = {str(n).strip().lower() for n in learn_names if str(n).strip()}
         self.jarvis, self.cfg, self.waha, self.db_path, self.now = jarvis, cfg, waha, db_path, now
         self.state = state = State(db_path)
         self.rng = rng or random.Random()
-        self._business = {}
-        for group in cfg.listen_groups:
-            found = jarvis.registry.resolve(group, "")
-            if found is None:
-                raise ConfigError("a group in listen_groups belongs to no business. Add its id to local/ids.json.")
-            self._business[group] = found.business
+        self._map_groups()
         self.sender = Sender(cfg, state, waha, self._attention, sleep, self.rng, self.now)
         self._signal_written = float("-inf")
         started = self.now()
@@ -177,6 +176,33 @@ class Connection:
         deaf = notes.get("deaf_since")
         state.set_status(dry_run=cfg.dry_run, started_at=started, heartbeat_at=started, listener="starting",
                          deaf_since=deaf if deaf is not None else beat)
+
+    def _map_groups(self) -> None:
+        self._business = {}
+        for group in self.cfg.listen_groups:
+            found = self.jarvis.registry.resolve(group, "")
+            if found is None:
+                raise ConfigError("a group in listen_groups belongs to no business. Add its id to local/ids.json.")
+            self._business[group] = found.business
+
+    def _learn_late(self, business: Any, msg: events.WaMessage) -> bool:
+        """Someone who was away when the ids were learned writes the code
+        words now. True when the message was the code words of a person who
+        got their id by it (the message is then not a chat message to decide)."""
+        if not self._learn_names or msg.from_me or msg.sender_id in business.jarvis_ids:
+            return False
+        open_names = {m.name.lower(): m.name for m in business.members if not m.ids and m.name.lower() in self._learn_names}
+        name = learn.claimed_name(msg.text, open_names)
+        if name is None or business.member_by_sender(msg.sender_id) is not None:
+            return False  # no such open name, or the sender is somebody already: a taken name is never taken over
+        root = self.jarvis.root
+        if not learn.add_member_id(root, business.key, name, msg.sender_id):
+            return False
+        # Read the people again, so the brain knows this sender from the next message on.
+        self.jarvis.registry = Registry.load(root, business.folder.parent)
+        self._map_groups()
+        log.info("learned %s from the code words (late); nobody else changed", name)
+        return True
 
     def tick(self) -> None:
         """One round of work. Safe to call as often as you like."""
@@ -241,6 +267,10 @@ class Connection:
         for row in rows:
             msg: events.WaMessage = row["message"]
             try:
+                if self._learn_late(business, msg):
+                    self.state.finish_inbox(row["id"], "done")
+                    business = self._business[msg.group_id]
+                    continue
                 if own(msg):
                     # Jarvis's own message, echoed by WAHA. Stored so that a quoted
                     # reply to it counts as speaking to Jarvis; never decided.
