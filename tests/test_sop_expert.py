@@ -22,7 +22,7 @@ def test_a_question_to_jarvis_reaches_the_sop_expert_with_every_document(root):
     assert router["schema"]["properties"]["route"]["enum"] == ["assistant", "sop_expert", "researcher"]
     for name in ("- assistant: ", "- sop_expert: ", "- researcher: "):
         assert name in router["system"]
-    system = expert["system"]
+    system = expert["system"] + expert["user"]  # people in the system part, the rest leads the user part
     names = ["01-people.md", "02-products-and-words.md", "03-how-work-runs.md", "04-rules.md", "05-facts-that-change.md"]
     places = [system.index(f'<document name="{n}">') for n in names]
     assert places == sorted(places)  # all five, in name order
@@ -68,7 +68,7 @@ def test_documents_over_the_cap_are_left_out_whole_and_noted_once(root, tmp_path
     from tests.conftest import make
     j, client = make(root, [TO_SOP, sop_reply()], businesses_dir=tmp_path / "biz", settings=settings)
     j.handle(ask("@Jarvis aturan retur?"))
-    system = client.calls[1]["system"]
+    system = client.calls[1]["system"] + client.calls[1]["user"]
     assert '<document name="02-products-and-words.md">' in system
     # The third does not fit, so it and everything after it stay out (in order until the cap, never half a document).
     assert system.count("<document name=") == 2
