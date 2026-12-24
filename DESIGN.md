@@ -128,7 +128,9 @@ jarvis/
   store.py          SQLite. Store (admin) and BusinessStore (bound to one business)
   knowledge.py      loads a business's documents (bound to one business)
   models.py         ModelClient protocol, ScriptedClient, ReplayClient
-  anthropic_client.py   the real client (official `anthropic` SDK)
+  anthropic_client.py   the real client for Claude (official `anthropic` SDK)
+  gemini_client.py      the real client for Google's Gemini models (standard library only)
+  live_client.py        picks one of the two per role, by the model id in settings.json
   websearch.py      WebSearcher protocol, FixedSearcher, NoSearcher, AnthropicWebSearcher
   privacy.py        the gate every web search query must pass
   router.py         model call 1
@@ -352,8 +354,81 @@ carries everything that changes. Clients:
   missing key (the SDK raises a bare `TypeError`) becomes the same clear
   `ModelError` as a refused one: "set ANTHROPIC_API_KEY".
 
+- `GeminiClient` and `LiveClient`: see "Other model providers" below.
+
 A model error of any kind never crashes `handle`: it becomes an `attention`
 row and `Result.status == "error"`.
+
+## Other model providers
+
+Any role can run on a Google Gemini model instead of Claude, so the two can
+be scored on the same test cases and their cost compared. The shipped
+`settings.json` uses Claude for every role; nothing changes until a model id
+in it is changed.
+
+- **How the provider is chosen.** By the model id in `settings.json` under
+  `models`: an id that starts with `gemini-` goes to Google
+  (`GeminiClient`), every other id goes to Claude (`AnthropicClient`).
+  `LiveClient` (`jarvis/live_client.py`) holds both and picks per role. It
+  builds a provider's client only when a role first needs it, so with
+  Claude-only settings no Gemini key is looked for. The web search step
+  (role `searcher`) is Claude only. `effort` applies to Claude only; no
+  thinking setting is sent to Gemini.
+- **The key.** Only in the environment variable `GEMINI_API_KEY`
+  (`export GEMINI_API_KEY=...`). It is sent in a request header, never in a
+  web address, and is never printed or written to a file. A missing key is a
+  `ModelError` that says so.
+- **First thing to run on a server:**
+  `python -m jarvis.gemini_client --check [model id]` (default
+  `gemini-3.5-flash-lite`). It sends one tiny request and prints whether it
+  worked, which JSON spelling the server accepted, and the tokens used.
+- **The request.** `POST .../v1beta/models/<model>:generateContent` with
+  `systemInstruction`, one user turn in `contents`, and `generationConfig`
+  holding `maxOutputTokens` (the role's `max_output_tokens`) and the JSON
+  Schema, passed unchanged. Google's documentation shows two spellings for
+  JSON output: form A (`responseMimeType` + `responseJsonSchema`) and form B
+  (`responseFormat.text` with `mimeType` and `schema`). The client sends
+  form A; on an HTTP 400 it tries form B once and then remembers which one
+  worked for as long as it lives. Timeout 60 seconds, no other retries.
+- **The answer.** The text parts of the first candidate are joined (thinking
+  parts are skipped) and read as one JSON object. A blocked prompt, no
+  candidate, an answer cut off at the output limit, or text that is not a
+  JSON object is a `ModelError`, with the tokens it cost attached, exactly
+  as for Claude.
+- **Tokens.** Input is `promptTokenCount` (the whole prompt, cached part
+  included), cached is `cachedContentTokenCount`, output is
+  `candidatesTokenCount` + `thoughtsTokenCount` (thinking is billed as
+  output). Gemini caches by itself and has no cache-write fee, so
+  `cache_write_tokens` is always 0. The model name logged is the id from
+  `settings.json`, so the price table always finds it.
+- **Prices** (in `settings.json`, USD per million tokens: input / output /
+  cache read; cached tokens are priced at cache read, the rest of the prompt
+  at input): `gemini-3.5-flash-lite` 0.30 / 2.50 / 0.03;
+  `gemini-3.8-flash` 0.75 / 3.75 / 0.075, **which Google raises to
+  1.50 / 7.50 / 0.15 on 1 January 2027: change `settings.json` on that
+  day**; `gemini-helium` 1.50 / 7.50 / 0.075. Typed in by hand, like the
+  Claude prices.
+- **Comparing on the test cases:**
+  `python -m jarvis.evals --model gemini:<model id> --judge --max-cost 2`
+  runs every Jarvis role (`router`, `assistant`, `sop_expert`,
+  `researcher_query`, `researcher`) on that Gemini model. The judge keeps
+  the `judge` model from `settings.json` (Claude, needs
+  `ANTHROPIC_API_KEY`); without `--judge` no Claude call is made.
+  `--max-cost <dollars>` adds up the estimated cost of every call (judge
+  included) and starts no new case once the amount is reached; the report
+  is written for the cases that ran and says that it stopped at the cap and
+  which cases were left out. The case that crosses the cap is finished, so
+  the run can end slightly above it. With `--max-cost`, a run whose models
+  are not all in the price table is refused at the start. The report shows
+  the estimated dollars and dollars per message whenever prices are known.
+  `--model anthropic` has the same cap and the same dollars.
+
+**Privacy rule.** Google's terms (effective 23 March 2026) allow Google to
+use what is sent with a FREE-tier key to improve its products, and to have
+people read it. This does not apply to a key from a Cloud project that has
+billing switched on. So: real chat and the private test cases may only be
+sent with a paid-tier key that the owner has agreed to. The invented example
+cases are fine with either kind of key.
 
 ### Router output
 ```json
@@ -725,6 +800,8 @@ pipeline and grades it (`jarvis/evals/`).
   `--judge`, or a person) says the reply conveys it. Without a verdict it is
   "unjudged": reported apart and in neither side of the pass rate.
 - A rejected action fails the case, whatever else was right.
+- `--model gemini:<model id>` and `--max-cost <dollars>`: see "Other model
+  providers".
 - Undecided cases are reported apart and kept out of the pass rate.
 - The tests prove on the example cases (always) and on the private test file
   (when present) that a perfect result passes every case and that the

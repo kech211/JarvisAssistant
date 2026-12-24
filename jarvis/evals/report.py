@@ -60,6 +60,8 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
     calls = sum(r["model_calls"] for r in sent)
     tokens_in = sum(r["input_tokens"] for r in sent)
     tokens_out = sum(r["output_tokens"] for r in sent)
+    priced = [r["usd"] for r in sent if r.get("usd") is not None]
+    usd = sum(priced) if priced else None  # None: no call of this run had a price (or none was paid for)
     judged = [j for r in ran for j in r["needs_judge"]]
 
     def count(state: str) -> int:
@@ -96,6 +98,10 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
             "calls_per_message": round(calls / len(sent), 2) if sent else 0,
             "input_tokens_per_message": round(tokens_in / len(sent)) if sent else 0,
             "output_tokens_per_message": round(tokens_out / len(sent)) if sent else 0,
+            # Estimated from the prices in settings.json; judge calls are in the dollars, not in the tokens above.
+            "usd": usd,
+            "usd_per_message": usd / len(sent) if usd is not None else None,
+            "unpriced_models": sorted({m for r in sent for m in r.get("unpriced_models") or []}),
         },
         # Passed the fixed checks, but the real test of the reply is its
         # meaning and nobody judged that yet. Not passes.
@@ -123,6 +129,9 @@ def summary_text(summary: dict[str, Any], info: dict[str, Any] | None = None) ->
     s = summary
     c = s["counts"]
     lines = []
+    if info.get("stopped_at_cap"):
+        lines += [f"Stopped at the cost cap of ${info['max_cost']:.2f}: {len(info['stopped_at_cap'])} cases were "
+                  f"NOT run ({_ids(info['stopped_at_cap'])}). The numbers below are for the cases that ran.", ""]
     full, fixed = s["decided"], s["decided_fixed_checks_only"]
     lines.append("Decided cases checked in full: "
                  + (f"{full['passed']} of {full['ran']} passed ({full['percent']:.0f}%)" if full["ran"] else "none"))
@@ -172,6 +181,12 @@ def summary_text(summary: dict[str, Any], info: dict[str, Any] | None = None) ->
                  f"({m['calls_per_message']} per message); "
                  f"{m['input_tokens']} tokens in, {m['output_tokens']} out "
                  f"(about {m['input_tokens_per_message']} in and {m['output_tokens_per_message']} out per message).")
+    if m.get("unpriced_models"):
+        lines.append("Tokens NOT in the cost (no price in settings.json for): " + ", ".join(m["unpriced_models"]))
+    if m.get("usd") is not None:
+        lines.append(f"Estimated cost: ${m['usd']:.4f} for {m['messages']} messages "
+                     f"(${m['usd_per_message']:.4f} per message), judge calls included. "
+                     "An estimate from the prices typed into settings.json.")
     j = s["meaning_checks"]
     if j["total"]:
         lines.append(f"Replies judged by meaning: {j['total']} "

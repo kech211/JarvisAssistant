@@ -108,6 +108,12 @@ export ANTHROPIC_API_KEY=...
 Never put the key in a file in this folder, in `settings.json`, or in a chat.
 The code never reads it from anywhere else and never writes it down.
 
+A role can also run on a Google Gemini model: give it a model id starting
+with `gemini-` in `settings.json` and set `GEMINI_API_KEY` the same way.
+Check it first with `python -m jarvis.gemini_client --check`. Read "Other
+model providers" in `DESIGN.md` before sending real chat: only a paid-tier
+Google key may be used for it.
+
 Which model each role uses, and the cost caps, are in `settings.json`. The
 caps also limit how much the model is shown: a very long message is shown
 cut (marked `…[dipotong]`), long item and note lists are shortened, and when
@@ -242,7 +248,12 @@ works. Everything under `data/` stays on this machine (it is not put in git).
 python -m jarvis.evals --model scripted-quiet
 python -m jarvis.evals --cases evals/cases/example-cases.json --businesses businesses --model scripted-quiet
 python -m jarvis.evals --model anthropic --judge
+python -m jarvis.evals --model gemini:gemini-3.5-flash-lite --judge --max-cost 2
 ```
+
+The last line scores a Gemini model on the same cases and stops once about 2
+dollars are spent; the report shows the estimated cost. See "Other model
+providers" in `DESIGN.md`.
 
 Without `--cases` it runs the private test file when there is one, else the
 invented example cases. `scripted-quiet` is a baseline that always stays

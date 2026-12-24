@@ -4,6 +4,9 @@
     python -m jarvis.evals --cases evals/cases/example-cases.json --businesses businesses
     python -m jarvis.evals --model scripted-quiet          (smoke baseline)
     python -m jarvis.evals --model anthropic --judge
+    python -m jarvis.evals --model gemini:<model id> --judge --max-cost 2
+                           (Jarvis on a Gemini model, the judge stays as in
+                            settings.json; stop once 2 dollars are spent)
 
 One case can end in six ways:
   passed / failed  it ran and everything there is to check was checked
@@ -29,12 +32,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from jarvis import locations
+from jarvis import costs, locations
 from jarvis.context import RegistryError
 from jarvis.evals import adapter, grader, report
+from jarvis.live_client import is_gemini
+from jarvis.settings import Settings, load_settings
 from jarvis.types import MissingReply, ModelClient, ModelReply, Result
 
 HOLDOUT_BELOW = 77  # of 256: about 30% of the cases
+# The roles Jarvis itself plays. `--model gemini:<id>` moves these; the judge stays.
+JARVIS_ROLES = ("router", "assistant", "sop_expert", "researcher_query", "researcher")
 
 # Result.status values that mean "Jarvis looked at the message and decided".
 GRADEABLE_STATUSES = ("quiet", "handled")
@@ -96,7 +103,65 @@ class WatchingClient:
         return reply
 
 
-def build_client(spec: str) -> tuple[ModelClient, Path | None]:
+class SpendMeter:
+    """Wraps the client for a whole run and adds up what its calls cost
+    (judge calls too), from the tokens each reply reports and the prices in
+    settings.json. With `max_cost` it also says when the run must stop."""
+
+    def __init__(self, inner: ModelClient, settings: Settings, max_cost: float | None = None):
+        self.inner, self._settings, self.max_cost = inner, settings, max_cost
+        self.usd = 0.0  # priced spend so far
+        self.priced_calls = 0
+        self.unpriced: set[str] = set()  # models that used tokens and have no price
+        self.not_run: list[str] = []  # ids of the cases left out because the cap was reached
+
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
+        try:
+            reply = self.inner.complete(role=role, system=system, user=user, schema=schema)
+        except Exception as err:
+            self._add(role, getattr(err, "usage", None))  # an unusable answer was still paid for
+            raise
+        self._add(role, reply)
+        return reply
+
+    def _add(self, role: str, used: Any) -> None:
+        if not isinstance(used, ModelReply) or not (used.input_tokens or used.output_tokens):
+            return  # nothing was used (a scripted or stored reply)
+        usd = costs.cost_of({"model": used.model, "role": role, "ok": 1, "input_tokens": used.input_tokens,
+                             "output_tokens": used.output_tokens, "cached_tokens": used.cached_tokens,
+                             "cache_write_tokens": used.cache_write_tokens}, self._settings)
+        if usd is None:
+            self.unpriced.add(used.model or "(no model name)")
+        else:
+            self.usd += usd
+            self.priced_calls += 1
+
+    def cap_reached(self) -> bool:
+        return self.max_cost is not None and self.usd >= self.max_cost
+
+
+def settings_for(spec: str) -> Settings:
+    """settings.json as the run uses it. `gemini:<model id>` puts every
+    Jarvis role on that model; the judge and everything else stay."""
+    settings = load_settings(adapter.REPO_ROOT)
+    if spec.startswith("gemini:"):
+        model = spec[len("gemini:"):]
+        if not is_gemini(model):
+            raise ValueError(f"'{model}' is not a Gemini model id: it must start with gemini- "
+                             "(for example --model gemini:gemini-3.5-flash-lite)")
+        settings.models.update(dict.fromkeys(JARVIS_ROLES, model))
+    return settings
+
+
+def paid_models(spec: str, settings: Settings, judge: bool) -> set[str]:
+    """The models a run pays for (none for a replay or scripted run)."""
+    if spec != "anthropic" and not spec.startswith("gemini:"):
+        return set()
+    roles = (*JARVIS_ROLES, "judge") if judge else JARVIS_ROLES
+    return {settings.models[role] for role in roles if settings.models.get(role)}
+
+
+def build_client(spec: str, settings: Settings | None = None) -> tuple[ModelClient, Path | None]:
     """`--model` value -> (client, replay folder or None)."""
     if spec == "scripted-quiet":
         return ScriptedQuietClient(), None
@@ -106,14 +171,12 @@ def build_client(spec: str) -> tuple[ModelClient, Path | None]:
         from jarvis.models import ReplayClient  # late: only when asked for
 
         return ReplayClient(folder), folder
-    if spec == "anthropic":
-        from jarvis.anthropic_client import AnthropicClient  # late: only when asked for
+    if spec == "anthropic" or spec.startswith("gemini:"):
+        from jarvis.live_client import LiveClient  # late: only when asked for
 
-        from jarvis.settings import load_settings
-
-        # Model names per role come from settings.json; the key from the environment.
-        return AnthropicClient(load_settings(adapter.REPO_ROOT)), None
-    raise ValueError(f"unknown --model '{spec}'. Use replay:<folder>, anthropic or scripted-quiet.")
+        # Model names per role come from the settings; each provider's key from the environment.
+        return LiveClient(settings or settings_for(spec)), None
+    raise ValueError(f"unknown --model '{spec}'. Use replay:<folder>, anthropic, gemini:<model id> or scripted-quiet.")
 
 
 def waiting_prompts(folder: Path) -> list[str]:
@@ -203,6 +266,8 @@ def _base_record(case: dict[str, Any]) -> dict[str, Any]:
         "model_calls": 0,
         "input_tokens": 0,
         "output_tokens": 0,
+        "usd": None,  # what the case cost (judge included), when a priced model was called
+        "unpriced_models": [],  # models that used tokens for this case and have no price
         "error": None,
         "matches": None,  # undecided cases: recommended / alternative / neither
     }
@@ -328,15 +393,22 @@ def run_cases(
     judge: bool = False,
     make_jarvis: Callable[[ModelClient], Any] | None = None,
     progress: Callable[[str], None] | None = None,
+    spend: SpendMeter | None = None,
 ) -> list[dict[str, Any]]:
     """Run every selected case. With `handlers` given, a case meant for a
     handler that is not in the list comes back as not_built ("none" stands
-    for the cases where nobody should answer)."""
+    for the cases where nobody should answer). With `spend` (the meter that
+    wraps `model`) each record gets its dollars, and once the meter's cap is
+    reached no new case is started: the rest are listed in `spend.not_run`."""
     allowed = set(handlers) if handlers is not None else None
     records = []
     for case in cases:
         if only and case["id"] not in only:
             continue
+        if spend and spend.cap_reached():
+            spend.not_run.append(case["id"])
+            continue
+        before = (spend.usd, spend.priced_calls, set(spend.unpriced)) if spend else None
         if allowed is not None and _handler_label((case.get("expected") or {}).get("handler")) not in allowed:
             record = _base_record(case)
             record["state"] = "not_built"
@@ -347,10 +419,25 @@ def run_cases(
                 record = _base_record(case)
                 record["state"] = "error"
                 record["error"] = f"{type(exc).__name__}: {exc}"
+        if spend and before:
+            if spend.priced_calls > before[1]:
+                record["usd"] = spend.usd - before[0]
+            record["unpriced_models"] = sorted(spend.unpriced - before[2])
         records.append(record)
         if progress:
             progress(f"{record['id']:<5} {record['state']}")
     return records
+
+
+def check_cap(max_cost: float, models: set[str], settings: Settings) -> None:
+    """A cost cap only works when every model of the run has a price."""
+    if max_cost <= 0:
+        raise ValueError("--max-cost must be more than 0 (dollars)")
+    unpriced = sorted(m for m in models if costs.price_for(m, settings.prices) is None)
+    if unpriced:
+        raise ValueError(f"--max-cost needs a price for every model of the run, and settings.json has none for: "
+                         f"{', '.join(unpriced)}. Add it under \"prices\" (USD per million tokens), "
+                         "or run without --max-cost.")
 
 
 def new_run_folder(parent: Path, now: datetime) -> Path:
@@ -372,7 +459,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--businesses", default="",
                         help="folder with the business folders (default: see jarvis/locations.py)")
     parser.add_argument("--model", default="scripted-quiet",
-                        help="replay:<folder> | anthropic | scripted-quiet (always quiet; a smoke baseline)")
+                        help="replay:<folder> | anthropic | gemini:<model id> | scripted-quiet "
+                             "(always quiet; a smoke baseline)")
     parser.add_argument("--only", default="", help="run only these case ids, comma separated")
     parser.add_argument("--handlers", default="",
                         help="run only cases meant for these handlers; 'none' = cases where nobody should answer "
@@ -380,6 +468,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default="", help="folder for report.md and results.json")
     parser.add_argument("--judge", action="store_true",
                         help="let the model judge the 'should convey' parts (otherwise: needs a human look)")
+    parser.add_argument("--max-cost", type=float, default=None, metavar="DOLLARS",
+                        help="start no new case once the run has spent this much (estimated from settings.json prices)")
     args = parser.parse_args(argv)
 
     if not Path(args.cases).exists():
@@ -408,15 +498,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"These ids are not in the test file: {', '.join(unknown)}", file=sys.stderr)
     handlers = [x.strip() for x in args.handlers.split(",") if x.strip()] or [*enabled, "none"]
     try:
-        model, replay_folder = build_client(args.model)
+        settings = settings_for(args.model)
+        if args.max_cost is not None:
+            check_cap(args.max_cost, paid_models(args.model, settings, args.judge), settings)
+        model, replay_folder = build_client(args.model, settings)
     except (ValueError, ImportError) as exc:
         print(f"Could not set up the model: {exc}", file=sys.stderr)
         return 2
+    spend = SpendMeter(model, settings, args.max_cost)
     out = Path(args.out) if args.out else new_run_folder(Path("evals/runs"), datetime.now())
 
-    records = run_cases(cases, model, handlers=handlers, only=only, judge=args.judge,
+    records = run_cases(cases, spend, handlers=handlers, only=only, judge=args.judge,
                         make_jarvis=adapter.make_jarvis_from(args.businesses or None),
-                        progress=lambda line: print(line, flush=True))
+                        progress=lambda line: print(line, flush=True), spend=spend)
     info = {
         "cases_file": str(args.cases),
         "model": args.model,
@@ -426,6 +520,9 @@ def main(argv: list[str] | None = None) -> int:
         "ran_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "waiting_prompts": len(waiting_prompts(replay_folder)) if replay_folder else None,
         "replay_folder": str(replay_folder) if replay_folder else None,
+        "max_cost": args.max_cost,
+        # Set when the run ended early: the ids of the cases that were not started.
+        "stopped_at_cap": list(spend.not_run) or None,
     }
     summary = report.write_report(records, out, info)
     print()

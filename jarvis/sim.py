@@ -52,9 +52,9 @@ def build(root: Path | str, db_path: Path | str, model: str, businesses_dir: Pat
     elif model.startswith("replay:"):
         client = ReplayClient(model.split(":", 1)[1])
     elif model == "anthropic":
-        from jarvis.anthropic_client import AnthropicClient
+        from jarvis.live_client import LiveClient
         from jarvis.websearch import AnthropicWebSearcher
-        client = AnthropicClient(load_settings(root))
+        client = LiveClient(load_settings(root))  # Claude, or Gemini for roles whose model id says so
         searcher = AnthropicWebSearcher(load_settings(root))
     else:
         raise SystemExit(f"unknown --model {model!r}: use scripted, replay:<folder> or anthropic")
