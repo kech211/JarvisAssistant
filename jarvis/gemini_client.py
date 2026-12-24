@@ -41,9 +41,8 @@ MIN_MAX_TOKENS = 4000
 # thinkingLevel. Left alone, a Gemini 3.x Flash model thinks at "high", which
 # is slow and billed as output. An effort not listed here sends no setting.
 THINKING_LEVELS = {"low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
-# A 400 that says this is about the thinking setting (thinkingConfig,
-# thinkingLevel, "thinking ..."): try once without it.
-THINKING_HINTS = ("thinking",)
+# A 400 that names the thinking setting: try once without it.
+THINKING_HINTS = ("thinkingconfig", "thinkinglevel", "thinking_config", "thinking_level", "thinking level")
 # One call sends at most this many requests: the first, one without the
 # thinking setting, and one with the other JSON spelling.
 MAX_REQUESTS_PER_CALL = 3
@@ -146,7 +145,7 @@ class GeminiClient:
         self._settings = settings
         self._send = transport or send_over_https  # tests pass a fake here
         self.json_form: str | None = None  # "A" or "B", once the server has accepted one
-        self.no_thinking: set[str] = set()  # models that refused the thinking setting and answered without it
+        self.no_thinking: set[tuple[str, str]] = set()  # (model, level) refused, then answered without it
         self.requests = 0  # every HTTP request sent, the fallback ones included
 
     def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
@@ -177,15 +176,15 @@ class GeminiClient:
         """Send the request. An HTTP 400 is followed by another try in two
         cases only, each at most once in a call:
         - it points at the thinking setting and one was sent: the same
-          request without it. When that works, the model is remembered as
-          one that takes no thinking setting.
+          request without it. When that works, this model is remembered
+          as one that does not take this level, and one line says so on stderr.
         - it points at the JSON fields, spelling A was sent and no spelling
           is known to work yet: the same request with spelling B."""
         headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
         form = self.json_form or "A"
-        if model in self.no_thinking:
+        if (model, thinking) in self.no_thinking:
             thinking = None
-        dropped_thinking = False
+        dropped_level = None
         refusals: list[str] = []
         for _ in range(MAX_REQUESTS_PER_CALL):
             config = {"maxOutputTokens": max_tokens, **json_settings(form, schema)}
@@ -204,8 +203,10 @@ class GeminiClient:
                 raise ModelError(f"connection to the Gemini API failed: {err}".replace(key, "***")) from None
             if status == 200:
                 self.json_form = form
-                if dropped_thinking:
-                    self.no_thinking.add(model)
+                if dropped_level:
+                    self.no_thinking.add((model, dropped_level))
+                    print(f"Gemini: {model} refused thinking level '{dropped_level}'; going on without it.",
+                          file=sys.stderr)
                 return answer
             error = answer.get("error") if isinstance(answer, dict) else None
             message = str(error.get("message") if isinstance(error, dict) and error.get("message") else answer)
@@ -216,7 +217,7 @@ class GeminiClient:
                 break
             refusals.append(message)
             if thinking and _mentions(error, THINKING_HINTS):
-                thinking, dropped_thinking = None, True
+                thinking, dropped_level = None, thinking
             elif form == "A" and not self.json_form and _mentions(error, JSON_FIELD_HINTS):
                 form = "B"
             else:

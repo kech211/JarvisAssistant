@@ -416,9 +416,11 @@ in it is changed.
   `generationConfig.thinkingConfig.thinkingLevel`: `low` -> `low`, `medium`
   -> `medium`, `high`, `xhigh` and `max` -> `high`. A role with no `effort`
   (or a value not in that list) sends no `thinkingConfig`. Not every model
-  takes every level: when the HTTP 400 mentions thinking and a level was
-  sent, the client tries once without `thinkingConfig`, and when that works
-  it remembers, for as long as it lives, that this model takes none.
+  takes every level: when the HTTP 400 names the setting (`thinkingConfig`,
+  `thinkingLevel`, `thinking_config`, `thinking_level` or "thinking level")
+  and a level was sent, the client tries once without `thinkingConfig`, and
+  when that works it remembers, for as long as it lives, that this model does
+  not take this level, and says so in one line on stderr.
   **JSON output.** Google's documentation shows two spellings for
   JSON output: form A (`responseMimeType` + `responseJsonSchema`) and form B
   (`responseFormat.text` with `mimeType` and `schema`). The client sends

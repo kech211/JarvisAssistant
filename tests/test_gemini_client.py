@@ -250,7 +250,7 @@ def test_a_400_about_thinking_is_tried_once_without_it_and_remembered_for_the_mo
     assert ask(client).data == {"route": "quiet"}
     assert thinking_sent(transport) == [{"thinkingLevel": "low"}, None]
     assert client.requests == 2 and client.json_form == "A"  # same JSON spelling: this was not about JSON
-    assert client.no_thinking == {"gemini-test-small"}
+    assert client.no_thinking == {("gemini-test-small", "low")}
     ask(client)
     assert client.requests == 3 and thinking_sent(transport)[2] is None
 
@@ -265,8 +265,38 @@ def test_only_the_model_that_refused_thinking_goes_without_it():
     assert thinking_sent(transport) == [{"thinkingLevel": "low"}, None, {"thinkingLevel": "medium"}]
 
 
+def test_a_refused_level_does_not_drop_the_other_levels_of_that_model(capsys):
+    settings = Settings(models={"router": "gemini-test-small", "assistant": "gemini-test-small"},
+                        effort={"router": "low", "assistant": "medium"})
+    transport = FakeTransport(refusal(400, "Thinking level medium is not supported"), answer(), answer(), answer())
+    client = GeminiClient(settings, transport)
+    for role in ("assistant", "router", "assistant"):
+        client.complete(role=role, system="SYS", user="USR", schema=SCHEMA)
+    assert thinking_sent(transport) == [{"thinkingLevel": "medium"}, None, {"thinkingLevel": "low"}, None]
+    assert client.no_thinking == {("gemini-test-small", "medium")}
+    printed = capsys.readouterr()
+    assert printed.out == "" and len(printed.err.splitlines()) == 1  # said once, when it is dropped
+    assert "gemini-test-small" in printed.err and "medium" in printed.err
+    assert "SYS" not in printed.err and "USR" not in printed.err
+
+
+@pytest.mark.parametrize("message", ["THINKINGCONFIG is wrong", "Invalid thinking_config",
+                                     "thinking_level is not supported"])
+def test_every_spelling_of_the_thinking_setting_is_recognised(message):
+    transport = FakeTransport(refusal(400, message), answer())
+    ask(GeminiClient(SETTINGS, transport))
+    assert thinking_sent(transport) == [{"thinkingLevel": "low"}, None]
+
+
+def test_a_400_that_only_says_thinking_keeps_the_setting(capsys):
+    client = GeminiClient(SETTINGS, FakeTransport(refusal(400, "the model was still thinking")))
+    with pytest.raises(ModelError, match="rejected the request"):
+        ask(client)
+    assert client.requests == 1 and client.no_thinking == set() and capsys.readouterr().err == ""
+
+
 def test_a_400_about_thinking_when_none_was_sent_is_not_tried_again():
-    client = GeminiClient(Settings(models={"router": "gemini-test-small"}), FakeTransport(refusal(400, "thinking failed")))
+    client = GeminiClient(Settings(models={"router": "gemini-test-small"}), FakeTransport(refusal(400, "thinkingConfig failed")))
     with pytest.raises(ModelError, match="rejected the request"):
         ask(client)
     assert client.requests == 1
@@ -288,7 +318,7 @@ def test_both_fallbacks_in_one_call_make_three_requests(first, second, sent_seco
     transport = FakeTransport(refusal(400, first), refusal(400, second), answer())
     client = GeminiClient(SETTINGS, transport)
     assert ask(client).data == {"route": "quiet"}
-    assert client.requests == 3 and client.json_form == "B" and client.no_thinking == {"gemini-test-small"}
+    assert client.requests == 3 and client.json_form == "B" and client.no_thinking == {("gemini-test-small", "low")}
     middle = transport.sent[1]["body"]["generationConfig"]
     assert sent_second[0] in middle and middle.get("thinkingConfig") == sent_second[1]
     last = transport.sent[2]["body"]["generationConfig"]
