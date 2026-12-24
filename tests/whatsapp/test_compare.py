@@ -18,7 +18,8 @@ def env(**more):
 
 def run(tmp_path, settings, runner=None, root=REPO):
     lines = []
-    compare.run(root, tmp_path / "data", settings, out=lines.append, **({"runner": runner} if runner else {}))
+    compare.run(root, tmp_path / "data", settings, out=lines.append, pause=lambda seconds: None,
+                **({"runner": runner} if runner else {}))
     return "\n".join(lines)
 
 
@@ -63,6 +64,8 @@ def test_every_model_gets_the_cap_and_the_judge(tmp_path):
 
     def fake(command, **kw):
         seen.append(command)
+        if "jarvis.gemini_client" in command:
+            return type("Done", (), {"returncode": 0, "stdout": "Worked", "stderr": ""})()
         return type("Done", (), {"returncode": 2, "stdout": "", "stderr": "Could not set up the model: no key"})()
 
     out = run(tmp_path, env(JARVIS_COMPARE_MODELS="anthropic, gemini:gemini-3.5-flash", JARVIS_COMPARE_MAX_USD="0.75"),
@@ -193,8 +196,81 @@ def test_the_child_program_gets_the_model_keys_and_none_of_jarvis_other_settings
 
 def test_a_refusal_to_send_private_data_to_google_is_said_plainly(tmp_path):
     def fake(command, **kw):
+        if "jarvis.gemini_client" in command:
+            return type("Done", (), {"returncode": 0, "stdout": "Worked", "stderr": ""})()
         return type("Done", (), {"returncode": 2, "stdout": "", "stderr":
                                  "Refused: this would send private data to Google.\nReal chat ... more lines"})()
 
     out = run(tmp_path, env(JARVIS_COMPARE_MODELS="gemini:gemini-3.8-flash"), runner=fake)
     assert "did not run (exit 2): Refused: this would send private data to Google." in out
+
+
+# --- on a server: the live program's own files must not get in the way ---------
+def server_copy(tmp_path):
+    """The code as it sits on the server: with the ids Jarvis learned for the
+    real business in local/, and the real business folder under local/businesses."""
+    import shutil
+    app = tmp_path / "app"
+    for name in ("jarvis", "prompts", "businesses", "evals/cases"):
+        shutil.copytree(REPO / name, app / name, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy(REPO / "settings.json", app / "settings.json")
+    (app / "local").mkdir()
+    (app / "local" / "ids.json").write_text(json.dumps({"cke": {
+        "groups": {"Taktis": ["120363000000000001@g.us"]}, "jarvis": ["2@lid"], "members": {"Kevin": ["3@lid"]}}}))
+    return app
+
+
+def test_the_ids_the_live_jarvis_learned_do_not_stop_the_comparison(tmp_path):
+    app = server_copy(tmp_path)
+    out = run(tmp_path, env(), root=app)
+    assert "RESULT for 15 cases" in out and "did not run" not in out, out
+    assert (app / "local" / "ids.json").exists() and not list(app.glob("evals/runs/*")), "the live folder is untouched"
+
+
+def test_real_cases_run_against_the_real_business_folder_without_the_learned_ids(tmp_path):
+    pytest.importorskip("cryptography")
+    import shutil
+    app = server_copy(tmp_path)
+    # the "real" business: the example one under another key, where the server keeps real ones
+    real = app / "local" / "businesses" / "cke"
+    shutil.copytree(REPO / "businesses" / "example-toko", real)
+    data = json.loads((real / "business.json").read_text())
+    data.update(key="cke", groups=[{"id": "sim:cke-taktis", "name": "Taktis"}])
+    (real / "business.json").write_text(json.dumps(data))
+    cases = json.loads((REPO / "evals" / "cases" / "example-cases.json").read_text())
+    text = json.dumps(cases).replace("example-toko", "cke")
+    private = tmp_path / "cases.json"
+    private.write_text(text)
+    sealed, key = bundle.seal_file(private)
+    (app / "deploy").mkdir()
+    (app / compare.SEALED_CASES).write_bytes(sealed)
+    out = run(tmp_path, env(JARVIS_COMPARE_REAL_CASES="yes", JARVIS_BUNDLE_KEY=key), root=app)
+    assert "RESULT for 15 cases" in out and "did not run" not in out, out
+
+
+def test_a_set_up_message_about_the_businesses_is_shown_without_ids(tmp_path):
+    def fake(command, **kw):
+        return type("Done", (), {"returncode": 2, "stdout": "", "stderr":
+                                 "Could not load the businesses: group id 120363000000000001@g.us is claimed by both a and b"})()
+
+    out = run(tmp_path, env(JARVIS_COMPARE_MODELS="anthropic"), runner=fake)
+    assert "Could not load the businesses: group id <id> is claimed by both a and b" in out and "120363" not in out
+
+
+def test_a_gemini_key_check_that_fails_is_tried_again_and_then_the_model_is_skipped(tmp_path):
+    seen = []
+
+    def fake(command, **kw):
+        seen.append(command)
+        if "jarvis.gemini_client" in command:
+            slow = "slow" in command[-1] or len([c for c in seen if "jarvis.gemini_client" in c and c[-1] == command[-1]]) < 2
+            return type("Done", (), {"returncode": 1 if slow else 0, "stderr": "",
+                                     "stdout": "Did NOT work: The read operation timed out" if slow else "Worked"})()
+        return type("Done", (), {"returncode": 2, "stdout": "", "stderr": ""})()
+
+    out = run(tmp_path, env(JARVIS_COMPARE_MODELS="gemini:gemini-ok,gemini:gemini-slow"), runner=fake)
+    checks = [c[-1] for c in seen if "jarvis.gemini_client" in c]
+    assert checks == ["gemini-ok"] * 2 + ["gemini-slow"] * 3, "one retry was enough for the first, three tries for the second"
+    evals = [c[c.index("--model") + 1] for c in seen if "jarvis.evals" in c]
+    assert evals == ["gemini:gemini-ok"], "a model whose key check keeps failing is not run (and not paid for)"
+    assert "key check failed 3 times" in out and "try 2" in out

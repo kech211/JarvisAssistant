@@ -27,8 +27,11 @@ import json
 import math
 import os
 import shutil
+import re
 import subprocess
 import sys
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -62,16 +65,21 @@ def _rate(rate: Any) -> str:
 
 # The only set-up messages of the test that are passed on to the log. They
 # are the program's own words about models and files, never chat.
-SETUP_MESSAGES = ("Could not set up the model", "No test file", "The test file ",
+SETUP_MESSAGES = ("Could not set up the model", "No test file", "The test file ", "Could not load the businesses",
                   "Refused: this would send private data to Google", "These ids are not in the test file")
-CHILD_ENV = ("PATH", "HOME", "LANG", "PYTHONPATH", "PYTHONUNBUFFERED", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+# The live program's own files. The test must not see them: the ids Jarvis
+# learned (local/ids.json) belong to the real business and make the test's
+# own business folders fail to load.
+NOT_FOR_THE_TEST = ("local", "data", "private", "deploy", "tests", ".git", "__pycache__", "runs")
+CHECK_TRIES = 3
+CHILD_ENV = ("PATH", "HOME", "LANG", "PYTHONUNBUFFERED", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
              "JARVIS_GEMINI_PAID_KEY", "SSL_CERT_FILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
              "REQUESTS_CA_BUNDLE")
 MAX_CAP_USD = 20.0
 
 
 def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Callable[[str], Any] = print,
-        runner: Callable[..., Any] = subprocess.run) -> None:
+        runner: Callable[..., Any] = subprocess.run, pause: Callable[[float], Any] = time.sleep) -> None:
     """Run the comparison named in `env`, once. Returns when it is done;
     call it from a thread of its own. Trouble is reported, never raised
     (only a stop of the whole program passes through)."""
@@ -82,7 +90,7 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
     root, folder = Path(root), Path(data_dir) / "compare" / _safe(label)
     mark = folder / "started.json"
     label = _safe(label)
-    cases = None
+    cases, workdir = None, None
     try:
         if mark.exists():
             out(f"MODEL COMPARISON '{label}' already ran (started {_safe(_read(mark).get('at', 'earlier'))}): not run"
@@ -122,10 +130,14 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
             cases = folder / "cases.json"
             with os.fdopen(os.open(cases, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
                 handle.write(data)  # readable by this program only, and removed when the run ends
-        else:
-            cases_file, businesses = root / EXAMPLE_CASES, root / "businesses"
+        # The test runs in a clean copy of the code, without the live program's local/ and data/.
+        workdir = Path(tempfile.mkdtemp(prefix="jarvis-compare-"))
+        code = workdir / "app"
+        shutil.copytree(root, code, ignore=lambda folder, names: [n for n in names if n in NOT_FOR_THE_TEST])
         if real:
             cases_file = cases
+        else:
+            cases_file, businesses = code / EXAMPLE_CASES, code / "businesses"
         # The mark comes BEFORE the first paid call: whatever happens next, a restart never pays twice.
         folder.mkdir(parents=True, exist_ok=True)
         mark.write_text(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "models": models}))
@@ -133,27 +145,39 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
             + ("REAL cases and the real business folders" if real else "the invented example cases")
             + f"; cap ${cap:.2f} for each model. Jarvis keeps running meanwhile.")
         for model in models:
-            _one(root, folder / _safe(model), model, cases_file, businesses, cap, out, runner)
+            _one(code, folder / _safe(model), model, cases_file, businesses, cap, out, runner, pause)
         out(f"MODEL COMPARISON '{label}' is finished.")
     except Exception as err:  # the comparison must never stop Jarvis
         out(f"MODEL COMPARISON '{label}' did not finish ({type(err).__name__}).")
     finally:
         if cases is not None:
             cases.unlink(missing_ok=True)
+        if workdir is not None:
+            shutil.rmtree(workdir, ignore_errors=True)
 
 
-def _one(root: Path, folder: Path, model: str, cases: Path, businesses: Path, cap: float,
-         out: Callable[[str], Any], runner: Callable[..., Any]) -> None:
+def _one(code: Path, folder: Path, model: str, cases: Path, businesses: Path, cap: float,
+         out: Callable[[str], Any], runner: Callable[..., Any], pause: Callable[[float], Any] = time.sleep) -> None:
     shutil.rmtree(folder, ignore_errors=True)
     python = [sys.executable, "-m"]
     # The child gets the model keys and nothing else of Jarvis's settings, and gives way to Jarvis on the CPU.
-    child = {"env": {k: v for k, v in os.environ.items() if k in CHILD_ENV}, "cwd": str(root),
+    child = {"env": {k: v for k, v in os.environ.items() if k in CHILD_ENV}, "cwd": str(code),
              "capture_output": True, "text": True, "preexec_fn": _give_way}
     if model.startswith("gemini:"):
-        # One tiny request first: a wrong key shows as one clear line instead of a row of broken cases.
-        check = runner([*python, "jarvis.gemini_client", "--check", model[len("gemini:"):]], timeout=300, **child)
-        for line in (check.stdout or "").strip().splitlines()[:6]:
-            out(f"  [{model}] key check: {line}")
+        # One tiny request first: a wrong key or model shows as one clear line instead of a row of
+        # broken cases. A first request can be slow, so it is tried again before giving up.
+        for attempt in range(1, CHECK_TRIES + 1):
+            check = runner([*python, "jarvis.gemini_client", "--check", model[len("gemini:"):]], timeout=300, **child)
+            for line in (check.stdout or "").strip().splitlines()[:6]:
+                out(f"  [{_safe(model)}] key check, try {attempt}: {_no_ids(line)[:300]}")
+            if check.returncode == 0:
+                break
+            if attempt < CHECK_TRIES:
+                pause(10 * attempt)
+        else:
+            out(f"  [{_safe(model)}] did not run: the key check failed {CHECK_TRIES} times, so no case was sent"
+                " and nothing was spent on it.")
+            return
     done = runner([*python, "jarvis.evals", "--model", model, "--cases", str(cases), "--businesses", str(businesses),
                    "--out", str(folder), "--judge", "--max-cost", f"{cap:g}"],
                   timeout=6 * HOURS, **child)
@@ -161,7 +185,7 @@ def _one(root: Path, folder: Path, model: str, cases: Path, businesses: Path, ca
         # It stopped before any case ran (no key, a refusal to send real data to Google, a bad model id).
         # That message is the program's own words about its set-up, never chat.
         lines = (done.stderr or "").strip().splitlines()
-        own = [line.strip()[:300] for line in lines if line.strip().startswith(SETUP_MESSAGES)]
+        own = [_no_ids(line.strip())[:300] for line in lines if line.strip().startswith(SETUP_MESSAGES)]
         out(f"  [{_safe(model)}] did not run (exit {_safe(done.returncode)}): "
             + (" ".join(own[:2]) if own else f"{len(lines)} lines of error output, kept out of the log"))
 
@@ -172,6 +196,11 @@ def _read(path: Path) -> dict:
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _no_ids(text: str) -> str:
+    """A log line never shows a WhatsApp id or a phone number."""
+    return re.sub(r"\d{5,}[\w@.\-]*", "<id>", text)
 
 
 def _give_way() -> None:
