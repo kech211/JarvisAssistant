@@ -24,6 +24,8 @@ Jarvis's own spending cap: the cap here is its only limit.
 from __future__ import annotations
 
 import json
+import math
+import os
 import shutil
 import subprocess
 import sys
@@ -39,8 +41,33 @@ EXAMPLE_CASES = "evals/cases/example-cases.json"
 HOURS = 3600
 
 
-def _safe(name: str) -> str:
-    return "".join(ch if ch.isalnum() or ch in "-._" else "_" for ch in name)[:60] or "x"
+def _safe(name: Any) -> str:
+    """A label, model name or case id as it may appear in a path or the log:
+    letters, digits and - _ . only, short, and never a name made of dots."""
+    safe = "".join(ch if ch.isalnum() or ch in "-._" else "_" for ch in str(name))[:60]
+    return safe if safe.strip(".") else "x"
+
+
+def _num(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _rate(rate: Any) -> str:
+    rate = rate if isinstance(rate, dict) else {}
+    return f"{_num(rate.get('passed')):g} of {_num(rate.get('ran')):g} passed ({_num(rate.get('percent')):.0f}%)"
+
+
+# The only set-up messages of the test that are passed on to the log. They
+# are the program's own words about models and files, never chat.
+SETUP_MESSAGES = ("Could not set up the model", "No test file", "Real chat and private documents",
+                  "The test file names no business", "The test file is written for the business")
+CHILD_ENV = ("PATH", "HOME", "LANG", "PYTHONPATH", "PYTHONUNBUFFERED", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+             "JARVIS_GEMINI_PAID_KEY", "SSL_CERT_FILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
+             "REQUESTS_CA_BUNDLE")
+MAX_CAP_USD = 20.0
 
 
 def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Callable[[str], Any] = print,
@@ -54,18 +81,26 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
         return
     root, folder = Path(root), Path(data_dir) / "compare" / _safe(label)
     mark = folder / "started.json"
-    if mark.exists():
-        out(f"MODEL COMPARISON '{label}' already ran (started {_read(mark).get('at', 'earlier')}): not run again,"
-            " nothing spent. Set a new JARVIS_COMPARE_RUN to run another one. Its result:")
-        shown = [_show(folder / _safe(model), model, out) for model in models]
-        if not any(shown):
-            out("  no result is on record (the run was cut off or did not get that far).")
-        return
+    label = _safe(label)
+    cases = None
     try:
+        if mark.exists():
+            out(f"MODEL COMPARISON '{label}' already ran (started {_safe(_read(mark).get('at', 'earlier'))}): not run"
+                " again, nothing spent. Set a new JARVIS_COMPARE_RUN to run another one. Its result:")
+            shown = [_show(folder / _safe(model), model, out) for model in models]
+            if not any(shown):
+                out("  no result is on record (the run was cut off or did not get that far).")
+            return
+        if len({_safe(m) for m in models}) != len(models):
+            out("MODEL COMPARISON not started: JARVIS_COMPARE_MODELS names the same model twice.")
+            return
         try:
             cap = float(env.get("JARVIS_COMPARE_MAX_USD") or 1)
         except ValueError:
-            out("MODEL COMPARISON not started: JARVIS_COMPARE_MAX_USD must be a number.")
+            cap = math.nan
+        if not (math.isfinite(cap) and 0 < cap <= MAX_CAP_USD):
+            out(f"MODEL COMPARISON not started: JARVIS_COMPARE_MAX_USD must be a number above 0 and at most"
+                f" {MAX_CAP_USD:g}.")
             return
         real = env.get("JARVIS_COMPARE_REAL_CASES", "").strip().lower() == "yes"
         if real:
@@ -79,12 +114,18 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
             except ConfigError:
                 out("MODEL COMPARISON not started: the sealed cases file could not be opened with JARVIS_BUNDLE_KEY.")
                 return
+            businesses = root / "local" / "businesses"
+            if not businesses.is_dir():
+                out("MODEL COMPARISON not started: the real business folders are not on this server yet.")
+                return
             folder.mkdir(parents=True, exist_ok=True)
             cases = folder / "cases.json"
-            cases.write_bytes(data)
-            businesses = root / "local" / "businesses"
+            with os.fdopen(os.open(cases, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
+                handle.write(data)  # readable by this program only, and removed when the run ends
         else:
-            cases, businesses = root / EXAMPLE_CASES, root / "businesses"
+            cases_file, businesses = root / EXAMPLE_CASES, root / "businesses"
+        if real:
+            cases_file = cases
         # The mark comes BEFORE the first paid call: whatever happens next, a restart never pays twice.
         folder.mkdir(parents=True, exist_ok=True)
         mark.write_text(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "models": models}))
@@ -92,30 +133,37 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
             + ("REAL cases and the real business folders" if real else "the invented example cases")
             + f"; cap ${cap:.2f} for each model. Jarvis keeps running meanwhile.")
         for model in models:
-            _one(root, folder / _safe(model), model, cases, businesses, cap, out, runner)
+            _one(root, folder / _safe(model), model, cases_file, businesses, cap, out, runner)
         out(f"MODEL COMPARISON '{label}' is finished.")
     except Exception as err:  # the comparison must never stop Jarvis
         out(f"MODEL COMPARISON '{label}' did not finish ({type(err).__name__}).")
+    finally:
+        if cases is not None:
+            cases.unlink(missing_ok=True)
 
 
 def _one(root: Path, folder: Path, model: str, cases: Path, businesses: Path, cap: float,
          out: Callable[[str], Any], runner: Callable[..., Any]) -> None:
     shutil.rmtree(folder, ignore_errors=True)
     python = [sys.executable, "-m"]
+    # The child gets the model keys and nothing else of Jarvis's settings, and gives way to Jarvis on the CPU.
+    child = {"env": {k: v for k, v in os.environ.items() if k in CHILD_ENV}, "cwd": str(root),
+             "capture_output": True, "text": True, "preexec_fn": _give_way}
     if model.startswith("gemini:"):
         # One tiny request first: a wrong key shows as one clear line instead of a row of broken cases.
-        check = runner([*python, "jarvis.gemini_client", "--check", model[len("gemini:"):]], cwd=str(root),
-                       capture_output=True, text=True, timeout=300)
+        check = runner([*python, "jarvis.gemini_client", "--check", model[len("gemini:"):]], timeout=300, **child)
         for line in (check.stdout or "").strip().splitlines()[:6]:
             out(f"  [{model}] key check: {line}")
     done = runner([*python, "jarvis.evals", "--model", model, "--cases", str(cases), "--businesses", str(businesses),
                    "--out", str(folder), "--judge", "--max-cost", f"{cap:g}"],
-                  cwd=str(root), capture_output=True, text=True, timeout=6 * HOURS)
+                  timeout=6 * HOURS, **child)
     if not _show(folder, model, out):
         # It stopped before any case ran (no key, a refusal to send real data to Google, a bad model id).
         # That message is the program's own words about its set-up, never chat.
-        why = " ".join((done.stderr or "").strip().splitlines()[-3:])[:600]
-        out(f"  [{model}] did not run (exit {done.returncode}): {why}")
+        lines = (done.stderr or "").strip().splitlines()
+        own = [line.strip()[:300] for line in lines if line.strip().startswith(SETUP_MESSAGES)]
+        out(f"  [{_safe(model)}] did not run (exit {_safe(done.returncode)}): "
+            + (" ".join(own[:2]) if own else f"{len(lines)} lines of error output, kept out of the log"))
 
 
 def _read(path: Path) -> dict:
@@ -126,23 +174,50 @@ def _read(path: Path) -> dict:
         return {}
 
 
-def _show(folder: Path, model: str, out: Callable[[str], Any]) -> bool:
-    """Print one model's result from its results.json: numbers and case ids only."""
-    result = _read(folder / "results.json")
-    if not result.get("cases"):
-        return False
-    from jarvis.evals import report
+def _give_way() -> None:
+    os.nice(10)
 
-    out(f"  [{model}] RESULT")
-    for line in report.summary_text(result["summary"], result.get("info")).splitlines():
-        out(f"  [{model}] {line}")
+
+def _ids(values: Any) -> str:
+    return " ".join(_safe(v) for v in values) if isinstance(values, list) and values else "none"
+
+
+def _show(folder: Path, model: str, out: Callable[[str], Any]) -> bool:
+    """Print one model's result from its results.json. Only numbers and
+    case ids are taken from it: titles, replies and every other free text
+    of the (possibly private) cases stay on the server."""
+    result, tag = _read(folder / "results.json"), f"  [{_safe(model)}]"
+    cases, s = result.get("cases"), result.get("summary")
+    if not isinstance(cases, list) or not cases or not isinstance(s, dict):
+        return False
+    get = lambda name: s.get(name) if isinstance(s.get(name), dict) else {}
+    info = result.get("info") if isinstance(result.get("info"), dict) else {}
+    out(f"{tag} RESULT for {len(cases)} cases")
+    if info.get("stopped_at_cap"):
+        out(f"{tag} STOPPED AT THE COST CAP: not run: {_ids(info['stopped_at_cap'])}")
+    out(f"{tag} Decided cases checked in full: {_rate(get('decided'))}")
+    out(f"{tag} Fixed checks only (the weaker number): {_rate(get('decided_fixed_checks_only'))}")
+    for group in ("by_outcome", "by_source", "by_split"):
+        for name, rate in get(group).items():
+            out(f"{tag}   {group[3:]} {_safe(name)}: {_rate(rate)}")
+    handler, counts, meaning, use = get("handler"), get("counts"), get("meaning_checks"), get("model_use")
+    out(f"{tag} Right specialist picked: {_num(handler.get('right')):g} of {_num(handler.get('checked')):g}"
+        f" (wrong: {_ids(handler.get('wrong_ids'))})")
+    out(f"{tag} Counts: " + ", ".join(f"{_safe(k)} {_num(v):g}" for k, v in counts.items()))
+    out(f"{tag} Replies judged by meaning: " + ", ".join(f"{_safe(k)} {_num(v):g}" for k, v in meaning.items())
+        + f"; judged as missing the point: {_ids(s.get('failed_on_meaning_ids'))}")
+    out(f"{tag} Broke while running: {_ids(s.get('error_ids'))}. Undecided cases in the file:"
+        f" {len(s.get('undecided') or [])}")
+    out(f"{tag} Model use: {_num(use.get('calls')):g} calls for {_num(use.get('messages')):g} messages,"
+        f" {_num(use.get('input_tokens')):,.0f} tokens in, {_num(use.get('output_tokens')):,.0f} out")
     by_state: dict[str, list[str]] = {}
-    for case in result["cases"]:
-        by_state.setdefault(str(case.get("state")), []).append(str(case.get("id")))
+    for case in cases:
+        case = case if isinstance(case, dict) else {}
+        by_state.setdefault(_safe(case.get("state")), []).append(_safe(case.get("id")))
     for state, ids in sorted(by_state.items()):
-        out(f"  [{model}] {state}: {' '.join(ids)} ")
-    usd = sum(float(case.get("usd") or 0) for case in result["cases"])
-    unpriced = sorted({m for case in result["cases"] for m in (case.get("unpriced_models") or [])})
-    out(f"  [{model}] Cost of this run: ${usd:.2f} (estimate from the prices in settings.json)"
+        out(f"{tag} {state}: {' '.join(ids)} ")
+    usd = sum(_num(case.get("usd")) for case in cases if isinstance(case, dict))
+    unpriced = sorted({_safe(m) for case in cases if isinstance(case, dict) for m in (case.get("unpriced_models") or [])})
+    out(f"{tag} Cost of this run: ${usd:.2f} (estimate from the prices in settings.json)"
         + (f"; NOT priced: {', '.join(unpriced)}" if unpriced else ""))
     return True

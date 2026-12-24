@@ -36,6 +36,7 @@ from jarvis.whatsapp.status import read_status
 from jarvis.whatsapp.waha import Waha, WahaError
 
 CODE = learn.CODE
+_comparison_started = False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -169,10 +170,6 @@ def serve(args: argparse.Namespace) -> int:
     loop: fix the setting and restart the project."""
     from jarvis.context import RegistryError
     from jarvis.whatsapp.waha import WahaDown, WahaUnknown
-    # A one-off model comparison, when asked for by a setting. Beside Jarvis, never instead of it.
-    from jarvis.whatsapp import compare
-    threading.Thread(target=compare.run, args=(Path(args.root), Path(args.db).parent, dict(os.environ)),
-                     daemon=True, name="model-comparison").start()
     while True:
         try:
             return _serve(args)
@@ -194,6 +191,14 @@ def _serve(args: argparse.Namespace) -> int:
     if done in ("unpacked", "updated"):
         print(f"Private business folders {done}." + (" Ids, tasks and spending are kept." if done == "updated" else ""),
               flush=True)
+    global _comparison_started
+    if not _comparison_started:
+        # A one-off model comparison, when asked for by a setting. Beside Jarvis, never instead of
+        # it; after the business folders are in place, and once per program start.
+        from jarvis.whatsapp import compare
+        _comparison_started = True
+        threading.Thread(target=compare.run, args=(root, Path(args.db).parent, dict(env)),
+                         daemon=True, name="model-comparison").start()
     if target.exists() and not args.businesses:
         args.businesses = str(target)
     session = env.get("WAHA_SESSION") or args.session

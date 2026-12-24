@@ -83,8 +83,12 @@ def test_real_cases_are_off_unless_switched_on_and_come_from_the_sealed_file(tmp
     (root / "local" / "businesses").mkdir(parents=True)
     seen = []
 
+    opened = []
+
     def fake(command, **kw):
         seen.append(command)
+        if "--cases" in command and "compare" in command[command.index("--cases") + 1]:
+            opened.append(json.loads(Path(command[command.index("--cases") + 1]).read_text())[0]["id"])
         return type("Done", (), {"returncode": 2, "stdout": "", "stderr": "stopped here"})()
 
     private = tmp_path / "real-cases.json"
@@ -98,7 +102,8 @@ def test_real_cases_are_off_unless_switched_on_and_come_from_the_sealed_file(tmp
     out = run(tmp_path, env(JARVIS_COMPARE_RUN="real", JARVIS_COMPARE_REAL_CASES="yes", JARVIS_BUNDLE_KEY=key),
               runner=fake, root=root)
     cases = Path(seen[-1][seen[-1].index("--cases") + 1])
-    assert json.loads(cases.read_text())[0]["id"] == "W01" and "REAL cases" in out and "RAHASIA" not in out
+    assert opened == ["W01"] and "REAL cases" in out and "RAHASIA" not in out
+    assert not cases.exists(), "the opened cases are removed when the run ends"
     assert Path(seen[-1][seen[-1].index("--businesses") + 1]) == root / "local" / "businesses"
     assert str(tmp_path / "data") in str(cases), "unpacked into the data folder, not into the code"
 
@@ -117,3 +122,70 @@ def test_the_comparison_never_stops_jarvis(tmp_path):
         raise OSError("cannot start a program")
 
     assert "did not finish (OSError)" in run(tmp_path, env(), runner=broken)
+
+
+def test_titles_and_other_free_text_of_the_cases_never_reach_the_log(tmp_path):
+    def fake(command, **kw):
+        folder = Path(command[command.index("--out") + 1])
+        folder.mkdir(parents=True)
+        case = {"id": "W01 RAHASIA", "title": "RAHASIA nota pelanggan", "state": "passed\nRAHASIA", "usd": 0.01,
+                "reply_text": "RAHASIA", "error": "RAHASIA"}
+        summary = {"decided": {"passed": 1, "ran": 1, "percent": 100.0, "unjudged": 0},
+                   "by_source": {"RAHASIA sumber": {"passed": 1, "ran": 1, "percent": 100}},
+                   "undecided": [{"id": "W02", "title": "RAHASIA judul"}], "handler": {"wrong_ids": ["RAHASIA id"]},
+                   "counts": {"passed": "RAHASIA"}, "error_ids": ["W03"]}
+        (folder / "results.json").write_text(json.dumps({"cases": [case], "summary": summary,
+                                                         "info": {"stopped_at_cap": ["W09"]}}))
+        return type("Done", (), {"returncode": 0, "stdout": "RAHASIA", "stderr": "Traceback\nRAHASIA di sini"})()
+
+    out = run(tmp_path, env(JARVIS_COMPARE_MODELS="anthropic"), runner=fake)
+    assert "nota" not in out and "judul" not in out and "RAHASIA di sini" not in out, "titles, replies, errors"
+    assert "\nRAHASIA" not in out, "an id or state is one safe word, it cannot break out into a line of its own"
+    assert "W01_RAHASIA" in out and "1 of 1 passed (100%)" in out and "W09" in out and "W03" in out
+    assert "Undecided cases in the file: 1" in out and "Cost of this run: $0.01" in out
+
+
+def test_error_output_that_is_not_a_known_set_up_message_stays_out_of_the_log(tmp_path):
+    def fake(command, **kw):
+        return type("Done", (), {"returncode": 1, "stdout": "", "stderr": "Traceback (most recent call last):\n"
+                                 "ValueError: RAHASIA isi chat"})()
+
+    out = run(tmp_path, env(JARVIS_COMPARE_MODELS="anthropic"), runner=fake)
+    assert "RAHASIA" not in out and "2 lines of error output, kept out of the log" in out
+
+
+@pytest.mark.parametrize("cap", ["inf", "nan", "0", "-1", "1000"])
+def test_a_cap_that_is_no_cap_starts_nothing_and_does_not_use_up_the_label(tmp_path, cap):
+    calls = []
+    out = run(tmp_path, env(JARVIS_COMPARE_MAX_USD=cap), runner=lambda *a, **k: calls.append(a))
+    assert calls == [] and "JARVIS_COMPARE_MAX_USD" in out
+    assert "starts" in run(tmp_path, env(JARVIS_COMPARE_MAX_USD="0.5"))
+
+
+def test_odd_labels_and_model_names_cannot_point_outside_the_data_folder(tmp_path):
+    (tmp_path / "keep.txt").write_text("x")
+    seen = []
+
+    def fake(command, **kw):
+        seen.append(command)
+        return type("Done", (), {"returncode": 2, "stdout": "", "stderr": ""})()
+
+    run(tmp_path, env(JARVIS_COMPARE_RUN="..", JARVIS_COMPARE_MODELS="../.."), runner=fake)
+    out_folder = Path(seen[-1][seen[-1].index("--out") + 1]).resolve()
+    assert (tmp_path / "data" / "compare").resolve() in out_folder.parents and (tmp_path / "keep.txt").exists()
+    assert "names the same model twice" in run(tmp_path, env(JARVIS_COMPARE_RUN="b", JARVIS_COMPARE_MODELS="a/b,a b"))
+
+
+def test_the_child_program_gets_the_model_keys_and_none_of_jarvis_other_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("WAHA_API_KEY", "waha-secret")
+    monkeypatch.setenv("JARVIS_BUNDLE_KEY", "bundle-secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "claude-key")
+    seen = []
+
+    def fake(command, **kw):
+        seen.append(kw)
+        return type("Done", (), {"returncode": 2, "stdout": "", "stderr": ""})()
+
+    run(tmp_path, env(JARVIS_COMPARE_MODELS="anthropic"), runner=fake)
+    assert seen[0]["env"].get("ANTHROPIC_API_KEY") == "claude-key"
+    assert "WAHA_API_KEY" not in seen[0]["env"] and "JARVIS_BUNDLE_KEY" not in seen[0]["env"]
