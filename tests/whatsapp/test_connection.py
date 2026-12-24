@@ -422,7 +422,7 @@ def test_an_event_that_cannot_be_kept_leaves_a_note_and_the_line_stays_up(lab, m
 
 def test_each_person_gets_their_own_decision_in_a_shared_burst(lab):
     l = lab([ANSWER, {"route": "quiet", "reason": "ok"}])
-    l.hear("A1", "@Jarvis apa yang belum beres?", sender="sim:ana")
+    l.hear("A1", "@Jarvis pesanan yang kemarin itu gimana kabarnya ya?", sender="sim:ana")
     l.hear("B1", "ok", sender="sim:adi")
     l.run(40)
     assert l.waha.sends() == [("text", GROUP, "kosong nih, Bu", f"false_{GROUP}_A1_sim:ana")], "the answer quotes the asker"
