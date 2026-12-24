@@ -86,15 +86,17 @@ def run(args: argparse.Namespace) -> int:
     except ValueError:
         raise ConfigError("JARVIS_SPEND_LIMIT_USD must be a number") from None
     check_model_key()
-    jarvis = sim.build(root, args.db, "anthropic", args.businesses or locations.businesses_dir(root))
+    waha = Waha(cfg.waha_url, cfg.api_key, cfg.session, cfg.listen_groups)
+    late = [n.strip() for n in os.environ.get("JARVIS_SETUP_NAMES", "").split(",") if n.strip()]
+    businesses = args.businesses or locations.businesses_dir(root)
+    learn.label_unnamed(root, businesses, cfg.listen_groups, waha, late)  # before the people are read below
+    jarvis = sim.build(root, args.db, "anthropic", businesses)
     budget = Budget(State(args.db), limit)
     jarvis.model = BudgetedClient(jarvis.model, budget, jarvis.settings.models)
     jarvis.searcher = BudgetedSearcher(jarvis.searcher, budget)
-    waha = Waha(cfg.waha_url, cfg.api_key, cfg.session, cfg.listen_groups)
     print(f"Jarvis is starting. Sending is {'OFF (dry run)' if cfg.dry_run else 'ON'}."
           f" Model spending so far ${budget.spent():.2f} of ${limit:.2f}.", flush=True)
     threading.Thread(target=_log_costs_daily, args=(root, args.db), daemon=True, name="cost-log").start()
-    late = [n.strip() for n in os.environ.get("JARVIS_SETUP_NAMES", "").split(",") if n.strip()]
     Connection(jarvis, cfg, waha, args.db, learn_names=late).run_forever()
     return 0
 

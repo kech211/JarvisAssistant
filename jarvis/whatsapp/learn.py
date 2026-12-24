@@ -16,6 +16,7 @@ import os
 import shutil
 import time
 from pathlib import Path
+from typing import Any, Iterable
 
 CODE = "halo lab"
 PROGRESS_FILE = "learning.json"
@@ -76,15 +77,16 @@ def clear_progress(root: Path) -> None:
     (Path(root) / "local" / PROGRESS_FILE).unlink(missing_ok=True)
 
 
-def add_member_id(root: Path, business: str, name: str, sender_id: str) -> bool:
-    """Write one learned person into local/ids.json. False, and nothing
-    written, when that name has an id there already."""
+def add_member_id(root: Path, business: str, name: str, sender_id: str | list[str]) -> bool:
+    """Write one learned person (one id, or the forms of their id) into
+    local/ids.json. False, and nothing written, when that name has an id
+    there already."""
     path = Path(root) / "local" / "ids.json"
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     members = data.setdefault(business, {}).setdefault("members", {})
     if members.get(name):
         return False
-    members[name] = [sender_id]
+    members[name] = [sender_id] if isinstance(sender_id, str) else sorted(sender_id)
     _write(path, data)
     return True
 
@@ -99,3 +101,64 @@ def write_result(root: Path, session: str, business: str, group_name: str, group
         "members": {name: sorted(ids) for name, ids in members.items()}}})
     _write(local / "whatsapp.json", {"session": session, "listen_groups": sorted(groups), "dry_run": True})
     clear_progress(root)
+
+
+# --- the one member nobody introduced ---------------------------------------
+ID_FIELDS = ("id", "pn", "lid", "jid", "phoneNumber")
+
+
+def _local(wa_id: str) -> str:
+    return wa_id.split("@")[0].split(":")[0]
+
+
+def by_elimination(business: Any, participants: Any, names: Iterable[str]) -> tuple[tuple[str, list[str]] | None, str]:
+    """When exactly ONE person in the group has no name yet and exactly ONE
+    asked-for name has no id yet, they belong together. Returns
+    ((name, ids), counts) or (None, counts); `counts` is safe for a log.
+
+    `participants` is WAHA's member list. One person can show under two ids
+    (a "@lid" and a phone form): a person counts as known when any form
+    matches, and the unnamed one keeps every form. If Jarvis's own id is not
+    recognised in the list, the forms cannot be trusted and nothing is guessed."""
+    wanted = {str(n).strip().lower() for n in names}
+    open_names = [m.name for m in business.members if not m.ids and m.name.lower() in wanted]
+    people = []
+    for person in participants if isinstance(participants, list) else []:
+        if isinstance(person, dict) and person.get("role") != "left":
+            forms = sorted({v for v in (person.get(k) for k in ID_FIELDS) if isinstance(v, str) and "@" in v})
+            if forms:
+                people.append(forms)
+    jarvis = {_local(i) for i in business.jarvis_ids}
+    known = jarvis | {_local(i) for m in business.members for i in m.ids}
+    jarvis_seen = any(_local(f) in jarvis for forms in people for f in forms)
+    unnamed = [forms for forms in people if not any(_local(f) in known for f in forms)]
+    counts = (f"{len(people)} in the group, {len(unnamed)} without a name, {len(open_names)} names without an id,"
+              f" Jarvis {'recognised' if jarvis_seen else 'NOT recognised'} in the list")
+    if len(open_names) == 1 and len(unnamed) == 1 and jarvis_seen:
+        return (open_names[0], unnamed[0]), counts
+    return None, counts
+
+
+def label_unnamed(root: Path, businesses_dir: Any, groups: Iterable[str], waha: Any, names: Iterable[str]) -> None:
+    """At start: give the one group member nobody introduced the one name
+    that is still open. Anything unclear, or any trouble, changes nothing;
+    starting never waits for this or fails because of it."""
+    from jarvis.context import Registry
+
+    names = [str(n) for n in names if str(n).strip()]
+    try:
+        for group in groups:
+            found = Registry.load(Path(root), businesses_dir).resolve(group, "")
+            if found is None:
+                continue
+            wanted = {n.strip().lower() for n in names}
+            if not any(not m.ids and m.name.lower() in wanted for m in found.business.members):
+                continue  # everybody asked for has an id: nothing to ask WAHA
+            match, counts = by_elimination(found.business, waha.group_participants(group), names)
+            if match is None:
+                print(f"Nobody was labelled without an introduction: {counts}.", flush=True)
+            elif add_member_id(Path(root), found.business.key, match[0], match[1]):
+                print(f"{match[0]} is known now without an introduction: the only member of the group who had"
+                      f" no name ({counts}).", flush=True)
+    except Exception as err:  # WAHA trouble, an odd answer, a full disk
+        print(f"Nobody was labelled without an introduction ({type(err).__name__}).", flush=True)

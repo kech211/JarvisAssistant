@@ -60,6 +60,11 @@ words later, while Jarvis runs: they are added to `local/ids.json` and
 nobody else has to write again. Only a name without any id can be learned
 this way, and only by a sender who is nobody yet.
 
+At each start Jarvis also asks WAHA who is in the group (read only). When
+exactly one member has no name and exactly one name in `JARVIS_SETUP_NAMES`
+has no id, that member gets that name without an introduction. Any other
+count changes nothing, and the log says only the counts.
+
 `serve` is for a server without a terminal (see
 `deploy/docker-compose.hostinger.yml`): it unpacks the private business
 folders (see below), runs `discover` when the

@@ -46,7 +46,7 @@ def test_every_call_the_client_can_make_is_on_the_safe_list(server):
 
 def test_the_client_has_no_way_to_touch_the_session_or_its_webhooks():
     public = {n for n in dir(Waha) if not n.startswith("_")}
-    assert public == {"session_info", "session_status", "server_version", "send_text", "react", "typing"}
+    assert public == {"session_info", "session_status", "server_version", "group_participants", "send_text", "react", "typing"}
 
 
 def test_a_send_to_an_unlisted_group_never_leaves_the_program(server):
@@ -231,3 +231,26 @@ def test_config_needs_the_key_from_the_environment_and_refuses_typos(tmp_path):
         path.write_text(bad_file)
         with pytest.raises(ConfigError):
             load_config(tmp_path, env=env)
+
+
+def test_group_members_are_read_for_listed_groups_only_and_errors_never_name_the_group():
+    from tests.whatsapp.pretend_waha import GROUP, KEY, OTHER_GROUP, PretendWaha
+    from jarvis.whatsapp.waha import NotAllowed, Waha, WahaError
+    server = PretendWaha()
+    try:
+        path = f"/api/Jarvis/groups/{GROUP}/participants/v2"
+        server.answers[path] = (200, [{"id": "1@lid", "role": "admin"}])
+        waha = Waha(server.url, KEY, "Jarvis", [GROUP])
+        assert waha.group_participants(GROUP) == [{"id": "1@lid", "role": "admin"}]
+        assert ("GET", path) in server.paths()
+        with pytest.raises(NotAllowed):
+            waha.group_participants(OTHER_GROUP)
+        server.answers[path] = (500, {"error": "boom"})
+        with pytest.raises(WahaError) as err:
+            waha.group_participants(GROUP)
+        assert GROUP not in str(err.value)
+    finally:
+        server.close()
+    with pytest.raises(WahaError) as err:  # WAHA is gone
+        Waha(server.url, KEY, "Jarvis", [GROUP]).group_participants(GROUP)
+    assert GROUP not in str(err.value)

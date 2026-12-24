@@ -214,3 +214,91 @@ def test_a_failing_write_changes_nothing_and_jarvis_goes_on(lab, root, monkeypat
     assert ids(root) == {} and who(l, "sim:ana") == "Ana"
     assert l.attention() == [] and "could not learn Bayu" in caplog.text
     assert l.state.due_inbox(l.clock.now + 999, 0) == []
+
+
+# --- the one member nobody introduced --------------------------------------
+def roster(root, extra_ids=None):
+    """Alpha with Bayu still unknown; the lab's ids file gives the group."""
+    from jarvis.context import Registry
+    data = {**ALPHA, "jarvis": {**ALPHA.get("jarvis", {})},
+            "members": [{**m, "ids": []} for m in ALPHA["members"]]
+            + [{"name": "Bayu", "role": "staff", "address_as": "Kak", "ids": [], "display_names": [], "called": []}]}
+    (root / "businesses" / "alpha" / "business.json").write_text(json.dumps(data))
+    (root / "local").mkdir(exist_ok=True)
+    (root / "local" / "ids.json").write_text(json.dumps({"alpha": {
+        "groups": {ALPHA["groups"][0]["name"]: [GROUP]}, "jarvis": ["6200000001@c.us", "77700077@lid"],
+        "members": {"Ana": ["5550001@lid"], "Adi": ["5550002@lid"], **(extra_ids or {})}}}))
+    return Registry.load(root).get("alpha")
+
+
+EVERYONE = [{"id": "5550001@lid", "role": "superadmin"}, {"id": "5550002@lid", "role": "participant"},
+            {"id": "5550003@lid", "role": "participant"}, {"id": "77700077@lid", "role": "admin"}]
+
+
+def test_the_one_member_without_a_name_gets_the_one_name_without_an_id(root):
+    business = roster(root)
+    assert learn.by_elimination(business, EVERYONE, ["Ana", "Adi", "Bayu"])[0] == ("Bayu", ["5550003@lid"])
+    # WAHA may show one person under two ids: both are kept, and both forms of a known person count as known
+    two_forms = [{"id": "5550001:7@s.whatsapp.net"}, {"id": "5550002@lid"}, {"id": "6200000001@c.us"},
+                 {"id": "5550003@lid", "pn": "628555000333@c.us"}]
+    assert learn.by_elimination(business, two_forms, ["Bayu"])[0] == ("Bayu", ["5550003@lid", "628555000333@c.us"])
+
+
+@pytest.mark.parametrize("why, participants, names", [
+    ("two members without a name", [*EVERYONE, {"id": "5550009@lid"}], ["Bayu"]),
+    ("nobody without a name", EVERYONE[:2] + EVERYONE[3:], ["Bayu"]),
+    ("the name was not asked for", EVERYONE, ["Ana", "Adi"]),
+    ("Jarvis itself is not recognised in the list", EVERYONE[:3], ["Bayu"]),
+    ("someone who left does not count, so nobody is unnamed",
+     EVERYONE[:2] + [{"id": "5550003@lid", "role": "left"}] + EVERYONE[3:], ["Bayu"]),
+    ("not a list of members at all", {"error": "x"}, ["Bayu"]),
+])
+def test_anything_else_changes_nothing_and_says_only_counts(root, why, participants, names):
+    found, counts = learn.by_elimination(roster(root), participants, names)
+    assert found is None, why
+    assert "555" not in counts and "@" not in counts
+
+
+def test_two_open_names_are_never_guessed(root):
+    business = roster(root)
+    data = json.loads((root / "businesses" / "alpha" / "business.json").read_text())
+    data["members"].append({"name": "Cici", "role": "staff", "address_as": "Kak", "ids": [], "display_names": [], "called": []})
+    (root / "businesses" / "alpha" / "business.json").write_text(json.dumps(data))
+    from jarvis.context import Registry
+    assert learn.by_elimination(Registry.load(root).get("alpha"), EVERYONE, ["Bayu", "Cici"])[0] is None
+
+
+class GroupWaha:
+    def __init__(self, participants):
+        self.participants, self.asked = participants, []
+
+    def group_participants(self, group_id):
+        self.asked.append(group_id)
+        if isinstance(self.participants, Exception):
+            raise self.participants
+        return self.participants
+
+
+def test_at_start_the_unnamed_member_is_written_down_once(root, capsys):
+    from jarvis.context import Registry
+    roster(root)
+    waha = GroupWaha(EVERYONE)
+    learn.label_unnamed(root, None, [GROUP], waha, ["Ana", "Adi", "Bayu"])
+    assert waha.asked == [GROUP]
+    assert Registry.load(root).resolve(GROUP, "5550003@lid").member.name == "Bayu"
+    out = capsys.readouterr().out
+    assert "Bayu" in out and "555" not in out and GROUP not in out
+    waha.asked.clear()
+    learn.label_unnamed(root, None, [GROUP], waha, ["Ana", "Adi", "Bayu"])
+    assert waha.asked == [], "everybody has an id: WAHA is not even asked"
+
+
+def test_a_start_never_fails_because_of_this(root, capsys):
+    from jarvis.whatsapp.waha import WahaRefused
+    roster(root)
+    before = (root / "local" / "ids.json").read_text()
+    for trouble in (WahaRefused("WAHA answered 404"), RuntimeError("anything"), [*EVERYONE, {"id": "5550009@lid"}]):
+        learn.label_unnamed(root, None, [GROUP], GroupWaha(trouble), ["Bayu"])
+    assert (root / "local" / "ids.json").read_text() == before
+    out = capsys.readouterr().out
+    assert "Nobody was labelled" in out and "555" not in out

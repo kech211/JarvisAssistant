@@ -61,6 +61,11 @@ class Waha:
     def session_status(self) -> str:
         return str(self.session_info().get("status") or "UNKNOWN")
 
+    def group_participants(self, group_id: str) -> Any:
+        """Who is in a listed group, as WAHA reports it (a list of {"id", "role", ...})."""
+        session, group = (urllib.parse.quote(v, safe="@") for v in (self._session, self._check(group_id)))
+        return self._call("GET", f"/api/{session}/groups/{group}/participants/v2", name="group participants")
+
     # --- sending (allowed groups only) -----------------------------------
     def send_text(self, group_id: str, text: str, reply_to: str | None = None) -> None:
         body = {"session": self._session, "chatId": self._check(group_id), "text": text, "linkPreview": False}
@@ -85,7 +90,8 @@ class Waha:
             raise NotAllowed("this group is not on the list of groups Jarvis may write in")
         return group_id
 
-    def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+    def _call(self, method: str, path: str, body: dict[str, Any] | None = None, name: str | None = None) -> Any:
+        """`name` stands in for the path in error texts when the path holds an id."""
         data = json.dumps(body).encode("utf-8") if body is not None else None
         request = urllib.request.Request(self._base + path, data=data, method=method, headers={
             "X-Api-Key": self._key, "Content-Type": "application/json", "Accept": "application/json"})
@@ -95,14 +101,14 @@ class Waha:
         except urllib.error.HTTPError as err:
             kind = WahaRefused if 400 <= err.code < 500 else WahaUnknown
             hint = {401: " (the WAHA key is wrong or missing)", 404: " (no such session or address)"}.get(err.code, "")
-            raise kind(f"WAHA answered {err.code} to {method} {path.split('/api/')[-1].split('/')[0]}{hint}") from None
+            raise kind(f"WAHA answered {err.code} to {method} {name or path.split('/api/')[-1].split('/')[0]}{hint}") from None
         except urllib.error.URLError as err:
             reason = err.reason
             if isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
-                raise WahaDown(f"WAHA could not be reached for {method} {path}") from None
-            raise WahaUnknown(f"no clear answer from WAHA to {method} {path} ({type(reason).__name__})") from None
+                raise WahaDown(f"WAHA could not be reached for {method} {name or path}") from None
+            raise WahaUnknown(f"no clear answer from WAHA to {method} {name or path} ({type(reason).__name__})") from None
         except (TimeoutError, ConnectionError, OSError) as err:
-            raise WahaUnknown(f"no clear answer from WAHA to {method} {path} ({type(err).__name__})") from None
+            raise WahaUnknown(f"no clear answer from WAHA to {method} {name or path} ({type(err).__name__})") from None
         try:
             return json.loads(raw) if raw else None
         except ValueError:
