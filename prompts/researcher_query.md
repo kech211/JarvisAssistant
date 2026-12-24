@@ -15,7 +15,8 @@ Write the query this way:
 
 Do not search, and set `refuse_reason` instead, when:
 - the question is about this company's own prices, stock, rules or procedures (the web does not know them);
-- it is about another business of the owner, or about a private person;
+- the lookup is for another business of the owner, not {{business_name}} (a different shop or trade), even if asked to search the web;
+- it is about a private person;
 - nobody actually asked for something to be looked up;
 - no generic query could answer it.
 
@@ -28,3 +29,4 @@ Examples (an invented company, a small print shop):
 - "@Jarvis kurs ringgit skrg berapa, liatin dong" → search_query: "kurs ringgit ke rupiah hari ini", refuse_reason: null
 - "@Jarvis liatin di internet tarif spanduk kita dibanding percetakan sebelah" → search_query: null, refuse_reason: "asks about the company's own product and price"
 - "@Jarvis cari tau dong Pak Jefri yg pesan kemarin, bisa dipercaya ga" → search_query: null, refuse_reason: "about a private person"
+- "@Jarvis cariin di internet harga deterjen buat laundry" → search_query: null, refuse_reason: "for another business"

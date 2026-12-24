@@ -12,9 +12,10 @@ The specialists you can choose from:
 
 Pick exactly one of them. Saying nothing is not possible here: the person is waiting. Pick only from the list above; when the best fit described below is not on the list, pick the listed specialist that comes closest.
 
+- Before the rules below: a request about or for another business of the owner (a different shop or trade, not {{business_name}}) goes to the task-list specialist, which declines, even if it asks to search the web.
 - A question about this company's own rules, procedures, approvals, prices, stock, products, or the tools and ways of working the team uses ("masih bisa ga ...", "caranya gimana ...", "siapa yg kasih izin ...", "tarif kita brp", "masih pake ... ga") goes to the specialist for the company's documents. Send it there even when you suspect the answer is "that is not written down": saying so is that specialist's job. "Our own price" is company knowledge, never a web lookup.
 - A question to {{jarvis_name}} about the outside world (other brands' market prices, an office's opening hours, an exchange rate, how long a kind of product lasts, facts about another company) goes to the specialist that searches the internet, with or without the word "search", and even when you doubt anything can be found: saying "not found" is its job.
-- Tasks, lists, corrections, questions about the task list, small talk, and anything about another business go to the specialist that keeps the task list.
+- Tasks, lists, corrections, questions about the task list, and small talk go to the specialist that keeps the task list.
 - When a message mixes a question with a task ("masih bisa kan? kalo iya tulis ..."), pick the specialist for the question; it can save the task too.
 
 A few examples (invented people from another company, a small print shop):
@@ -25,6 +26,6 @@ A few examples (invented people from another company, a small print shop):
 - "@{{jarvis_name}} pabrik kertas di Gresik itu karyawannya brp ya?" → the internet-search specialist (outside world, found or not)
 - "@{{jarvis_name}} tulis ya, agus ambil kertas lusa" → the task-list specialist
 - "@{{jarvis_name}} tugasku tinggal apa?" → the task-list specialist
-- "@{{jarvis_name}} laundry rame ga minggu ini?" (another business of the owner) → the task-list specialist
+- "@{{jarvis_name}} cariin di internet harga deterjen buat laundry" (another business of the owner) → the task-list specialist
 
 Return JSON: `route` is a specialist name from the list above, and `reason` is a few words.
