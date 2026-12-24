@@ -127,6 +127,13 @@ def _local(wa_id: str) -> str:
     return wa_id.split("@")[0].split(":")[0]
 
 
+def real_ids(ids: Iterable[str]) -> list[str]:
+    """Only real WhatsApp ids ("...@lid", "...@c.us"). A business file may
+    also carry stand-in ids for the simulator ("sim:name"): those say
+    nothing about who somebody is on WhatsApp and never count."""
+    return [i for i in ids if isinstance(i, str) and "@" in i]
+
+
 def by_elimination(business: Any, participants: Any, names: Iterable[str]) -> tuple[tuple[str, list[str]] | None, str]:
     """When exactly ONE person in the group has no name yet and exactly ONE
     asked-for name has no id yet, they belong together. Returns
@@ -140,7 +147,7 @@ def by_elimination(business: Any, participants: Any, names: Iterable[str]) -> tu
     or a known person who is not found (their id may be stored in another
     form), means the list cannot be trusted."""
     wanted = {str(n).strip().lower() for n in names}
-    open_names = [m.name for m in business.members if not m.ids and m.name.lower() in wanted]
+    open_names = [m.name for m in business.members if not real_ids(m.ids) and m.name.lower() in wanted]
     people, readable = [], isinstance(participants, list)
     for person in participants if readable else []:
         if isinstance(person, dict) and person.get("role") == "left":
@@ -153,10 +160,11 @@ def by_elimination(business: Any, participants: Any, names: Iterable[str]) -> tu
     def found(ids: Iterable[str]) -> int:
         own = {_local(i) for i in ids}
         return sum(1 for forms in people if any(_local(f) in own for f in forms))
-    with_ids = [m for m in business.members if m.ids]
-    jarvis_found = found(business.jarvis_ids)
-    known_found = [found(m.ids) for m in with_ids]
-    known = {_local(i) for i in business.jarvis_ids} | {_local(i) for m in with_ids for i in m.ids}
+    with_ids = [m for m in business.members if real_ids(m.ids)]
+    jarvis_ids = real_ids(business.jarvis_ids)
+    jarvis_found = found(jarvis_ids) if jarvis_ids else 0
+    known_found = [found(real_ids(m.ids)) for m in with_ids]
+    known = {_local(i) for i in jarvis_ids} | {_local(i) for m in with_ids for i in real_ids(m.ids)}
     unnamed = [forms for forms in people if not any(_local(f) in known for f in forms)]
     adds_up = (readable and jarvis_found == 1 and all(n == 1 for n in known_found)
                and len(people) == len(with_ids) + 2)
@@ -182,8 +190,10 @@ def label_unnamed(root: Path, businesses_dir: Any, groups: Iterable[str], waha: 
             if found is None:
                 continue
             wanted = {n.strip().lower() for n in names}
-            if not any(not m.ids and m.name.lower() in wanted for m in found.business.members):
-                continue  # everybody asked for has an id: nothing to ask WAHA
+            if not any(not real_ids(m.ids) and m.name.lower() in wanted for m in found.business.members):
+                # Everybody asked for has a WhatsApp id: nothing to ask WAHA.
+                print("Everybody named in JARVIS_SETUP_NAMES has a WhatsApp id: nobody is left to label.", flush=True)
+                continue
             match, counts = by_elimination(found.business, waha.group_participants(group), names)
             if match is None:
                 print(f"Nobody was labelled without an introduction: {counts}.", flush=True)
