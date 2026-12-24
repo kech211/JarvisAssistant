@@ -237,18 +237,24 @@ GOOGLE_STATUS = ("RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INVA
 def error_kind(text: Any) -> str:
     """One safe label for an error text, for example
     "rate limit or quota, HTTP 429, RESOURCE_EXHAUSTED, quota ...free_tier..., retry in 23s"."""
-    text = str(text or "")
+    text = str(text or "")[:4000]  # an error text can be long; the patterns below must stay cheap
     low = text.lower()
     parts = [next((label for phrase, label in ERROR_KINDS if phrase in low), "other error")]
     status = re.search(r"(?:HTTP|API error)\s+(\d{3})\b", text)
     if status:
         parts.append(f"HTTP {status.group(1)}")
+    elif "gemini rate limit or quota reached" in low:
+        parts.append("HTTP 429")  # the only status that text is raised for
     parts += [word for word in GOOGLE_STATUS if re.search(rf"\b{word}\b", text)][:1]
-    quotas = sorted({_safe(q.strip('.,'), 120) for q in re.findall(r"[\w./-]*(?:free_tier|PerMinute|PerDay|per_minute|per_day)[\w./-]*",
-                                                  text)})
+    # Only names shaped like Google's quota names: letters and underscores, with
+    # or without the "<service>.googleapis.com/" in front. Anything else that
+    # happens to contain such a word (a sentence, a link, a number) is left out.
+    quotas = sorted({q.strip(".,") for q in re.findall(r"[\w./-]{1,160}", text)
+                     if re.search(r"free_tier|PerMinute|PerDay|per_minute|per_day", q)
+                     and re.fullmatch(r"(?:[a-z0-9.-]+\.googleapis\.com/)?[A-Za-z_]{1,80}", q.strip(".,"))})
     if quotas:
         parts.append("quota " + " ".join(quotas[:3]))
-    wait = re.search(r"retry in (\d+(?:\.\d+)?)\s*s", low)
+    wait = re.search(r"retry in (\d{1,5}(?:\.\d{1,9})?)\s*s\b", low)
     if wait:
         parts.append(f"retry in {float(wait.group(1)):.0f}s")
     return ", ".join(parts)

@@ -311,8 +311,15 @@ def test_a_broken_case_shows_what_kind_of_error_it_was_and_nothing_of_its_text(t
     quota = ("ModelError: Gemini rate limit or quota reached: You exceeded your current quota. Quota exceeded for metric: "
              "generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-3.5-flash-lite. "
              "Please retry in 23.4s. RESOURCE_EXHAUSTED RAHASIA isi chat")
-    assert compare.error_kind(quota) == ("rate limit or quota, RESOURCE_EXHAUSTED, quota "
-                                         "generativelanguage.googleapis.com_generate_content_free_tier_requests, retry in 23s")
+    assert compare.error_kind(quota) == ("rate limit or quota, HTTP 429, RESOURCE_EXHAUSTED, quota "
+                                         "generativelanguage.googleapis.com/generate_content_free_tier_requests, retry in 23s")
+    for hostile in ("x +6281234567890/per_day y", "https://host/secret/path/per_day/Budi_utang_5jt?x",
+                    "Budi.bilang.rahasia.per_day.ini", "retry in 6281234567890s", "retry in " + "9" * 400 + "s"):
+        assert compare.error_kind(hostile) == "other error", hostile
+    import time
+    started = time.time()
+    compare.error_kind("per_day" + "a" * 300_000)
+    assert time.time() - started < 1
     assert compare.error_kind("ModelError: Gemini API error 503: The model is currently experiencing high demand. "
                               "UNAVAILABLE") == "API error, HTTP 503, UNAVAILABLE"
     assert compare.error_kind("ModelError: connection to the Gemini API failed: The read operation timed out") == "timeout"
@@ -330,6 +337,6 @@ def test_a_broken_case_shows_what_kind_of_error_it_was_and_nothing_of_its_text(t
         return type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     out = run(tmp_path, env(JARVIS_COMPARE_MODELS="anthropic"), runner=fake)
-    assert "why broken: rate limit or quota, RESOURCE_EXHAUSTED, quota generativelanguage" in out
+    assert "why broken: rate limit or quota, HTTP 429, RESOURCE_EXHAUSTED, quota generativelanguage" in out
     assert "retry in 23s: E05 E08" in out and "why broken: unusable reply: E09" in out
     assert "RAHASIA" not in out and "exceeded your current" not in out
