@@ -192,7 +192,10 @@ class Connection:
         known (under any form of their id) cannot become a second person."""
         if not self._learn_names or msg.from_me:
             return None
-        open_names = {m.name.lower(): m.name for m in business.members if not m.ids and m.name.lower() in self._learn_names}
+        # Open: no id at all, or an id that was only worked out by elimination.
+        guessed = learn.guessed_names(self.jarvis.root, business.key)
+        open_names = {m.name.lower(): m.name for m in business.members
+                      if (not m.ids or m.name in guessed) and m.name.lower() in self._learn_names}
         name = learn.claimed_name(msg.text, open_names)
         if name is None:
             return None

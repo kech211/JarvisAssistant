@@ -77,16 +77,32 @@ def clear_progress(root: Path) -> None:
     (Path(root) / "local" / PROGRESS_FILE).unlink(missing_ok=True)
 
 
-def add_member_id(root: Path, business: str, name: str, sender_id: str | list[str]) -> bool:
+def guessed_names(root: Path, business: str) -> set[str]:
+    """Names whose ids were worked out by elimination, not said by the
+    person. Such a name can still be claimed with the code words."""
+    try:
+        data = json.loads((Path(root) / "local" / "ids.json").read_text(encoding="utf-8"))
+        return {str(n) for n in data.get(business, {}).get("guessed", [])}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
+
+
+def add_member_id(root: Path, business: str, name: str, sender_id: str | list[str], guessed: bool = False) -> bool:
     """Write one learned person (one id, or the forms of their id) into
     local/ids.json. False, and nothing written, when that name has an id
-    there already."""
+    there already, unless that id was only a guess: what the person says
+    with the code words replaces a guess. `guessed` marks this write as one."""
     path = Path(root) / "local" / "ids.json"
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    members = data.setdefault(business, {}).setdefault("members", {})
-    if members.get(name):
+    entry = data.setdefault(business, {})
+    members, guesses = entry.setdefault("members", {}), [str(n) for n in entry.get("guessed", [])]
+    if members.get(name) and (guessed or name not in guesses):
         return False
     members[name] = [sender_id] if isinstance(sender_id, str) else sorted(sender_id)
+    guesses = sorted({*guesses, name} if guessed else set(guesses) - {name})
+    entry.pop("guessed", None)
+    if guesses:
+        entry["guessed"] = guesses
     _write(path, data)
     return True
 
@@ -118,23 +134,37 @@ def by_elimination(business: Any, participants: Any, names: Iterable[str]) -> tu
 
     `participants` is WAHA's member list. One person can show under two ids
     (a "@lid" and a phone form): a person counts as known when any form
-    matches, and the unnamed one keeps every form. If Jarvis's own id is not
-    recognised in the list, the forms cannot be trusted and nothing is guessed."""
+    matches, and the unnamed one keeps every form. Nothing is guessed unless
+    the list adds up exactly: Jarvis and every person who has ids are each
+    found once, and one more person is there. An entry that cannot be read,
+    or a known person who is not found (their id may be stored in another
+    form), means the list cannot be trusted."""
     wanted = {str(n).strip().lower() for n in names}
     open_names = [m.name for m in business.members if not m.ids and m.name.lower() in wanted]
-    people = []
-    for person in participants if isinstance(participants, list) else []:
-        if isinstance(person, dict) and person.get("role") != "left":
-            forms = sorted({v for v in (person.get(k) for k in ID_FIELDS) if isinstance(v, str) and "@" in v})
-            if forms:
-                people.append(forms)
-    jarvis = {_local(i) for i in business.jarvis_ids}
-    known = jarvis | {_local(i) for m in business.members for i in m.ids}
-    jarvis_seen = any(_local(f) in jarvis for forms in people for f in forms)
+    people, readable = [], isinstance(participants, list)
+    for person in participants if readable else []:
+        if isinstance(person, dict) and person.get("role") == "left":
+            continue
+        forms = sorted({v for v in (person.get(k) for k in ID_FIELDS) if isinstance(v, str) and "@" in v}) \
+            if isinstance(person, dict) else []
+        if not forms:
+            readable = False
+        people.append(forms)
+    def found(ids: Iterable[str]) -> int:
+        own = {_local(i) for i in ids}
+        return sum(1 for forms in people if any(_local(f) in own for f in forms))
+    with_ids = [m for m in business.members if m.ids]
+    jarvis_found = found(business.jarvis_ids)
+    known_found = [found(m.ids) for m in with_ids]
+    known = {_local(i) for i in business.jarvis_ids} | {_local(i) for m in with_ids for i in m.ids}
     unnamed = [forms for forms in people if not any(_local(f) in known for f in forms)]
+    adds_up = (readable and jarvis_found == 1 and all(n == 1 for n in known_found)
+               and len(people) == len(with_ids) + 2)
     counts = (f"{len(people)} in the group, {len(unnamed)} without a name, {len(open_names)} names without an id,"
-              f" Jarvis {'recognised' if jarvis_seen else 'NOT recognised'} in the list")
-    if len(open_names) == 1 and len(unnamed) == 1 and jarvis_seen:
+              f" {sum(1 for n in known_found if n == 1)} of {len(with_ids)} known people found,"
+              f" Jarvis {'found' if jarvis_found == 1 else 'NOT found'}"
+              + ("" if readable else ", the list could not be read fully"))
+    if len(open_names) == 1 and len(unnamed) == 1 and adds_up:
         return (open_names[0], unnamed[0]), counts
     return None, counts
 
@@ -157,8 +187,9 @@ def label_unnamed(root: Path, businesses_dir: Any, groups: Iterable[str], waha: 
             match, counts = by_elimination(found.business, waha.group_participants(group), names)
             if match is None:
                 print(f"Nobody was labelled without an introduction: {counts}.", flush=True)
-            elif add_member_id(Path(root), found.business.key, match[0], match[1]):
+            elif add_member_id(Path(root), found.business.key, match[0], match[1], guessed=True):
                 print(f"{match[0]} is known now without an introduction: the only member of the group who had"
-                      f" no name ({counts}).", flush=True)
+                      f" no name ({counts}). If that is wrong, the real {match[0]} writes"
+                      f" '{CODE} {match[0]} @Jarvis' once and takes the name over.", flush=True)
     except Exception as err:  # WAHA trouble, an odd answer, a full disk
         print(f"Nobody was labelled without an introduction ({type(err).__name__}).", flush=True)

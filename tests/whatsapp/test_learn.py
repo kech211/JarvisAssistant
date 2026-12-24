@@ -302,3 +302,42 @@ def test_a_start_never_fails_because_of_this(root, capsys):
     assert (root / "local" / "ids.json").read_text() == before
     out = capsys.readouterr().out
     assert "Nobody was labelled" in out and "555" not in out
+
+
+def test_a_list_that_does_not_add_up_is_never_used(root):
+    # A known person stored in phone form, the list in lid form, and the real Bayu not in the group:
+    # the one "unnamed" entry is the known person, not Bayu.
+    business = roster(root, extra_ids={"Adi": ["628555000222@c.us"]})
+    assert learn.by_elimination(business, EVERYONE[:2] + EVERYONE[3:], ["Bayu"])[0] is None
+    assert learn.by_elimination(business, EVERYONE, ["Bayu"])[0] is None, "Adi is not found, so two look unnamed"
+    business = roster(root)
+    odd = [{"id": {"_serialized": "5550009@c.us"}}, "junk"]
+    for entry in odd:  # an entry that cannot be read could hide a second unnamed person
+        found, counts = learn.by_elimination(business, [*EVERYONE, entry], ["Bayu"])
+        assert found is None and "could not be read" in counts
+    twice = [*EVERYONE, {"id": "6200000001@c.us"}]  # Jarvis listed under both of its ids as two entries
+    assert learn.by_elimination(business, twice, ["Bayu"])[0] is None
+
+
+def test_a_guessed_name_can_still_be_claimed_by_the_real_person(lab, root):
+    late_lab(lab, root)
+    assert learn.add_member_id(root, "alpha", "Bayu", ["5550777@lid"], guessed=True)
+    assert learn.guessed_names(root, "alpha") == {"Bayu"}
+    assert not learn.add_member_id(root, "alpha", "Bayu", ["5550888@lid"], guessed=True), "a guess never replaces a guess"
+    from jarvis.context import Registry
+    from tests.whatsapp.conftest import Lab
+    l = late_lab(lab, root)                      # the fixture rewrites ids.json: put the guess back
+    learn.add_member_id(root, "alpha", "Bayu", ["5550777@lid"], guessed=True)
+    l.jarvis.registry = Registry.load(root)
+    l.conn._map_groups()
+    l.hear("A1", "halo lab Bayu @Jarvis", sender="5550777@lid")   # the guessed person themself: nothing to do
+    l.hear("A2", "halo lab Bayu @Jarvis", sender="sim:adi")        # a known person cannot take it
+    l.run(20)
+    assert ids(root) == {"Bayu": ["5550777@lid"]} and learn.guessed_names(root, "alpha") == {"Bayu"}
+    l.hear("A3", "halo lab Bayu @Jarvis", sender="5550003@lid")   # the real Bayu, under an id nobody has
+    l.run(20)
+    assert ids(root) == {"Bayu": ["5550003@lid"]} and learn.guessed_names(root, "alpha") == set()
+    assert who(l, "5550003@lid") == "Bayu" and who(l, "5550777@lid") is None
+    l.hear("A4", "halo lab Bayu @Jarvis", sender="5550666@lid")   # said by the person: final
+    l.run(20)
+    assert ids(root) == {"Bayu": ["5550003@lid"]}
