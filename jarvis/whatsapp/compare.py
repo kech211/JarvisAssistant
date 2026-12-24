@@ -130,8 +130,9 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
                 and any(known_free_tier(folder.parent, k)
                         for k in (env.get("GEMINI_API_KEY", ""), os.environ.get("GEMINI_API_KEY", ""))):
             out("MODEL COMPARISON not started: an earlier run showed that this Gemini key is on the FREE tier, and"
-                " real chats must not be sent with a free-tier key. Switch billing on and use a new key, or run"
-                " the real chats with Claude only.")
+                " real chats must not be sent with a free-tier key. Use a new key from a billed project; or switch billing on for this key,"
+                " set JARVIS_GEMINI_BILLING_ON=yes and run the invented cases once more with the same models and no"
+                " pause; or run the real chats with Claude only.")
             return
         if real:
             sealed = root / SEALED_CASES
@@ -216,7 +217,11 @@ def _one(code: Path, folder: Path, model: str, cases: Path, businesses: Path, ca
         out(f"  [{_safe(model)}] was stopped after {6 * HOURS // 3600} hours without finishing.")
         return
     # the child takes the key from this process's environment, so that is the key a free-tier finding is about
-    if not _show(folder, model, out, fresh=True, key=os.environ.get("GEMINI_API_KEY", "")):
+    key = os.environ.get("GEMINI_API_KEY", "")
+    shown = _show(folder, model, out, fresh=True, key=key)
+    if shown and model.startswith("gemini:"):
+        _forget_free_tier(folder, model, key, wait, done.stderr or "", out)
+    if not shown:
         # It stopped before any case ran (no key, a refusal to send real data to Google, a bad model id).
         # That message is the program's own words about its set-up, never chat.
         lines = (done.stderr or "").strip().splitlines()
@@ -255,6 +260,8 @@ GEMINI_KINDS = {"rate_limit": "rate limit or quota", "busy": "server busy", "key
                 "bad_json": "unusable reply", "shape": "unusable reply", "output_limit": "output limit reached",
                 "connection": "connection failed", "timeout": "timeout"}
 QUOTA_ID = re.compile(r"Per(Minute|Day|Model|Project|User)|FreeTier|free_tier|PaidTier|Requests|Tokens")
+CLEAN_RUN_CASES = 10
+ANY_MODEL = "*"
 FREE_TIER = re.compile(r"free_?tier", re.IGNORECASE)
 GOOGLE_STATUS = ("RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INVALID_ARGUMENT", "PERMISSION_DENIED",
                  "NOT_FOUND", "FAILED_PRECONDITION", "INTERNAL", "UNAUTHENTICATED")
@@ -303,23 +310,70 @@ def _free_tier_file(compare_dir: Path) -> Path:
     return compare_dir / "free-tier-keys.json"
 
 
-def _free_tier_marks(compare_dir: Path) -> list[str]:
+def _free_tier_marks(compare_dir: Path) -> dict[str, list[str]]:
+    """Key fingerprint -> the models whose run showed the free tier."""
     keys = _read(_free_tier_file(compare_dir)).get("keys")
-    return [k for k in keys if isinstance(k, str)] if isinstance(keys, list) else []
+    if isinstance(keys, list):  # the first form of this note had no models: any model
+        return {k: [ANY_MODEL] for k in keys if isinstance(k, str)}
+    return {k: [m for m in v if isinstance(m, str)] for k, v in keys.items()
+            if isinstance(k, str) and isinstance(v, list)} if isinstance(keys, dict) else {}
 
 
-def _remember_free_tier(compare_dir: Path, key: str) -> None:
+def _save_marks(compare_dir: Path, marks: dict[str, list[str]]) -> bool:
+    try:  # written beside and swapped in: a half-written note would read as "no note"
+        beside = _free_tier_file(compare_dir).with_suffix(".new")
+        beside.write_text(json.dumps({"keys": {k: v for k, v in marks.items() if v}}))
+        os.replace(beside, _free_tier_file(compare_dir))
+        return True
+    except OSError:
+        return False  # the run goes on
+
+
+def _remember_free_tier(compare_dir: Path, key: str, model: str) -> None:
     if key.strip():
-        try:
-            marks = sorted({*_free_tier_marks(compare_dir), _key_mark(key)})
-            _free_tier_file(compare_dir).write_text(json.dumps({"keys": marks}))
-        except OSError:
-            pass  # the warning line was printed; the run goes on
+        marks = _free_tier_marks(compare_dir)
+        marks[_key_mark(key)] = sorted({*marks.get(_key_mark(key), []), model})
+        _save_marks(compare_dir, marks)
 
 
 def known_free_tier(compare_dir: Path, key: str) -> bool:
-    """Did an earlier run show that this very key is on Google's free tier?"""
-    return bool(key.strip()) and _key_mark(key) in _free_tier_marks(compare_dir)
+    """Did an earlier run show that this very key is on Google's free tier,
+    with no clean run of the same model since?"""
+    return bool(key.strip()) and bool(_free_tier_marks(compare_dir).get(_key_mark(key)))
+
+
+def _forget_free_tier(folder: Path, model: str, key: str, wait: float, stderr: str, out: Callable[[str], Any]) -> None:
+    """Take the free-tier note off a key after billing was switched on for
+    it. A run without a 429 does not prove billing (a slow run stays under
+    the free limits), so two things are needed together: a person says so
+    after the note was made (JARVIS_GEMINI_BILLING_ON=yes), and a run of the
+    same model does not contradict it: no pause between the cases, at least
+    CLEAN_RUN_CASES cases that each called the model, none broken, and not
+    one 429 from Google, also none that a retry got past."""
+    marks, mark, tag = _free_tier_marks(folder.parent.parent), _key_mark(key), f"  [{_safe(model)}]"
+    noted = [m for m in marks.get(mark, []) if m in (model, ANY_MODEL)]
+    if not key.strip() or not noted:
+        return
+    result = _read(folder / "results.json")
+    cases = result.get("cases") if isinstance(result.get("cases"), list) else []
+    info = result.get("info") if isinstance(result.get("info"), dict) else {}
+    called = [c for c in cases if isinstance(c, dict) and _num(c.get("model_calls")) >= 1]
+    clean = (wait == 0 and len(called) >= CLEAN_RUN_CASES and not info.get("stopped_at_cap")
+             and all(isinstance(c, dict) and not c.get("error") and c.get("state") != "error" for c in cases)
+             and "HTTP 429" not in stderr and "rate_limit" not in stderr)
+    said = os.environ.get("JARVIS_GEMINI_BILLING_ON", "").strip().lower() == "yes"
+    if not (clean and said):
+        out(f"{tag} The free-tier note for this key stays. It goes only when JARVIS_GEMINI_BILLING_ON=yes is set"
+            f" (billing was switched on after the note) and a run of this model has no pause, {CLEAN_RUN_CASES} or"
+            " more cases, none broken and no HTTP 429 at all.")
+        return
+    marks[mark] = [m for m in marks[mark] if m not in noted]
+    if not _save_marks(folder.parent.parent, marks):
+        out(f"{tag} The free-tier note could not be changed on disk, so it stays.")
+        return
+    out(f"{tag} Billing is confirmed by setting and this run had no rate-limit answer at all, so the free-tier note"
+        " for this key and model is taken off." + ("" if not marks[mark] else " Other models still carry it: "
+                                                    + " ".join(_safe(m) for m in marks[mark])))
 
 
 def _give_way() -> None:
@@ -374,7 +428,7 @@ def _show(folder: Path, model: str, out: Callable[[str], Any], fresh: bool = Fal
         out(f"{tag} THIS GEMINI KEY IS ON THE FREE TIER (the quota's name says so). Real chats must not be sent"
             " with it: Google may use free-tier data. Switch billing on for the key's project first.")
         if fresh:  # a result shown again later may be from another key
-            _remember_free_tier(folder.parent.parent, key)
+            _remember_free_tier(folder.parent.parent, key, model)
     usd = sum(_num(case.get("usd")) for case in cases if isinstance(case, dict))
     unpriced = sorted({_safe(m) for case in cases if isinstance(case, dict) for m in (case.get("unpriced_models") or [])})
     out(f"{tag} Cost of this run: ${usd:.2f} (estimate from the prices in settings.json)"

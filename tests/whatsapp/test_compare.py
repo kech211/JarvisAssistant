@@ -431,8 +431,55 @@ def test_a_claude_run_never_marks_the_gemini_key_and_a_damaged_note_is_harmless(
     assert not any("FREE TIER" in line for line in lines)
     assert not compare.known_free_tier(tmp_path / "data" / "compare", "paid-key")
     note = tmp_path / "data" / "compare" / "free-tier-keys.json"
-    for damaged in ('{"keys": 5}', '{"keys": [{"a": 1}]}', "not json"):
+    for damaged in ('{"keys": 5}', '{"keys": [{"a": 1}]}', '{"keys": {"x": 5}}', "not json"):
         note.write_text(damaged)
         assert not compare.known_free_tier(note.parent, "paid-key")
-        compare._remember_free_tier(note.parent, "free-key")
+        compare._remember_free_tier(note.parent, "free-key", "gemini:m")
         assert compare.known_free_tier(note.parent, "free-key")
+
+
+def clean_run(tmp_path, label, cases=12, stderr="", broken=0, calls=2, **settings):
+    def fake(command, **kw):
+        if "jarvis.gemini_client" in command:
+            return type("Done", (), {"returncode": 0, "stdout": "Worked", "stderr": ""})()
+        folder = Path(command[command.index("--out") + 1])
+        folder.mkdir(parents=True)
+        rows = [{"id": f"E{n:02}", "state": "pass", "model_calls": calls} for n in range(cases)]
+        for row in rows[:broken]:
+            row.update(state="error", error="ModelError: Gemini [busy] HTTP 503 UNAVAILABLE")
+        (folder / "results.json").write_text(json.dumps({"cases": rows, "summary": {}}))
+        return type("Done", (), {"returncode": 0, "stdout": "", "stderr": stderr})()
+
+    return run(tmp_path, env(JARVIS_COMPARE_RUN=label, GEMINI_API_KEY="free-key", **settings), runner=fake)
+
+
+def test_the_free_tier_note_goes_only_after_a_run_the_free_tier_would_not_survive(tmp_path, monkeypatch):
+    pytest.importorskip("cryptography")
+    lite, where = "gemini:gemini-3.5-flash-lite", tmp_path / "data" / "compare"
+    free_tier_run(tmp_path, monkeypatch, "free-key")
+    out = clean_run(tmp_path, "nobody said so", JARVIS_COMPARE_MODELS=lite)
+    assert "note for this key stays" in out and compare.known_free_tier(where, "free-key")
+    monkeypatch.setenv("JARVIS_GEMINI_BILLING_ON", "yes")
+    waited = "Gemini: gemini-3.5-flash-lite answered HTTP 429; waiting 20 seconds, then trying again."
+    for label, kw in (("paused", dict(JARVIS_COMPARE_MODELS=lite, JARVIS_COMPARE_PAUSE="5")),
+                      ("few", dict(JARVIS_COMPARE_MODELS=lite, cases=5)),
+                      ("broken", dict(JARVIS_COMPARE_MODELS=lite, broken=1)),
+                      ("retried", dict(JARVIS_COMPARE_MODELS=lite, stderr=waited)),
+                      ("no calls", dict(JARVIS_COMPARE_MODELS=lite, calls=0)),
+                      ("other", dict(JARVIS_COMPARE_MODELS="gemini:gemini-3.8-flash"))):
+        out = clean_run(tmp_path, label, **kw)
+        assert compare.known_free_tier(where, "free-key"), label
+        assert ("note for this key stays" in out) == (label != "other"), label
+    out = clean_run(tmp_path, "clean", JARVIS_COMPARE_MODELS=lite)
+    assert "taken off" in out and not compare.known_free_tier(where, "free-key")
+
+
+def test_a_note_in_its_first_form_still_blocks_and_can_be_cleared(tmp_path, monkeypatch):
+    where = tmp_path / "data" / "compare"
+    where.mkdir(parents=True)
+    (where / "free-tier-keys.json").write_text(json.dumps({"keys": [compare._key_mark("free-key")]}))
+    assert compare.known_free_tier(where, "free-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "free-key")
+    monkeypatch.setenv("JARVIS_GEMINI_BILLING_ON", "yes")
+    out = clean_run(tmp_path, "clean", JARVIS_COMPARE_MODELS="gemini:gemini-3.8-flash")
+    assert "taken off" in out and not compare.known_free_tier(where, "free-key")
