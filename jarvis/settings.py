@@ -62,6 +62,9 @@ def load_settings(root: Path | str) -> Settings:
     caps = {**DEFAULT_CAPS, **data.get("caps", {})}
     _check_whole_number(caps, "max_web_searches_per_lookup", 1, 3)
     _check_whole_number(caps, "max_web_lookups_per_day", 0, None)
+    # A trial, off unless set: how many chat messages Jarvis has already looked at a specialist is shown again.
+    if caps.get("max_earlier_messages") is not None:
+        _check_whole_number(caps, "max_earlier_messages", 0, None)
     prices = dict(data.get("prices", {}))
     return Settings(
         cache_ttl=cache_ttl,

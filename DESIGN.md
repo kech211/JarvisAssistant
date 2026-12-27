@@ -910,6 +910,14 @@ only the prompt is.
 - `max_open_tasks`: over it, the tasks with the nearest dates are shown.
 - `max_user_prompt_chars`: when the user part is still too long, the oldest
   chat lines are left out first (never the trigger), then fewer tasks.
+- `max_earlier_messages`: a trial, off unless it is set (it is not in
+  `settings.json`, and then the prompts are exactly what they were). Set to
+  a number, a specialist is shown only that many of the newest chat messages
+  Jarvis has already looked at in an earlier turn. Messages it has not
+  looked at yet, the newest message, and an older message that a shown one
+  replies to are always shown. What is left out is counted in the same
+  "older chat messages are not shown" line. The router's prompt is not
+  changed.
 - `max_knowledge_chars`: knowledge documents, left out whole (see SOP expert).
 - `max_search_results`, `max_search_result_chars`: web results shown to
   the answer step.

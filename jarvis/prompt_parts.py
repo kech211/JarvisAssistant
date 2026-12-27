@@ -196,6 +196,10 @@ def user_prompt(business: Business, store: BusinessStore, trigger: IncomingMessa
     # Too long? Leave out the oldest chat lines first (never the trigger),
     # and only when that is not enough, show fewer open tasks.
     task_cap, dropped = caps["max_open_tasks"], 0
+    earlier = caps.get("max_earlier_messages")  # a trial, off unless set; never for the router
+    if earlier is not None and not brief:
+        shown = _without_old_read_messages(rows, trigger.message_id, int(earlier))
+        rows, dropped = shown, len(rows) - len(shown)
     while True:
         text = "\n\n".join(top + _tasks_and_chat(business, store, trigger, today, rows, dropped, task_cap, caps, brief))
         oldest = next((n for n, r in enumerate(rows) if r["message_id"] != trigger.message_id), None)
@@ -205,6 +209,17 @@ def user_prompt(business: Business, store: BusinessStore, trigger: IncomingMessa
             rows, dropped = rows[:oldest] + rows[oldest + 1:], dropped + 1
         else:
             task_cap //= 2
+
+
+def _without_old_read_messages(rows: list[dict[str, Any]], trigger_id: str, keep: int) -> list[dict[str, Any]]:
+    """The rows without the messages Jarvis already looked at in an earlier
+    turn (`decided`), except the newest `keep` of them. Messages not yet
+    looked at and the trigger always stay, and so does an older message
+    that a shown one replies to: a quoted message must stay readable."""
+    read = [n for n, r in enumerate(rows) if r["decided"] and r["message_id"] != trigger_id]
+    hidden = set(read[:len(read) - keep] if keep < len(read) else [])
+    quoted = {r["reply_to"] for n, r in enumerate(rows) if n not in hidden and r["reply_to"]}
+    return [r for n, r in enumerate(rows) if n not in hidden or r["message_id"] in quoted]
 
 
 def _tasks_and_chat(business: Business, store: BusinessStore, trigger: IncomingMessage, today: date,
