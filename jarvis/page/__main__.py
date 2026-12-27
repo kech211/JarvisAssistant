@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from jarvis.context import Registry
+from jarvis.health import read_health
 from jarvis.locations import businesses_dir
 from jarvis.page import demo
 from jarvis.page.config import load_page_config
@@ -53,6 +54,25 @@ def read_connection(path: Path | None, now: datetime, started: datetime | None =
                           listening_only=connected and data.get("state") == "listening_only")
     except (ValueError, OSError, AttributeError, TypeError):
         return Connection(False, starting=starting)
+
+
+def health_reader(db: Path | str, every: timedelta = timedelta(seconds=60)):
+    """A function `(now) -> Health or None` for the alarm rows of the page.
+    It looks at most once a minute, however often the page is drawn, and
+    gives None instead of failing: the page is then drawn without those rows."""
+    last: list = [None, None]  # when it last looked, and what it saw
+
+    def read(now: datetime):
+        if str(db) == ":memory:":
+            return None  # a pretend store: there is no data folder to look in
+        if last[0] is None or now - last[0] >= every:
+            last[0] = now
+            try:
+                last[1] = read_health(Path(db), Path(db).parent, now)
+            except Exception:
+                last[1] = None
+        return last[1]
+    return read
 
 
 def missing_settings() -> list[str]:
@@ -108,8 +128,10 @@ def main(argv: list[str] | None = None) -> int:
             print("Jarvis can open the Sheet. Tabs: " + (", ".join(sheet.read()) or "(none yet)"))
             return 0
         store = Store(args.db)
+        health = health_reader(args.db)
         if args.once:
-            report = sync_once(registry, store, sheet, now, config, connection=read_connection(status_file, now))
+            report = sync_once(registry, store, sheet, now, config, connection=read_connection(status_file, now),
+                               health=health(now))
             print(f"saved {len(report.applied)} edits, {len(report.conflicts)} clashes, {len(report.rejected)} "
                   f"refused, page {'redrawn' if report.wrote else 'left as it was'}"
                   + (f", sheet problem: {report.error}" if report.error else ""))
@@ -119,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
     except SheetError as problem:
         print(f"Sheet problem: {problem}")
         return 1
-    run_forever(registry, store, sheet, config, every_seconds=args.every, settings=settings,
+    run_forever(registry, store, sheet, config, every_seconds=args.every, settings=settings, health=health,
                 connection=lambda: read_connection(status_file, datetime.now(timezone.utc), started=now))
     return 0
 

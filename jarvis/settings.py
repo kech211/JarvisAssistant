@@ -35,6 +35,14 @@ DEFAULT_CAPS = {
     "sqlite_busy_timeout_ms": 5000,  # how long a write waits when another program holds the database
 }
 CACHE_TTLS = ("5m", "1h", "off")
+# How long Jarvis waits for the model API, used when settings.json leaves "api" (or a part of it) out.
+# One request that hangs would otherwise hold up every message behind it.
+DEFAULT_API = {
+    "timeout_seconds": 90,  # one request; after this it counts as failed
+    "max_attempts": 2,  # the first try and at most one more, only for trouble that passes (see anthropic_client.py)
+    "retry_wait_seconds": 2,  # the pause before the second try
+    "total_seconds": 200,  # the whole call, with every try and pause: never longer than this
+}
 
 
 @dataclass
@@ -49,6 +57,8 @@ class Settings:
     prices: dict[str, dict[str, float]] = field(default_factory=dict)
     # USD for each web search the search step makes ("web_search_per_use" in the prices table), on top of its tokens.
     web_search_per_use: float = 0.0
+    # The time limits for one model call: see DEFAULT_API.
+    api: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_API))
 
 
 def load_settings(root: Path | str) -> Settings:
@@ -63,7 +73,10 @@ def load_settings(root: Path | str) -> Settings:
     _check_whole_number(caps, "max_web_searches_per_lookup", 1, 3)
     _check_whole_number(caps, "max_web_lookups_per_day", 0, None)
     prices = dict(data.get("prices", {}))
+    api = {**DEFAULT_API, **data.get("api", {})}
+    _check_api(api)
     return Settings(
+        api=api,
         cache_ttl=cache_ttl,
         web_search_per_use=float(prices.pop("web_search_per_use", 0)),  # a fee per search, not a model
         prices={model: dict(price) for model, price in prices.items()},
@@ -79,3 +92,21 @@ def _check_whole_number(caps: dict[str, Any], name: str, lowest: int, highest: i
     if type(value) is not int or value < lowest or (highest is not None and value > highest):
         allowed = f"{lowest} to {highest}" if highest is not None else f"{lowest} or more"
         raise ValueError(f"settings.json: caps.{name} is {value!r}; use a whole number, {allowed}")
+
+
+def _check_api(api: dict[str, Any]) -> None:
+    """A wrong time limit is said at the start, not found out on the first slow request."""
+    def number(value: Any) -> bool:
+        return type(value) in (int, float)
+
+    wrong = None
+    if not number(api["timeout_seconds"]) or api["timeout_seconds"] <= 0:
+        wrong = ("timeout_seconds", "a number of seconds above 0")
+    elif type(api["max_attempts"]) is not int or api["max_attempts"] < 1:
+        wrong = ("max_attempts", "a whole number, 1 or more")
+    elif not number(api["retry_wait_seconds"]) or api["retry_wait_seconds"] < 0:
+        wrong = ("retry_wait_seconds", "a number of seconds, 0 or more")
+    elif not number(api["total_seconds"]) or api["total_seconds"] <= 0:
+        wrong = ("total_seconds", "a number of seconds above 0")
+    if wrong:
+        raise ValueError(f"settings.json: api.{wrong[0]} is {api[wrong[0]]!r}; use {wrong[1]}")

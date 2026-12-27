@@ -11,6 +11,7 @@ Nothing here sends anything to WhatsApp; replies only land in `outbox`.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,11 @@ def _wall_clock() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _stopwatch() -> float:
+    """Seconds on a clock that only runs forward, to time a model call. Its own function so that tests can set it."""
+    return time.monotonic()
+
+
 class BudgetExceeded(ModelError):
     """One message tried to use more model calls than settings allow."""
 
@@ -64,28 +70,35 @@ class _Meter:
         if self.calls >= self._cap:
             raise BudgetExceeded(f"call budget of {self._cap} per message reached before '{role}'")
         self.calls += 1
+        started = _stopwatch()
         try:
             answer = self._model.complete(role=role, system=system, user=user, schema=schema)
         except Exception as err:
             # A failed call is logged too. When the model did answer (cut off,
-            # not JSON) the client hangs what it cost on the error as `usage`.
-            self._log(role, getattr(err, "usage", None), ok=False)
+            # not JSON) the client hangs what it cost on the error as `usage`,
+            # and how often it tried and how long it took as `attempts` and `seconds`.
+            self._log(role, getattr(err, "usage", None), ok=False, started=started,
+                      attempts=getattr(err, "attempts", 1), seconds=getattr(err, "seconds", 0))
             raise
         if not isinstance(answer, ModelReply) or not isinstance(answer.data, dict):
-            self._log(role, answer if isinstance(answer, ModelReply) else None, ok=False)
+            self._log(role, answer if isinstance(answer, ModelReply) else None, ok=False, started=started)
             raise ModelError(f"'{role}' returned something that is not a JSON object")
-        self._log(role, answer, ok=True)
+        self._log(role, answer, ok=True, started=started)
         return answer
 
-    def _log(self, role: str, used: ModelReply | None, ok: bool) -> None:
+    def _log(self, role: str, used: ModelReply | None, ok: bool, started: float, attempts: int | None = None,
+             seconds: float | None = None) -> None:
         used = used if isinstance(used, ModelReply) else ModelReply(data={})
+        attempts = attempts or used.attempts or 1
+        # The client's own count of the seconds when it gave one; else the time measured here.
+        seconds = seconds or used.seconds or round(_stopwatch() - started, 3)
         self.input_tokens += used.input_tokens
         self.output_tokens += used.output_tokens
         self._store.log_model_call(message_id=self._message_id, role=role,
                                    model=used.model or self._models.get(role, ""),
                                    input_tokens=used.input_tokens, output_tokens=used.output_tokens,
                                    cached_tokens=used.cached_tokens, cache_write_tokens=used.cache_write_tokens,
-                                   ok=ok, at=self._at)
+                                   ok=ok, at=self._at, attempts=attempts, seconds=seconds)
 
 
 class _SearchMeter:
@@ -118,7 +131,8 @@ class _SearchMeter:
                                        cached_tokens=request.get("cached_tokens", 0),
                                        cache_write_tokens=request.get("cache_write_tokens", 0),
                                        ok=request.get("ok", True), web_searches=request.get("web_searches", 0),
-                                       at=self._at)
+                                       at=self._at, attempts=request.get("attempts", 1),
+                                       seconds=request.get("seconds") or None)
 
 
 class Jarvis:
@@ -155,9 +169,13 @@ class Jarvis:
         result.status = "quiet"
         at = msg.sent_at.isoformat(timespec="seconds")
         caps = self.settings.caps
-        meter = _Meter(self.model, bs, msg.message_id, int(caps["max_model_calls_per_message"]), at,
+        # A model or searcher that keeps a spending limit per business (the WhatsApp
+        # connection's budget) is told which business this message belongs to.
+        model, searcher = (thing.for_business(found.business.key) if hasattr(thing, "for_business") else thing
+                           for thing in (self.model, self.searcher))
+        meter = _Meter(model, bs, msg.message_id, int(caps["max_model_calls_per_message"]), at,
                        self.settings.models)
-        searches = _SearchMeter(self.searcher, bs, msg.message_id, int(caps["max_search_calls_per_message"]), at)
+        searches = _SearchMeter(searcher, bs, msg.message_id, int(caps["max_search_calls_per_message"]), at)
         try:
             # Today's routine duties become ordinary open tasks first (fixed
             # code, no model call), so the Assistant sees them when someone

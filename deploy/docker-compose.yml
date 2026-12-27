@@ -16,3 +16,22 @@ services:
     mem_limit: 300m
     logging:
       options: {max-size: "5m", max-file: "3"}
+  # Mails the owner when something is wrong and makes the daily backup. It
+  # only reads the database, sends no WhatsApp message and calls no model.
+  guard:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    env_file: ../.env          # the mail and backup settings, see deploy/env.example
+    # entrypoint, not command: the image's own entrypoint is the WhatsApp program
+    entrypoint: ["python", "-m", "jarvis.guard", "--db", "/app/data/jarvis.db", "--data", "/app/data",
+                 "--backups", "/app/backups", "--local", "/app/local"]
+    command: []
+    volumes:
+      - ../local:/app/local:ro
+      - ../data:/app/data          # read-write: SQLite needs it to copy a database that is in use
+      - ../backups:/app/backups    # backups stay out of the live data folder
+    mem_limit: 150m
+    logging:
+      options: {max-size: "5m", max-file: "3"}

@@ -11,7 +11,7 @@ message.
 
 | Tab | What is on it |
 |---|---|
-| Hari ini (Today) | Jarvis status, a short summary per business, page problems of the last day, then open tasks that are late, due today, pushed today or silent, then routine duties ("🔁 Rutin"), then "maybe a task?" |
+| Hari ini (Today) | Jarvis status (with "down since" when not connected), AI cost, last backup, a short summary per business, page problems of the last day, then open tasks that are late, due today, pushed today or silent, then routine duties ("🔁 Rutin"), then "maybe a task?" |
 | Semua tugas (All tasks) | Every open task, routine duties last |
 | Selesai (Done) | Tasks closed in the last 7 days, with a "reopen" box |
 | Catatan Jarvis (Jarvis notes) | Everything Jarvis could not do in the last 14 days |
@@ -240,6 +240,33 @@ trouble has passed, so a quiet log means all is well.
 
 No file: "not connected yet". A file older than five minutes counts as not
 connected, so a crashed connection never looks healthy.
+
+## The alarm rows
+
+Right under "Halaman dicek" the first tab has rows that are hard to miss
+when something is wrong. They come from one read-only look,
+`jarvis.health.read_health` (the same look the guard mails from, see
+`docs/whatsapp-connection.md`), taken at most once a minute.
+
+| Row | Normal | In the red warning style |
+|---|---|---|
+| Jarvis | 🟢 terhubung | "🔴 TIDAK terhubung ke WhatsApp. Terputus sejak 26-12 14:21, sudah 3 jam. Pesan selama itu tidak terbaca" |
+| Biaya AI | "$0.91 dari $4.00" | from 80% of the limit: "$3.40 dari $4.00 (85%)"; at the limit: "(BATAS TERCAPAI)" |
+| (one row per business that has a limit of its own) | "Alpha: $0.40 dari $2.00" | the same, per business |
+| Cadangan | "terakhir berhasil 5 Jan 03:00" | "BELUM ADA", "TERLAMBAT: ..." (older than 36 hours), "GAGAL: ...", or "(salinan lewat email gagal)" |
+
+- "Halaman dicek" stays the fourth row; the new rows come after it, so the
+  one-cell heartbeat (`HEARTBEAT_ROW`, `HEARTBEAT_COL`) is where it was.
+- "Since when" shows only while the status line itself says not connected
+  (not while connected, and not in the two minutes after a restart).
+- The duration moves in big steps (under an hour: ten-minute steps; then
+  whole hours; from two days: whole days), so a long outage rewrites the
+  Sheet about once an hour and not every round.
+- The rows hold times and numbers only. Nothing from a chat.
+- When the look fails, or a row cannot be drawn, the page is drawn exactly
+  as before these rows existed. The rows can never stop the page.
+- The words are in `WORDS` (`down_since`, `spending`, `backup` and the keys
+  next to them), in both languages.
 
 ## Not built yet
 

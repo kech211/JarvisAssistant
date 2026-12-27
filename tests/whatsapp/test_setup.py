@@ -111,14 +111,19 @@ def test_status_command_prints_one_clear_line(tmp_path, capsys):
 def test_the_spending_cap_stops_model_calls_and_survives_a_restart(tmp_path, caplog):
     from jarvis.models import ScriptedClient
     from jarvis.types import ModelError, ModelReply
-    from jarvis.whatsapp.budget import Budget, BudgetedClient, cost_usd
+    from jarvis.settings import load_settings
+    from jarvis.whatsapp.budget import Budget, BudgetedClient, charge
     from jarvis.whatsapp.state import State
     from jarvis.whatsapp.status import read_status
+    from tests.conftest import REPO
+
+    def cost_usd(model, input_tokens, output_tokens, **more):  # at the prices of the shipped settings.json
+        return charge(load_settings(REPO), model=model, input_tokens=input_tokens, output_tokens=output_tokens, **more)
 
     assert cost_usd("claude-sonnet-5-6", 1_000_000, 0) == 2.0 and cost_usd("claude-haiku-5-5", 0, 1_000_000) == 0.5
     assert cost_usd("claude-sonnet-5-6", 1_000_000, 0, cached_tokens=1_000_000) == pytest.approx(0.10)
-    assert cost_usd("claude-sonnet-5-6", 1_000_000, 0, cache_write_tokens=1_000_000) == pytest.approx(4.0), "writes: dearest rate"
-    assert cost_usd("some-new-model", 1_000_000, 0) > cost_usd("claude-opus-5-6", 1_000_000, 0), "unknown is never cheap"
+    assert cost_usd("claude-sonnet-5-6", 1_000_000, 0, cache_write_tokens=1_000_000) == pytest.approx(2.5), "writes: the cache-write price"
+    assert cost_usd("some-new-model", 1_000_000, 0) > cost_usd("claude-sonnet-5-6", 1_000_000, 0), "unknown is never cheap"
     db = tmp_path / "j.db"
     big = ModelReply(data={}, model="claude-sonnet-5-6", input_tokens=100_000, output_tokens=5_000)  # $0.25
     client = BudgetedClient(ScriptedClient(lambda *a: big), Budget(State(db), 0.50))

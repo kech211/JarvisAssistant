@@ -1,6 +1,6 @@
 """Command line of the WhatsApp connection.
 
-  python -m jarvis.whatsapp discover --business cke --group-name Taktis
+  python -m jarvis.whatsapp discover --business example-toko --group-name Staff
       Listen only. Finds the ids of the test group and its members and writes
       local/whatsapp.json and local/ids.json (with sending switched off).
   python -m jarvis.whatsapp run
@@ -75,30 +75,51 @@ def main(argv: list[str] | None = None) -> int:
 
 def run(args: argparse.Namespace) -> int:
     from jarvis import locations, sim
-    from jarvis.whatsapp.budget import Budget, BudgetedClient, BudgetedSearcher
     from jarvis.whatsapp.connection import Connection
-    from jarvis.whatsapp.state import State
 
     root = Path(args.root)
     cfg = load_config(root)
-    try:
-        limit = float(os.environ.get("JARVIS_SPEND_LIMIT_USD") or 5)
-    except ValueError:
-        raise ConfigError("JARVIS_SPEND_LIMIT_USD must be a number") from None
+    spending_limits(os.environ)  # a wrongly typed limit stops the start here, before anything is connected
     check_model_key()
     waha = Waha(cfg.waha_url, cfg.api_key, cfg.session, cfg.listen_groups)
     late = [n.strip() for n in os.environ.get("JARVIS_SETUP_NAMES", "").split(",") if n.strip()]
     businesses = args.businesses or locations.businesses_dir(root)
     learn.label_unnamed(root, businesses, cfg.listen_groups, waha, late)  # before the people are read below
     jarvis = sim.build(root, args.db, "anthropic", businesses)
-    budget = Budget(State(args.db), limit)
-    jarvis.model = BudgetedClient(jarvis.model, budget, jarvis.settings.models)
-    jarvis.searcher = BudgetedSearcher(jarvis.searcher, budget)
+    budget = put_under_budget(jarvis, args.db, os.environ)
+    own = "".join(f" Business {key}: ${budget.spent(key):.2f} of ${usd:.2f}."
+                  for key, usd in sorted(budget.limits.items()))
     print(f"Jarvis is starting. Sending is {'OFF (dry run)' if cfg.dry_run else 'ON'}."
-          f" Model spending so far ${budget.spent():.2f} of ${limit:.2f}.", flush=True)
+          f" Model spending so far ${budget.spent():.2f} of ${budget.limit:.2f}.{own}", flush=True)
     threading.Thread(target=_log_costs_daily, args=(root, args.db), daemon=True, name="cost-log").start()
     Connection(jarvis, cfg, waha, args.db, learn_names=late).run_forever()
     return 0
+
+
+def spending_limits(env: Any, known: Any = None) -> tuple[float, dict[str, float]]:
+    """The overall cap (JARVIS_SPEND_LIMIT_USD, 5 dollars when not set) and
+    the limits per business (JARVIS_SPEND_LIMITS_USD, none when not set)."""
+    from jarvis.whatsapp.budget import parse_limits
+    try:
+        limit = float(env.get("JARVIS_SPEND_LIMIT_USD") or 5)
+    except ValueError:
+        raise ConfigError("JARVIS_SPEND_LIMIT_USD must be a number") from None
+    return limit, parse_limits(env.get("JARVIS_SPEND_LIMITS_USD"), known)
+
+
+def put_under_budget(jarvis: Any, db: str, env: Any) -> Any:
+    """Wrap Jarvis's model and web search in the spending limits and return
+    the Budget. The running totals live in the data file `db`."""
+    from jarvis.whatsapp.budget import Budget, BudgetedClient, BudgetedSearcher
+    from jarvis.whatsapp.state import State
+
+    keys = [business.key for business in jarvis.registry.all()]
+    limit, limits = spending_limits(env, known=keys)
+    budget = Budget(State(db), limit, settings=jarvis.settings, limits=limits, calls=jarvis.store.all_model_calls,
+                    businesses=keys, recount=env.get("JARVIS_SPEND_RECOUNT"))
+    jarvis.model = BudgetedClient(jarvis.model, budget, jarvis.settings.models)
+    jarvis.searcher = BudgetedSearcher(jarvis.searcher, budget)
+    return budget
 
 
 def seal(args: argparse.Namespace) -> int:
@@ -120,8 +141,9 @@ def seal(args: argparse.Namespace) -> int:
 
 
 def cost_report(root: Path, db: str) -> str:
-    """What the model calls have cost so far: numbers per role only, no
-    message text and no names."""
+    """What the model calls have cost so far: the table per role, then the
+    detail (per business, group, role and model, and what the calls led
+    to). Numbers only: no message text, no names, no group or message ids."""
     from jarvis import costs
     from jarvis.settings import load_settings
     from jarvis.store import Store
@@ -129,7 +151,12 @@ def cost_report(root: Path, db: str) -> str:
     settings = load_settings(root)
     store = Store(db, busy_timeout_ms=int(settings.caps["sqlite_busy_timeout_ms"]))
     try:
-        return costs.report(costs.summarize(store, settings), "Jarvis model costs, all time")
+        table = costs.report(costs.summarize(store, settings), "Jarvis model costs, all time")
+        try:  # the detail is new and larger: a fault in it must not cost the table above
+            detail = costs.detail_report(costs.detail(store, settings))
+        except Exception as err:
+            detail = f"The detailed cost report could not be made ({type(err).__name__})."
+        return f"{table}\n\n{detail}"
     finally:
         store.close()
 
@@ -149,7 +176,7 @@ def check_model_key() -> None:
         raise ConfigError("ANTHROPIC_API_KEY must be set in the environment")
     import anthropic
     try:
-        anthropic.Anthropic().models.list(limit=1)
+        anthropic.Anthropic(max_retries=0, timeout=30).models.list(limit=1)  # a hanging check must not block the start
     except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
         raise ConfigError("the Claude key was REFUSED: it is wrong, expired or switched off") from None
     except anthropic.APIError as err:

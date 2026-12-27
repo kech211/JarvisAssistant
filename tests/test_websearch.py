@@ -39,7 +39,8 @@ def searcher(*responses, **caps):
     sdk = FakeSDK(*responses)
     settings = Settings(models={"searcher": "test-search-model"}, max_output_tokens={"searcher": 1234})
     settings.caps.update(caps)
-    return AnthropicWebSearcher(settings, sdk=sdk), sdk
+    # A clock that stands still and a pause that takes no time: no test waits, and every request takes 0 seconds.
+    return AnthropicWebSearcher(settings, sdk=sdk, sleep=lambda seconds: None, clock=lambda: 0.0), sdk
 
 
 def test_fixed_and_no_searcher():
@@ -65,7 +66,7 @@ def test_the_real_search_sends_only_the_query_and_uses_the_server_side_tool():
 def used(input_tokens, output_tokens, ok=True, web_searches=0):
     """One API request as the searcher records it for the call log."""
     return {"input_tokens": input_tokens, "output_tokens": output_tokens, "cached_tokens": 0,
-            "cache_write_tokens": 0, "web_searches": web_searches, "ok": ok}
+            "cache_write_tokens": 0, "web_searches": web_searches, "ok": ok, "attempts": 1, "seconds": 0.0}
 
 
 def test_the_number_of_searches_per_lookup_comes_from_settings_and_the_model_is_told_to_search_once():
@@ -123,11 +124,12 @@ def test_a_search_that_fails_is_a_model_error_and_its_cost_is_still_known():
     with pytest.raises(ModelError, match="JSON"):
         s.search("q")
     assert s.last_usage["requests"] == [used(40, 9, ok=False)]  # answered and paid for, but unusable
-    s, _ = searcher(anthropic.APIConnectionError(request=None))
+    s, sdk = searcher(anthropic.APIConnectionError(request=None), anthropic.APIConnectionError(request=None))
     with pytest.raises(ModelError, match="connection"):
         s.search("q")
-    assert s.last_usage == {"model": "test-search-model", "input_tokens": 0, "output_tokens": 0,
-                            "web_searches": 0, "requests": [used(0, 0, ok=False)]}  # the request was made
+    assert len(sdk.requests) == 2 and sdk.requests[0]["timeout"] == 90  # tried once more, each time with the timeout
+    assert s.last_usage == {"model": "test-search-model", "input_tokens": 0, "output_tokens": 0, "web_searches": 0,
+                            "requests": [{**used(0, 0, ok=False), "attempts": 2, "maybe_billed": False}]}  # the request was made
     s, _ = searcher(response("", stop="pause_turn", tokens=(30, 5)), RuntimeError("boom"))
     with pytest.raises(RuntimeError):
         s.search("q")

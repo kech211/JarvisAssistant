@@ -89,10 +89,21 @@ class ModelReply:
     output_tokens: int = 0
     cached_tokens: int = 0  # read from the prompt cache (part of input_tokens)
     cache_write_tokens: int = 0  # written to the prompt cache (part of input_tokens)
+    attempts: int = 1  # how many requests it took (2 when the first one failed and was tried again)
+    seconds: float = 0.0  # how long the whole call took, with every try and pause; 0 when not measured
 
 
 class ModelError(Exception):
-    """The model call failed or returned something unusable."""
+    """The model call failed or returned something unusable.
+
+    A client may say more about the failure by setting these on the error:
+    how many requests were made, how long it all took, and whether the model
+    may have run (and been charged) although no usable answer came back.
+    `maybe_billed` stays None when the client does not know."""
+
+    attempts: int = 1
+    seconds: float = 0.0
+    maybe_billed: bool | None = None
 
 
 class MissingReply(ModelError):

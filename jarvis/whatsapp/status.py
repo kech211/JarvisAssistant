@@ -1,6 +1,6 @@
 """The simple signal: is Jarvis connected?
 
-Kevin's page (or anyone) calls `read_status(db_path)` and gets one clear
+The owner's page (or anyone) calls `read_status(db_path)` and gets one clear
 state and one sentence. It only reads; it works while Jarvis is running and
 also when Jarvis is not running at all (that is then the answer).
 """

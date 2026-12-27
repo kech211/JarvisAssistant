@@ -45,6 +45,7 @@
     "free_route": true,
     "sqlite_busy_timeout_ms": 5000
   },
+  "api": {"timeout_seconds": 90, "max_attempts": 2, "retry_wait_seconds": 2, "total_seconds": 200},
   "prices": {
     "web_search_per_use": 0.01,
     "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125},

@@ -11,8 +11,10 @@
 # only joins it; WAHA's project is not changed. Jarvis keeps its own
 # network as well, for the way out to Claude and GitHub.
 #
-# Two programs share the data: "jarvis" (WhatsApp) and "page" (the owner's
-# Google Sheet). The page waits quietly until its two settings are there.
+# Three programs share the data: "jarvis" (WhatsApp), "page" (the owner's
+# Google Sheet; waits quietly until its two settings are there) and "guard"
+# (mails the owner when something is wrong, makes the daily backup; it only
+# reads the database, sends no WhatsApp message and calls no model).
 #
 # Environment to set in the panel (never in this file):
 #   JARVIS_COMMIT             the commit to run (full hash)
@@ -23,7 +25,14 @@
 #   JARVIS_BUNDLE_KEY         opens deploy/business-bundle.sealed, which then replaces the line above
 #   JARVIS_DRY_RUN            true = listen only, false = may answer
 #   JARVIS_SPEND_LIMIT_USD    hard cap on model spending, in dollars (default 5)
+#   JARVIS_SPEND_LIMITS_USD   optional caps per business: "alpha=3,beta=1.5"
+#   JARVIS_SPEND_RECOUNT      optional, see docs/whatsapp-connection.md
 #   JARVIS_SHEET_ID, JARVIS_SHEET_KEY_JSON   the owner's page; leave empty to keep it off
+#   JARVIS_PROJECT_LABEL      name in mail subjects, to tell installs apart (Live, Lab)
+#   JARVIS_SMTP_HOST, JARVIS_SMTP_PORT, JARVIS_SMTP_USER, JARVIS_SMTP_PASSWORD,
+#   JARVIS_ALERT_EMAIL_TO, JARVIS_ALERT_EMAIL_FROM   alert mails; leave empty to keep them off
+#   JARVIS_BACKUP_KEY         seals the backups (empty: JARVIS_BUNDLE_KEY is used)
+#   JARVIS_BACKUP_EMAIL_TO    also mail each sealed backup there; empty = off
 x-start: &start
   image: python:3.13-slim
   restart: unless-stopped
@@ -67,6 +76,8 @@ services:
       JARVIS_BUNDLE_KEY: ${JARVIS_BUNDLE_KEY:-}
       JARVIS_DRY_RUN: ${JARVIS_DRY_RUN:-true}
       JARVIS_SPEND_LIMIT_USD: ${JARVIS_SPEND_LIMIT_USD:-5}
+      JARVIS_SPEND_LIMITS_USD: ${JARVIS_SPEND_LIMITS_USD:-}
+      JARVIS_SPEND_RECOUNT: ${JARVIS_SPEND_RECOUNT:-}
     networks: [default, waha]
     volumes:
       - jarvis_local:/app/local   # ids, whatsapp.json, private business folders
@@ -84,6 +95,28 @@ services:
     volumes:
       - jarvis_local:/app/local:ro
       - jarvis_data:/app/data
+  guard:
+    <<: *start
+    mem_limit: 150m
+    environment:
+      PYTHONUNBUFFERED: "1"
+      JARVIS_RUN: jarvis.guard --db /app/data/jarvis.db --data /app/data --backups /app/backups --local /app/local
+      JARVIS_REPO: ${JARVIS_REPO:-kech211/JarvisAssistant}
+      JARVIS_COMMIT: ${JARVIS_COMMIT}
+      JARVIS_PROJECT_LABEL: ${JARVIS_PROJECT_LABEL:-}
+      JARVIS_BACKUP_KEY: ${JARVIS_BACKUP_KEY:-}
+      JARVIS_BUNDLE_KEY: ${JARVIS_BUNDLE_KEY:-}
+      JARVIS_BACKUP_EMAIL_TO: ${JARVIS_BACKUP_EMAIL_TO:-}
+      JARVIS_SMTP_HOST: ${JARVIS_SMTP_HOST:-}
+      JARVIS_SMTP_PORT: ${JARVIS_SMTP_PORT:-}
+      JARVIS_SMTP_USER: ${JARVIS_SMTP_USER:-}
+      JARVIS_SMTP_PASSWORD: ${JARVIS_SMTP_PASSWORD:-}
+      JARVIS_ALERT_EMAIL_TO: ${JARVIS_ALERT_EMAIL_TO:-}
+      JARVIS_ALERT_EMAIL_FROM: ${JARVIS_ALERT_EMAIL_FROM:-}
+    volumes:
+      - jarvis_local:/app/local:ro
+      - jarvis_data:/app/data        # read-write: SQLite needs it to copy a database that is in use
+      - jarvis_backups:/app/backups  # a volume of its own: backups never sit next to the live database
 networks:
   waha:
     external: true
@@ -91,3 +124,4 @@ networks:
 volumes:
   jarvis_local:
   jarvis_data:
+  jarvis_backups:

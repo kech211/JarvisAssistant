@@ -35,8 +35,11 @@ text are stored as history only; edits and deletions are ignored.
   `jarvis/whatsapp/config.py`.
 - `local/ids.json` (git-ignored): the real WhatsApp ids, see the README.
 
-- Environment, optional: `JARVIS_DRY_RUN` (true/false, wins over the file)
-  and `JARVIS_SPEND_LIMIT_USD` (default 5).
+- Environment, optional: `JARVIS_DRY_RUN` (true/false, wins over the file),
+  `JARVIS_SPEND_LIMIT_USD` (default 5), `JARVIS_SPEND_LIMITS_USD` (a limit
+  per business, by business key: `alpha=3,beta=1.5`) and
+  `JARVIS_SPEND_RECOUNT` (see `jarvis/whatsapp/budget.py`).
+- The guard's settings (mail, backups) are listed under "The guard" below.
 
 `dry_run` is true unless set to false: Jarvis listens, decides and saves, and
 sends nothing. Outbox rows end as `dry_run`.
@@ -153,3 +156,102 @@ not fetch them afterwards. It stores nothing of them, saves no task from
 them and never answers them later. What it does: shortly after it listens
 again it writes a note for the owner's page with the start and end of the
 gap, one note per gap.
+
+## The guard: alarms and backups
+
+On 26 December 2026 Jarvis was cut off from WAHA for 24 hours and nobody
+noticed. The guard is the answer: `jarvis/guard.py`, one small program of
+its own next to "jarvis" and "page" (service `guard` in
+`deploy/docker-compose.hostinger.yml`), so it still works when Jarvis has
+stopped.
+
+```
+python -m jarvis.guard --db /app/data/jarvis.db --data /app/data --backups /app/backups --local /app/local
+```
+
+What it does:
+
+- **Once a minute, one look** (`jarvis.health.read_health`): the connection
+  state above, spending against its limits, the last backup, and messages
+  that were received but have waited more than 10 minutes. Between looks it
+  sleeps.
+- **Mail to the owner** when something is wrong (`jarvis/notify.py`):
+
+  | What | Mailed |
+  |---|---|
+  | Not running, WAHA not reachable, WhatsApp number offline (one incident, whichever of the three it is) | after it has lasted 10 minutes |
+  | Messages waiting undecided for more than 10 minutes; data file unreadable | after 10 minutes |
+  | Spending limit reached (overall or one business); backup failed; no good backup for 36 hours | at once |
+  | Spending at 80% of a limit; the backup copy by email failed | at once, as a warning, one time |
+
+  One mail per incident, one reminder every 24 hours while it lasts, and
+  one "RECOVERED" mail with the duration when it is over (for an outage it
+  says that messages written in that time were not read). A mail that
+  cannot be sent is kept and tried again every minute. The subject starts
+  with `[Jarvis <label>]`. Mails hold fixed sentences, times in WIB and
+  numbers: no chat text, no names, no ids.
+- **A backup every 24 hours**, and one at start when the last good one is
+  older than 20 hours (`jarvis/backup.py`): a consistent copy of the
+  database plus `local/ids.json`, `local/whatsapp.json` and
+  `local/learning.json`, sealed with a key and kept in a volume of its own
+  (`jarvis_backups`), apart from the live database. The newest of each of
+  the last 14 days and 8 weeks are kept. A backup that failed is tried again
+  after an hour.
+- **It never** sends a WhatsApp message, calls a model, or changes the
+  Jarvis database. Its own notes are `alerts.json` and `backup.json` in the
+  data folder. The owner's page shows the same facts (PAGE.md, "The alarm
+  rows").
+
+The log stays quiet: one line at start, then a line only when something
+changes (`PROBLEM: ...`, `RECOVERED: ...`, `Backup made ...`). Without the
+mail settings the guard still watches and writes these lines; it says once
+that mail is off.
+
+Settings (environment; all optional, empty = that part is off):
+
+| Setting | Meaning |
+|---|---|
+| `JARVIS_PROJECT_LABEL` | Name in mail subjects, to tell installs apart: `Live`, `Lab`. |
+| `JARVIS_SMTP_HOST`, `JARVIS_SMTP_USER`, `JARVIS_SMTP_PASSWORD` | The mail account alerts are sent from. All three, plus the next one, switch mail on. |
+| `JARVIS_ALERT_EMAIL_TO` | Who gets the alerts. Several addresses with commas. |
+| `JARVIS_SMTP_PORT` | 587 (default, STARTTLS) or 465 (SSL). |
+| `JARVIS_ALERT_EMAIL_FROM` | Sender shown. Default: the user. |
+| `JARVIS_BACKUP_KEY` | Seals the backups. Empty: `JARVIS_BUNDLE_KEY` is used. With neither, no backup is made and the guard reports "the backup failed". |
+| `JARVIS_BACKUP_EMAIL_TO` | Also mail each sealed backup file there, as a copy off the server. Files over 20 MB are not mailed (reported as a warning). Needs the mail settings. |
+
+Keep a copy of the backup key somewhere off the server. Without the key no
+backup can be opened, by anyone.
+
+### Restore a backup, step by step
+
+Nothing here touches the running Jarvis until step 4.
+
+1. Find the backup. In the guard container:
+   `python -m jarvis.backup list --dest /app/backups`. Or take the file
+   from the backup mail.
+2. Check it: `python -m jarvis.backup verify --file <the file>`. The key is
+   read from `JARVIS_BACKUP_KEY` (or `JARVIS_BUNDLE_KEY`) in the
+   environment, never typed into the command.
+3. Unpack it into a new, empty folder:
+   `python -m jarvis.backup restore --file <the file> --to /app/backups/restored`.
+   This writes `restored/jarvis.db` and `restored/local/` (ids.json and the
+   others). Look at it: `python -m jarvis.whatsapp status` with `--db`
+   pointing there, or open it with any SQLite tool.
+4. Stop the whole Jarvis project (all three programs), so nothing has the
+   database open.
+5. Swap the file: move the old `jarvis.db` aside under another name (do
+   not delete it yet), delete `jarvis.db-wal` and `jarvis.db-shm` next to
+   it if they exist, and move the restored `jarvis.db` into the data
+   volume. Put the files of `restored/local/` back only if they were lost
+   too.
+6. Start the project. The page should say connected within about two
+   minutes. Messages written between the backup and now are not in it.
+
+### Rolling this change back
+
+The guard, the alarm rows and the backups add files (`alerts.json`,
+`backup.json`, the `jarvis_backups` volume) and change no table of the
+database. To go back: redeploy commit `1dfef99` with the compose file of
+that commit. The data stays compatible and the two extra files are simply
+ignored. The `jarvis_backups` volume can stay; it is not used by the old
+version.

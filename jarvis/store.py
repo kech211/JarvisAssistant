@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS model_calls (
   id INTEGER PRIMARY KEY, business TEXT NOT NULL, message_id TEXT, role TEXT, model TEXT,
   input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, at TEXT,
   cache_write_tokens INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 1,
-  web_searches INTEGER NOT NULL DEFAULT 0);
+  web_searches INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 1, seconds REAL);
 CREATE TABLE IF NOT EXISTS routine_runs (
   business TEXT NOT NULL, routine_key TEXT NOT NULL, due_date TEXT NOT NULL, task_id TEXT NOT NULL,
   created_at TEXT, PRIMARY KEY (business, routine_key, due_date));
@@ -60,7 +60,10 @@ CREATE TABLE IF NOT EXISTS box_notes (
 # Columns added after the first databases were made: an older file gets them on opening.
 ADDED_COLUMNS = {"model_calls": {"cache_write_tokens": "INTEGER NOT NULL DEFAULT 0",
                                  "ok": "INTEGER NOT NULL DEFAULT 1",
-                                 "web_searches": "INTEGER NOT NULL DEFAULT 0"}}
+                                 "web_searches": "INTEGER NOT NULL DEFAULT 0",
+                                 # `seconds` has no default: for a call logged before the column
+                                 # existed, how long it took is not known, which is not the same as 0.
+                                 "attempts": "INTEGER NOT NULL DEFAULT 1", "seconds": "REAL"}}
 DEFAULT_BUSY_TIMEOUT_MS = 5000
 
 
@@ -113,6 +116,26 @@ class Store:
         over all businesses. Only for the cost report."""
         return [r["sent_at"] for r in self._conn.execute(
             "SELECT sent_at FROM messages WHERE sender IS NULL OR sender<>'Jarvis'")]
+
+    def cost_detail_rows(self, apology: str) -> dict[str, list[dict[str, Any]]]:
+        """What the detailed cost report (jarvis/costs.py, `detail`) needs
+        besides the call log, over all businesses: which message is in which
+        group, which messages changed a task, and which got a reply. No
+        message text, no reply text and no names are read: whether a reply
+        is the fixed apology (`apology`) is decided here, in the query."""
+        def rows(sql: str, args: tuple = ()) -> list[dict[str, Any]]:
+            return [dict(r) for r in self._conn.execute(sql, args)]
+
+        return {
+            "messages": rows("SELECT id, business, group_id, message_id, sent_at,"
+                             " COALESCE(sender = 'Jarvis', 0) AS from_jarvis,"
+                             " COALESCE(handled_note LIKE 'free_route:%', 0) AS free_route FROM messages ORDER BY id"),
+            "task_changes": rows("SELECT business, source_message_id AS message_id, at FROM task_history"
+                                 " WHERE source_message_id IS NOT NULL ORDER BY id"),
+            "replies": rows("SELECT business, group_id, in_reply_to AS message_id, at FROM outbox"
+                            " WHERE in_reply_to IS NOT NULL AND kind IN ('text', 'reaction')"
+                            " AND NOT (kind = 'text' AND text = ?) ORDER BY id", (apology,)),
+        }
 
     def close(self) -> None:
         self._conn.close()
@@ -373,15 +396,18 @@ class BusinessStore:
 
     def log_model_call(self, *, message_id: str, role: str, model: str, input_tokens: int, output_tokens: int,
                        cached_tokens: int, at: str, cache_write_tokens: int = 0, ok: bool = True,
-                       web_searches: int = 0) -> None:
+                       web_searches: int = 0, attempts: int = 1, seconds: float | None = None) -> None:
         """One model call, for the cost report. `input_tokens` is the whole
         prompt; `cached_tokens` (read from the cache) and `cache_write_tokens`
         (written to it) are parts of it. `ok` is False for a call that failed.
-        `web_searches` is how many web searches the server ran for the call."""
+        `web_searches` is how many web searches the server ran for the call.
+        `attempts` is how many requests the call took, `seconds` how long it
+        took in all (None: not measured)."""
         self._run("INSERT INTO model_calls (business, message_id, role, model, input_tokens, output_tokens,"
-                  " cached_tokens, at, cache_write_tokens, ok, web_searches) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                  " cached_tokens, at, cache_write_tokens, ok, web_searches, attempts, seconds)"
+                  " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (self._business, message_id, role, model, input_tokens, output_tokens, cached_tokens, at,
-                   cache_write_tokens, int(ok), web_searches))
+                   cache_write_tokens, int(ok), web_searches, int(attempts or 1), seconds))
 
     def web_lookups_between(self, start: datetime, end: datetime) -> int:
         """How many web lookups this business made from `start` up to, not

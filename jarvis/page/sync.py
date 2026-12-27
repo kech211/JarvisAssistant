@@ -89,7 +89,9 @@ def make_routines(registry: Registry, store: Store, now: datetime) -> list[str]:
 
 
 def sync_once(registry: Registry, store: Store, sheet: Sheet, now: datetime, config: PageConfig | None = None, *,
-              connection: Connection | None = None, new_id: Callable[[], str] = _new_id) -> SyncReport:
+              connection: Connection | None = None, new_id: Callable[[], str] = _new_id,
+              health: Any = None) -> SyncReport:
+    """`health`: one look from `jarvis.health.read_health` for the alarm rows, or None."""
     config = config or PageConfig()
     w = words(config)
     report = SyncReport()
@@ -113,7 +115,7 @@ def sync_once(registry: Registry, store: Store, sheet: Sheet, now: datetime, con
             report.routine_problems = make_routines(registry, store, now)
             if config.push_lasts_until_midnight:
                 expire_pushes(registry, store, now)
-            page = draw(registry, store, now, config, draw_id=new_id(), connection=connection)
+            page = draw(registry, store, now, config, draw_id=new_id(), connection=connection, health=health)
             if page_matches(page, seen):
                 stamp = page[0].rows[HEARTBEAT_ROW][HEARTBEAT_COL].value
                 shown = seen[page[0].name][HEARTBEAT_ROW]
@@ -154,14 +156,18 @@ def box_round(registry: Registry, store: Store, sheet: Sheet, now: datetime, con
 
 def run_forever(registry: Registry, store: Store, sheet: Sheet, config: PageConfig | None = None, *,
                 every_seconds: float = 30, connection: Callable[[], Connection] | None = None,
-                log: Callable[[str], None] = print, settings: Settings | None = None) -> None:
-    """Sync again and again. A failed round is logged and the next one tries afresh."""
+                log: Callable[[str], None] = print, settings: Settings | None = None,
+                health: Callable[[datetime], Any] | None = None) -> None:
+    """Sync again and again. A failed round is logged and the next one tries afresh.
+    `health(now)` gives the look for the alarm rows (None: the page is drawn without them)."""
     healthy: bool | None = None  # None: no round finished yet
     box_problem: str | None = None
     while True:
         try:
-            report = sync_once(registry, store, sheet, datetime.now(timezone.utc), config,
-                               connection=connection() if connection else None)
+            now = datetime.now(timezone.utc)
+            report = sync_once(registry, store, sheet, now, config,
+                               connection=connection() if connection else None,
+                               health=health(now) if health else None)
             for line in report.routine_problems:
                 log(f"page sync: routine duties not made for {line}")
             if report.error or report.applied or report.conflicts or report.rejected:

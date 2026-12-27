@@ -37,7 +37,7 @@ def response(text='{"route": "quiet"}', stop="end_turn", blocks=None):
 def client(tmp_path):
     """A client on the test settings file, so the real settings.json can change freely."""
     settings = load_settings(write_settings(tmp_path))
-    return lambda sdk: AnthropicClient(settings, sdk=sdk)
+    return lambda sdk: AnthropicClient(settings, sdk=sdk, sleep=lambda seconds: None)  # no test waits for a retry
 
 
 def test_request_shape_follows_the_current_api(client):
@@ -131,6 +131,79 @@ def _status_error(cls, code):
 def test_sdk_errors_become_model_errors(client, error, hint):
     with pytest.raises(ModelError, match=hint):
         client(FakeSDK(error=error)).complete(role="router", system="s", user="u", schema=SCHEMA)
+
+
+class Flaky:
+    """A fake SDK that gives its answers in order; an exception in the list is raised."""
+
+    def __init__(self, *answers):
+        self.sent, self._answers = [], list(answers)
+        self.messages = SimpleNamespace(create=self._create)
+
+    def _create(self, **kwargs):
+        self.sent.append(kwargs)
+        answer = self._answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+def _timeout():
+    return anthropic.APITimeoutError(request=httpx.Request("POST", "https://example.invalid"))
+
+
+def test_every_request_carries_the_timeout_from_settings(client):
+    sdk = FakeSDK(response())
+    client(sdk).complete(role="router", system="s", user="u", schema=SCHEMA)
+    assert sdk.sent[0]["timeout"] == 90
+
+
+def test_the_sdk_client_is_built_with_its_own_retries_off_and_our_timeout(tmp_path, monkeypatch):
+    made = []
+    monkeypatch.setattr(anthropic, "Anthropic", lambda **kwargs: made.append(kwargs) or FakeSDK(response()))
+    AnthropicClient(load_settings(write_settings(tmp_path))).complete(role="router", system="s", user="u", schema=SCHEMA)
+    assert made == [{"max_retries": 0, "timeout": 90.0}]
+
+
+@pytest.mark.parametrize("error", [
+    _timeout(), _status_error(anthropic.RateLimitError, 429), _status_error(anthropic.InternalServerError, 500),
+    _status_error(anthropic.InternalServerError, 529),
+    anthropic.APIConnectionError(request=httpx.Request("POST", "https://example.invalid")),
+])
+def test_passing_trouble_is_tried_once_more_and_the_reply_says_so(client, error):
+    sdk = Flaky(error, response())
+    out = client(sdk).complete(role="router", system="s", user="u", schema=SCHEMA)
+    assert len(sdk.sent) == 2 and out.attempts == 2 and out.data == {"route": "quiet"}
+    assert sdk.sent[0] == sdk.sent[1]  # the very same request
+
+
+@pytest.mark.parametrize("error", [
+    _status_error(anthropic.AuthenticationError, 401), _status_error(anthropic.PermissionDeniedError, 403),
+    _status_error(anthropic.BadRequestError, 400), _status_error(anthropic.NotFoundError, 404),
+])
+def test_a_refusal_is_never_tried_again(client, error):
+    sdk = Flaky(error, response())
+    with pytest.raises(ModelError) as caught:
+        client(sdk).complete(role="router", system="s", user="u", schema=SCHEMA)
+    assert len(sdk.sent) == 1 and caught.value.attempts == 1 and caught.value.maybe_billed is False
+
+
+def test_a_timeout_on_every_try_is_said_plainly_and_may_have_been_billed(client):
+    sdk = Flaky(_timeout(), _timeout(), response())
+    with pytest.raises(ModelError, match="the model did not answer within 90 seconds") as caught:
+        client(sdk).complete(role="router", system="s", user="u", schema=SCHEMA)
+    assert len(sdk.sent) == 2 and caught.value.attempts == 2 and caught.value.maybe_billed is True
+
+
+def test_the_real_sdk_errors_are_told_apart_by_name():
+    from jarvis.anthropic_client import kind_of
+    assert kind_of(_timeout()) == "timeout"  # asked before "connection": a timeout is a kind of connection error
+    assert kind_of(anthropic.APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))) == "connection"
+    assert kind_of(_status_error(anthropic.RateLimitError, 429)) == "rate_limit"
+    assert kind_of(_status_error(anthropic.InternalServerError, 529)) == "server"
+    assert kind_of(_status_error(anthropic.AuthenticationError, 401)) == "auth"
+    assert kind_of(_status_error(anthropic.BadRequestError, 400)) == "bad_request"
+    assert kind_of(_status_error(anthropic.PermissionDeniedError, 403)) == "status"
 
 
 def test_unknown_role_is_an_error(client):

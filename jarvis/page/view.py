@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
 from jarvis.context import Business, Registry
+from jarvis.health import DEFAULT_LIMITS
 from jarvis.page.config import PageConfig, words
 from jarvis.page.model import (CHECKBOX, CHOICE, COLUMNS, DATE, HEADER, NOTE, SECTION, TEXT, TITLE, WARN, Cell,
                                RowTag, Tab)
@@ -207,9 +208,69 @@ def _note_rows(notes: list[tuple[Business, dict]], w: dict) -> list[list[Cell]]:
     return rows
 
 
+def coarse(length: timedelta, w: dict) -> str:
+    """How long, in big steps, so the page is not rewritten every round:
+    ten-minute steps in the first hour, whole hours after, whole days from two days."""
+    minutes = max(0, int(length.total_seconds() // 60))
+    if minutes < 10:
+        return w["dur_short"]
+    if minutes < 60:
+        return w["dur_minutes"].format(n=minutes // 10 * 10)
+    hours = minutes // 60
+    if hours < 48:
+        return w["dur_hour"] if hours == 1 else w["dur_hours"].format(n=hours)
+    return w["dur_days"].format(n=hours // 24)
+
+
+def _warn_row(label: str, text: str, warn: bool) -> list[Cell]:
+    return _pad([Cell(), Cell(label, NOTE), Cell(text, WARN if warn else NOTE)])
+
+
+def _spend_text(spend: Any, w: dict) -> tuple[str, bool]:
+    """("$0.91 dari $4.00", in the warning style or not)."""
+    if spend.limit is None:
+        return f"${spend.spent:.2f}", False
+    text = w["spend_of"].format(spent=f"{spend.spent:.2f}", limit=f"{spend.limit:.2f}")
+    share = spend.share or 0.0
+    if share >= 1:
+        return text + w["spend_reached"], True
+    if share >= DEFAULT_LIMITS["spend_warning_share"]:
+        return text + w["spend_share"].format(n=int(share * 100 + 1e-9)), True
+    return text, False
+
+
+def _health_rows(health: Any, down: bool, state: str, now: datetime, tz, w: dict,
+                 names: dict[str, str]) -> tuple[list[Cell], list[list[Cell]]]:
+    """The status row and the rows under "page checked", from one look at
+    `jarvis.health`: since when Jarvis is not connected, spending, the last backup."""
+    if down and health.since is not None:
+        state = w["down_since"].format(state=state, since=f"{health.since.astimezone(tz):%d-%m %H:%M}",
+                                       length=coarse(now - health.since, w))
+    rows = []
+    if health.spend is not None:
+        rows.append(_warn_row(w["spending"], *_spend_text(health.spend, w)))
+        for spend in health.businesses:
+            if spend.limit is not None:  # per business only where a limit of its own exists
+                text, warn = _spend_text(spend, w)
+                rows.append(_warn_row("", f"{names.get(spend.business, spend.business)}: {text}", warn))
+    backup = health.backup
+    last = w["backup_last"].format(at=short_time(backup.last_ok_at, tz, w)) if backup.last_ok_at else None
+    if backup.state == "ok" and last:
+        text, warn = (w["backup_offsite"].format(last=last), True) if backup.offsite_ok is False else (last, False)
+    elif backup.state == "missing":
+        text, warn = w["backup_none"], True
+    else:
+        text = w["backup_overdue" if backup.state == "overdue" else "backup_failed"].format(
+            last=last or w["backup_none_yet"])
+        warn = True
+    rows.append(_warn_row(w["backup"], text, warn))
+    return _warn_row(w["status"], state, down), rows
+
+
 def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *, draw_id: str,
-         connection: Connection | None = None) -> list[Tab]:
-    """The whole page as it should look right now."""
+         connection: Connection | None = None, health: Any = None) -> list[Tab]:
+    """The whole page as it should look right now. `health`: one look from
+    `jarvis.health.read_health`, or None to draw the page without the alarm rows."""
     w = words(config)
     connection = connection or Connection()
     businesses = sorted(registry.all(), key=lambda b: b.name)
@@ -254,12 +315,23 @@ def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *,
     else:
         state = w["unknown"] if connection.connected is None else w["disconnected"]
 
+    status_row, health_rows = _text_row(NOTE, w["status"], state), []
+    if health is not None:
+        try:
+            down = connection.connected is False and not connection.starting
+            status_row, health_rows = _health_rows(health, down, state, now, first_tz, w,
+                                                   {b.key: b.name for b in businesses})
+        except Exception:  # a fault in the alarm rows must never cost the owner the page
+            status_row, health_rows = _text_row(NOTE, w["status"], state), []
+
     # --- tab 1: what needs the owner today ---
+    # The alarm rows come after "page checked", so that row stays where HEARTBEAT_ROW says.
     today_rows = [
         _text_row(TITLE, "", w["title"]),
-        _text_row(NOTE, w["status"], state),
+        status_row,
         _text_row(NOTE, w["last_read"], short_time(last_read, first_tz, w) or w["never"]),
         _text_row(NOTE, w["last_check"], short_time(now, first_tz, w)),
+        *health_rows,
         _text_row(NOTE, "", w["how_to"]),
         _pad([]), _text_row(SECTION, w["summary"]),
     ] + [_text_row(NOTE, name, text) for name, text in summaries]
