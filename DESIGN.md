@@ -128,6 +128,9 @@ to `attention` as soon as the database can be written again.
 
 A mentioned message that fails gets one apology line. Delivered again and
 failing again, it gets no second apology and no second `attention` row.
+A message nobody addressed to Jarvis gets no apology; delivered again and
+failing again in the same way, it gets no second `attention` row either:
+one row per kind of failure and message id.
 
 "Mentioned" is decided in code: `mentions_jarvis` is true, or `reply_to`
 points at a message Jarvis sent. This holds for the message itself and for
@@ -311,8 +314,9 @@ Another program (the WhatsApp connection) writes to the same file, so:
   business, not on every message. `search_limit_reached` has the date in
   its detail and is written the same way, so once per day.
 - `model_calls`: business, message_id, role, model, input_tokens,
-  output_tokens, cached_tokens, at, cache_write_tokens, ok, web_searches.
-  One row per
+  output_tokens, cached_tokens, at, cache_write_tokens, ok, web_searches,
+  attempts, seconds, called_at (the last three: see "Time limits, spending
+  limits and the detailed report"). One row per
   model call, also a failed one (`ok` = 0; its tokens are 0 unless the
   model did answer and the answer was unusable). `input_tokens` is the
   whole prompt; `cached_tokens` (read from the prompt cache) and
@@ -463,6 +467,107 @@ Measured on the live group (24 Dec 2026): Indonesian chat and these prompts come
 
 Tried on 24 Dec 2026 and not kept: letting the router pick one or two documents for a rule question. In the test it picked a single document 21 times out of 22 and four answers lost a needed detail.
 If retried: require descriptions ('About:' lines) in each document and score it before shipping.
+
+### Time limits, spending limits and the detailed report
+
+**The `api` block of `settings.json`** (defaults in `jarvis/settings.py`,
+`DEFAULT_API`; a wrong value is a `ValueError` when settings are loaded):
+
+    "api": {"timeout_seconds": 240, "max_attempts": 3, "retry_wait_seconds": 2, "total_seconds": 500}
+
+Jarvis has one worker, so one request that hangs holds up every message
+behind it. The SDK's own hidden retries are off (`max_retries=0`) and
+`jarvis/anthropic_client.py` (`send`) does this in the open, for model calls
+and for the web search step alike:
+
+- `timeout_seconds`: the limit of one request, given to the SDK client and
+  again on every `messages.create(..., timeout=...)`. **A timeout is never
+  tried again**: the same long answer would time out again, and the model
+  may have run, and been billed, both times. 240 is generous on purpose: no
+  production figures on how long calls take existed when it was chosen. The
+  detailed report now measures it ("Retries and speed"); lower it from those
+  numbers.
+- `max_attempts`: the first try plus the retries, for trouble that passes
+  only: a connection that failed before an answer, 429, and 500 and up
+  (with 529). A refused key (401), 403, 404 and a rejected request (400) are
+  never tried again.
+- `retry_wait_seconds`: the pause before the second try. It doubles for the
+  third (2 s, then 4 s). When the error carries a `retry-after` header with
+  a number of seconds, that is waited instead. No pause is longer than 30
+  seconds. (A `retry-after` given as a date is not understood; our own
+  pause is used.)
+- `total_seconds`: the whole call. No pause is started that would reach it,
+  and a later try only gets the time that is left as its timeout. It is
+  "about" this long, not exactly: the SDK applies the timeout to each phase
+  of a request (connecting, sending, waiting for the next piece of the
+  answer), not to the request as a whole, and the connect phase has no
+  shorter limit of its own. Bounding it apart needs the HTTP library's own
+  timeout type, which this code does not import.
+
+Every way the call can fail is a `ModelError` with a plain sentence, which
+carries `attempts`, `seconds`, `timed_out_attempts` (how many requests ran
+into the timeout) and `maybe_billed`. A `ModelReply` carries `attempts`,
+`seconds` and `timed_out_attempts` too.
+
+**New columns of `model_calls`** (added to an older file when it is opened;
+the upgrade takes the write lock first, so several programs opening the same
+old file at once do not trip over each other):
+
+- `attempts` (default 1): how many requests the call took.
+- `seconds`: how long the call took, with every try and pause. Empty for
+  rows written before the column existed: unknown, not zero.
+- `called_at`: the moment the call was made, on the server's clock, UTC
+  text. `at` stays what it was: the time of the *message* the call was made
+  for. They differ whenever a message is handled late (a backlog, a second
+  delivery). Empty for older rows. A web lookup's requests all carry the
+  moment the lookup started.
+
+**The spending counter** (`jarvis/whatsapp/budget.py`) prices every call
+with the same function and the same `prices` table as the report
+(`costs.cost_at`), so the two cannot drift apart. It keeps its totals in
+`wa_status`: `spent_usd`, `spend_limit_usd` and `business_spend`
+(`{"<business key>": {"spent": dollars, "limit": dollars or null}}`); the
+overall total and a business's total are written in one transaction.
+
+- `JARVIS_SPEND_LIMIT_USD`: the overall cap (5 when not set). It always
+  applies. Anything but a finite number of 0 or more stops the start.
+- `JARVIS_SPEND_LIMITS_USD="alpha=3,beta=1.5"` (business keys): an optional
+  limit per business. A business at its own limit gets no more model calls
+  or web searches; the others keep working. A business without an entry
+  has only the overall cap. A malformed value, or a key that is no
+  business, stops the start with a plain sentence.
+- `JARVIS_SPEND_RECOUNT=<any label>`: an existing total is never changed
+  silently. With this set, and the label different from the one stored
+  from the last recount, the overall total and each business's total are
+  set once to what the call log adds up to at today's prices; the log shows
+  before and after. The same label later does nothing. Without it, each
+  start only logs one line comparing the counter with the call log.
+- What is charged when the cost is not known: a model with no price is
+  charged like the dearest (never as free), and so are old call-log rows of
+  such a model when a business's total is first made or recounted; the
+  start logs one line naming those models and the dollars they were counted
+  as, so nobody recounts blindly. A price entry that lacks `input` or
+  `output` is filled from the dearest price and named once in the log; it
+  never stops the worker or the start. Every request that timed out, and
+  every answer that could not be used, is charged one generous guess, also
+  when a later try was answered and also in the web search step.
+
+**`python -m jarvis.costs --detail`** prints the table above and then, as
+sums only (business keys, role and model names, groups as "group 1",
+"group 2", ... per business; no message text, names, group ids or message
+ids): cost and tokens by business, group, role and model; what each
+specialist call led to (task change, reply only, neither, failed) with the
+headline share of Assistant calls that led to neither; router calls that
+went on or stayed quiet; cost per message that changed a task; time
+between calls; retries and speed; answers by the free route. The worker
+prints the same once a day in its log.
+
+"Time between calls" is measured between the moments two calls in a row
+were made (`called_at`), per business and role; every call counts, also a
+failed one and a second call for the same message. A row from before
+`called_at` existed is placed at the time of its message instead, two such
+rows for one message are not counted as a gap, and the report says how many
+gaps were measured that way.
 
 ## The model contract
 
@@ -966,7 +1071,14 @@ The connection is a thin adapter around the two calls above. Its contract:
   `sent_at` of the message, in the business's timezone. Pass the real time
   of each message, with its timezone.
 - `log_model_call(...)` took a new optional argument, `web_searches=0`;
-  calling it without still works.
+  calling it without still works. The same holds for `attempts`, `seconds`
+  and `called_at`.
+- At the start of `serve` the connection prints one line about WAHA's
+  message store ("WAHA message store: enabled=..., full sync=..."), read
+  from the session info it fetches anyway (`config.noweb.store.enabled`
+  and `.fullSync`). It is there to judge whether messages missed during an
+  outage could be read afterwards (that needs both). It only reads;
+  nothing in `waha.py` can change the session.
 
 ## For the owner's page
 

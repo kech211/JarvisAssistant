@@ -155,26 +155,41 @@ def _timeout():
 def test_every_request_carries_the_timeout_from_settings(client):
     sdk = FakeSDK(response())
     client(sdk).complete(role="router", system="s", user="u", schema=SCHEMA)
-    assert sdk.sent[0]["timeout"] == 90
+    assert sdk.sent[0]["timeout"] == 240
 
 
 def test_the_sdk_client_is_built_with_its_own_retries_off_and_our_timeout(tmp_path, monkeypatch):
     made = []
     monkeypatch.setattr(anthropic, "Anthropic", lambda **kwargs: made.append(kwargs) or FakeSDK(response()))
     AnthropicClient(load_settings(write_settings(tmp_path))).complete(role="router", system="s", user="u", schema=SCHEMA)
-    assert made == [{"max_retries": 0, "timeout": 90.0}]
+    assert made == [{"max_retries": 0, "timeout": 240.0}]
 
 
 @pytest.mark.parametrize("error", [
-    _timeout(), _status_error(anthropic.RateLimitError, 429), _status_error(anthropic.InternalServerError, 500),
+    _status_error(anthropic.RateLimitError, 429), _status_error(anthropic.InternalServerError, 500),
     _status_error(anthropic.InternalServerError, 529),
     anthropic.APIConnectionError(request=httpx.Request("POST", "https://example.invalid")),
 ])
-def test_passing_trouble_is_tried_once_more_and_the_reply_says_so(client, error):
-    sdk = Flaky(error, response())
+def test_passing_trouble_is_tried_again_and_the_reply_says_so(client, error):
+    sdk = Flaky(error, error, response())
     out = client(sdk).complete(role="router", system="s", user="u", schema=SCHEMA)
-    assert len(sdk.sent) == 2 and out.attempts == 2 and out.data == {"route": "quiet"}
-    assert sdk.sent[0] == sdk.sent[1]  # the very same request
+    assert len(sdk.sent) == 3 and out.attempts == 3 and out.data == {"route": "quiet"}
+    assert sdk.sent[0] == sdk.sent[1] == sdk.sent[2]  # the very same request
+    assert out.timed_out_attempts == 0
+
+
+def test_the_wait_the_api_asks_for_is_read_from_the_real_error(tmp_path):
+    from jarvis.anthropic_client import asked_wait
+
+    req = httpx.Request("POST", "https://example.invalid/v1/messages")
+    busy = anthropic.RateLimitError("nope", response=httpx.Response(429, request=req, headers={"retry-after": "7"}),
+                                    body=None)
+    assert asked_wait(busy) == 7.0
+    assert asked_wait(_status_error(anthropic.RateLimitError, 429)) is None  # no such header
+    assert asked_wait(anthropic.APIConnectionError(request=req)) is None  # no response at all
+    waits = []
+    c = AnthropicClient(load_settings(write_settings(tmp_path)), sdk=Flaky(busy, response()), sleep=waits.append)
+    assert c.complete(role="router", system="s", user="u", schema=SCHEMA).attempts == 2 and waits == [7.0]
 
 
 @pytest.mark.parametrize("error", [
@@ -188,11 +203,57 @@ def test_a_refusal_is_never_tried_again(client, error):
     assert len(sdk.sent) == 1 and caught.value.attempts == 1 and caught.value.maybe_billed is False
 
 
-def test_a_timeout_on_every_try_is_said_plainly_and_may_have_been_billed(client):
-    sdk = Flaky(_timeout(), _timeout(), response())
-    with pytest.raises(ModelError, match="the model did not answer within 90 seconds") as caught:
+def test_a_timeout_is_never_tried_again_is_said_plainly_and_may_have_been_billed(client):
+    sdk = Flaky(_timeout(), response())
+    with pytest.raises(ModelError, match="the model did not answer within 240 seconds") as caught:
         client(sdk).complete(role="router", system="s", user="u", schema=SCHEMA)
-    assert len(sdk.sent) == 2 and caught.value.attempts == 2 and caught.value.maybe_billed is True
+    assert len(sdk.sent) == 1 and caught.value.attempts == 1  # the same long answer would time out again
+    assert caught.value.maybe_billed is True and caught.value.timed_out_attempts == 1
+
+
+def test_the_real_sdk_accepts_how_jarvis_builds_it_and_how_jarvis_calls_it(tmp_path):
+    """Every other test here hands Jarvis a fake SDK object, which takes any
+    keyword. This one builds the real `anthropic.Anthropic` the way
+    new_sdk() does (its own retries off, our timeout) and sends one real
+    `messages.create(..., timeout=...)` through it, for a model call and
+    for the web search step. Nothing leaves the machine: the HTTP layer is
+    a pretend one. A keyword the installed SDK does not know fails here.
+
+    NOT RUN where this was written: the `anthropic` package is not
+    installed there. If it fails on its first run, check the line that
+    reads the timeout off the request first (it depends on the HTTP library)."""
+    import json
+
+    seen = []
+
+    def api(request):
+        seen.append(request)
+        return httpx.Response(200, json={
+            "id": "msg_test", "type": "message", "role": "assistant", "model": "model-the-api-reports",
+            "content": [{"type": "text", "text": '{"route": "quiet"}'}], "stop_reason": "end_turn",
+            "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 5}})
+
+    settings = load_settings(write_settings(tmp_path))
+    limit = settings.api["timeout_seconds"]
+    sdk = anthropic.Anthropic(api_key="x", max_retries=0, timeout=float(limit),
+                              http_client=httpx.Client(transport=httpx.MockTransport(api)))
+    out = AnthropicClient(settings, sdk=sdk).complete(role="router", system="SYS", user="USR", schema=SCHEMA)
+    assert out.data == {"route": "quiet"} and out.model == "model-the-api-reports"
+    assert (out.input_tokens, out.output_tokens, out.attempts, out.timed_out_attempts) == (10, 5, 1, 0)
+    assert len(seen) == 1 and seen[0].url.path.endswith("/v1/messages")
+    body = json.loads(seen[0].content)
+    assert body["model"] == TEST_SETTINGS["models"]["router"] and body["max_tokens"] == 2000
+    assert body["output_config"] == {"format": {"type": "json_schema", "schema": SCHEMA}, "effort": "low"}
+    assert body["system"] == [{"type": "text", "text": "SYS", "cache_control": {"type": "ephemeral"}}]
+    assert "timeout" not in body  # the time limit is for the HTTP request; it is not a field of the API
+    assert seen[0].extensions["timeout"]["read"] == limit  # and it reached the HTTP request
+
+    # The web search step goes through the same door, with its tool.
+    from jarvis.websearch import AnthropicWebSearcher
+    assert AnthropicWebSearcher(settings, sdk=sdk).search("harga lem kayu") == []  # the pretend answer has no results
+    body = json.loads(seen[1].content)
+    assert body["tools"][0]["name"] == "web_search" and body["messages"] == [{"role": "user", "content": "harga lem kayu"}]
+    assert seen[1].extensions["timeout"]["read"] == limit
 
 
 def test_the_real_sdk_errors_are_told_apart_by_name():

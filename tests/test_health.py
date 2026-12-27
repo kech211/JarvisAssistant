@@ -252,3 +252,111 @@ def test_a_data_file_the_whatsapp_side_never_used_stays_untouched(tmp_path):
     health = look(tmp_path)
     assert health.state == "never_started" and health.problems == ()
     assert db.read_bytes() == before
+
+
+# --- review findings: strictly read-only, and a clock that jumped -------------
+
+import pytest
+
+from jarvis.whatsapp.status import read_status
+
+GOOD = {"heartbeat_at": TS - 5, "listener": "connected", "session_status": "WORKING", "dry_run": False}
+STATES = {
+    "never_started": {"listener": "connected", "session_status": "WORKING"},
+    "not_running": {**GOOD, "heartbeat_at": TS - 121},
+    "still_running_at_the_edge": {**GOOD, "heartbeat_at": TS - 120},
+    "no_connection": {**GOOD, "listener": "disconnected"},
+    "no_listener_note": {"heartbeat_at": TS - 5, "session_status": "WORKING"},
+    "whatsapp_offline": {**GOOD, "session_status": "SCAN_QR_CODE"},
+    "stopped_and_offline": {**GOOD, "heartbeat_at": TS - 9000, "session_status": "FAILED", "listener": "x"},
+    "listening_only": {**GOOD, "dry_run": True},
+    "connected": GOOD,
+}
+
+
+@pytest.mark.parametrize("case", sorted(STATES))
+def test_health_and_the_status_call_agree_on_every_state(tmp_path, case):
+    """health.py works the state out itself (read-only); status.py is the original."""
+    db = tmp_path / "jarvis.db"
+    state = State(db)
+    state.set_status(**STATES[case])
+    state.close()
+    backup_file(tmp_path)
+    mine = look(tmp_path).state  # first: read_status opens the file for writing
+    theirs = read_status(db, TS)["state"]
+    assert mine == theirs
+    if case in ("never_started", "not_running", "no_connection", "whatsapp_offline", "listening_only", "connected"):
+        assert mine == case
+
+
+def test_every_state_of_the_status_call_is_covered():
+    from jarvis.whatsapp.status import LINES
+    assert set(LINES) <= set(STATES)
+
+
+def snapshot_of(db):
+    """Everything about a data file that a look must leave as it is."""
+    conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        return (db.read_bytes(), conn.execute("PRAGMA journal_mode").fetchone()[0],
+                conn.execute("SELECT type, name, sql FROM sqlite_master ORDER BY name").fetchall(),
+                sorted(p.name for p in db.parent.iterdir()))
+    finally:
+        conn.close()
+
+
+def restored_file(tmp_path, drop=()):
+    """A data file as a restore leaves it: one file, journal mode DELETE, no side files."""
+    db = running(tmp_path)
+    conn = sqlite3.connect(db)
+    for table in drop:
+        conn.execute(f"DROP TABLE {table}")
+    conn.commit()
+    assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    conn.close()
+    backup_file(tmp_path)
+    return db
+
+
+def test_looking_changes_nothing_in_a_restored_file(tmp_path):
+    db = restored_file(tmp_path)
+    before = snapshot_of(db)
+    assert before[1] == "delete" and before[3] == ["backup.json", "jarvis.db"]
+    for _ in range(3):
+        health = look(tmp_path)
+    assert health.state == "connected" and health.problems == ()
+    assert snapshot_of(db) == before  # same bytes, same journal mode, same tables, no file beside it
+
+
+@pytest.mark.parametrize("drop", [("wa_sends", "wa_gaps"), ("wa_inbox",), ("wa_inbox", "wa_sends", "wa_gaps", "outbox")])
+def test_looking_adds_no_table_to_a_file_that_lacks_some(tmp_path, drop):
+    db = restored_file(tmp_path, drop)
+    before = snapshot_of(db)
+    health = look(tmp_path)
+    assert snapshot_of(db) == before
+    assert health.state == "connected" and health.waiting == 0 and health.spend.spent == 0.91
+    assert read_status(db, TS)["state"] == "connected"  # the original agrees (and, unlike the look, adds its tables)
+
+
+def test_a_heartbeat_that_is_not_a_number_is_a_problem_not_a_crash(tmp_path):
+    running(tmp_path, heartbeat_at="yesterday")
+    backup_file(tmp_path)
+    assert kinds(look(tmp_path)) == ["unreadable"]
+
+
+def test_a_last_good_backup_dated_after_now_is_not_believed(tmp_path):
+    """The clock jumped ahead once and a backup was stamped with that time:
+    without this, health would say "ok" for as long as the jump was wide."""
+    running(tmp_path)
+    ahead = (NOW + timedelta(days=30)).isoformat(timespec="seconds")
+    backup_file(tmp_path, at=ahead, last_ok_at=ahead)
+    health = look(tmp_path)
+    assert health.backup.state == "overdue" and kinds(health) == ["backup_overdue"]
+    assert only(health, "backup_overdue").since is None  # since when is not known
+    # A few minutes of difference between two clocks is not a jump.
+    near = (NOW + timedelta(minutes=4)).isoformat(timespec="seconds")
+    backup_file(tmp_path, at=near, last_ok_at=near)
+    assert look(tmp_path).backup.state == "ok"
+    # Recovery: the next good backup carries a believable time again.
+    backup_file(tmp_path)
+    assert look(tmp_path).problems == ()

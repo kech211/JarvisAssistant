@@ -14,6 +14,8 @@ estimate, not the invoice.
 from __future__ import annotations
 
 import argparse
+import logging
+import math
 import statistics
 import sys
 from datetime import datetime, timedelta, timezone
@@ -23,7 +25,17 @@ from typing import Any
 from jarvis.settings import Settings, load_settings
 from jarvis.store import Store
 
+log = logging.getLogger("jarvis")
+
 ROOT = Path(__file__).resolve().parent.parent
+# USD per million tokens for a model that settings.json has no price for. Far
+# above any model in use, so an unlisted model can only be counted too high.
+# Where settings.json names a dearer model still, that one's price counts.
+# (The spending counter uses it for a model without a price; here it also
+# fills the gaps of a price entry that is not complete.)
+UNKNOWN_MODEL = {"input": 12.50, "output": 50.0, "cache_read": 0.25, "cache_write": 25.0}
+NEEDED = ("input", "output")  # a price entry cannot be used without these two
+_SAID_INCOMPLETE: set[str] = set()  # the entries already named in the log, so each is named once
 COUNTED = ("calls", "failed", "input", "cache_read", "cache_write", "output", "web_searches")
 # The detail: the calls whose outcome is asked for, and what an outcome can be.
 SPECIALISTS = ("assistant", "sop_expert", "researcher")
@@ -41,10 +53,42 @@ def price_entry(model: str, prices: dict[str, dict[str, float]]) -> str | None:
     return max(names, key=len) if names else None
 
 
+def _is_price(usd: Any) -> bool:
+    return type(usd) in (int, float) and math.isfinite(usd) and usd >= 0
+
+
+def dearest_price(prices: dict[str, Any]) -> dict[str, float]:
+    """For each kind of token, the highest price found in "prices" or in UNKNOWN_MODEL."""
+    price = dict(UNKNOWN_MODEL)
+    for entry in prices.values():
+        if not isinstance(entry, dict):
+            continue
+        for kind, usd in entry.items():
+            if _is_price(usd) and usd > price.get(kind, 0):
+                price[kind] = float(usd)
+    return price
+
+
 def price_for(model: str, prices: dict[str, dict[str, float]]) -> dict[str, float] | None:
-    """The price of a model, or None when it has none."""
+    """The price of a model, or None when it has none.
+
+    An entry that was typed in without an "input" or an "output" price (or
+    with something that is not a number there) must not stop Jarvis: what
+    is missing is taken from the dearest price of all, so the cost can only
+    come out too high, and the log says so once per entry."""
     name = price_entry(model, prices)
-    return prices[name] if name else None
+    if name is None:
+        return None
+    price = {kind: usd for kind, usd in prices[name].items() if _is_price(usd)}
+    missing = [kind for kind in NEEDED if kind not in price]
+    if not missing:
+        return price
+    if name not in _SAID_INCOMPLETE:
+        _SAID_INCOMPLETE.add(name)
+        log.warning('The price of "%s" in settings.json has no %s price. Until it is typed in, everything that is'
+                    " missing there is counted at the dearest price of all, so the cost can only come out too high.",
+                    name, " and no ".join(missing))
+    return {**dearest_price(prices), **price}
 
 
 def cost_of(call: dict[str, Any], settings: Settings) -> float | None:
@@ -206,7 +250,9 @@ def detail(store: Store, settings: Settings, days: float | None = None, now: dat
     outcomes_by_role: dict[str, Any] = {}
     outcomes_by_business: dict[str, dict[str, Any]] = {}
     router = {"calls": 0, "went_on": 0, "quiet": 0, "failed": 0}
-    times: dict[tuple[str, str], list[datetime]] = {}  # (business, role) -> when its calls were made
+    # (business, role) -> its calls as (when, on the real clock?, which message). "When" is the moment the
+    # call was made (`called_at`); for a call logged before that was recorded, the time of its message.
+    times: dict[tuple[str, str], list[tuple[datetime, bool, tuple[Any, Any]]]] = {}
     speed: dict[str, dict[str, Any]] = {}
     unpriced: set[str] = set()
     calls = [call for call in store.all_model_calls() if _within(call["at"], since)]
@@ -248,8 +294,10 @@ def detail(store: Store, settings: Settings, days: float | None = None, now: dat
             passed = "failed" if not call["ok"] else (
                 "went_on" if (business, call["message_id"], call["at"]) in went_on else "quiet")
             router[passed] += 1
-        if when is not None:
-            times.setdefault((business, role), []).append(when)
+        called = _instant(call.get("called_at"))
+        if called is not None or when is not None:
+            times.setdefault((business, role), []).append(
+                (called or when, called is not None, (call["message_id"], call["at"])))
         timing = speed.setdefault(role, {"calls": 0, "retried": 0, "failed": 0, "timed": 0, "untimed": 0, "seconds": []})
         timing["calls"] += 1
         timing["retried"] += 1 if (call.get("attempts") or 1) > 1 else 0
@@ -265,9 +313,18 @@ def detail(store: Store, settings: Settings, days: float | None = None, now: dat
         timing["max_seconds"] = max(seconds) if seconds else None
 
     gaps: dict[str, dict[str, Any]] = {}
+    gap_basis = {"call_times": 0, "message_times": 0}  # how many gaps were measured on which kind of time
     for (business, role), moments in sorted(times.items()):
-        moments.sort()
-        apart = [(later - earlier).total_seconds() for earlier, later in zip(moments, moments[1:])]
+        moments.sort(key=lambda entry: entry[0])
+        apart = []
+        for (earlier, clocked, message), (later, also_clocked, next_message) in zip(moments, moments[1:]):
+            exact = clocked and also_clocked
+            if not exact and message == next_message:
+                # Two calls for one message, and only the message's time to go by: they would look
+                # like two messages that came 0 seconds apart. How far apart the calls were is not known.
+                continue
+            apart.append((later - earlier).total_seconds())
+            gap_basis["call_times" if exact else "message_times"] += 1
         gaps.setdefault(business, {})[role] = {
             "gaps": len(apart),
             "within_5m": _share(sum(1 for gap in apart if gap <= 300), len(apart)),
@@ -299,7 +356,7 @@ def detail(store: Store, settings: Settings, days: float | None = None, now: dat
         "router": router,
         "useful": {"messages": messages, "usd": total["usd"], "usd_per": _share(total["usd"], messages),
                    "by_business": per_business},
-        "gaps": gaps, "speed": speed, "free_route": free_route, "unpriced": sorted(unpriced),
+        "gaps": gaps, "gap_basis": gap_basis, "speed": speed, "free_route": free_route, "unpriced": sorted(unpriced),
     }
 
 
@@ -386,7 +443,7 @@ def detail_report(d: dict[str, Any]) -> str:
                       [(business, role, f"{row['gaps']:,}", _percent(row["within_5m"]), _percent(row["within_60m"]),
                         _span(row["median_seconds"]))
                        for business, roles in sorted(d["gaps"].items()) for role, row in sorted(roles.items())], left=2),
-              "Measured between the times of the messages the calls were made for, not the moments of the calls.", ""]
+              *_gap_lines(d), ""]
 
     lines += ["Retries and speed",
               *_table(("Role", "Calls", "Tried again", "Failed", "Timed", "Not timed", "Average", "Longest"),
@@ -404,6 +461,19 @@ def detail_report(d: dict[str, Any]) -> str:
     lines += ["Calls logged before cache writes were recorded count those tokens as plain input, so their cost is a",
               'little low. This is an estimate. The prices are typed into settings.json ("prices"): check current prices.']
     return "\n".join(lines)
+
+
+def _gap_lines(d: dict[str, Any]) -> list[str]:
+    """Exactly what the gap figures measure."""
+    basis = d.get("gap_basis") or {}
+    exact, rough = basis.get("call_times", 0), basis.get("message_times", 0)
+    lines = ["Measured between the moments two calls in a row were made (same business, same role), on the server's",
+             "clock. Every call counts, also a failed one and a second call for the same message."]
+    if rough:
+        lines += [f"{rough:,} of the {exact + rough:,} gaps had to be measured differently: a call logged before the"
+                  " moment of the call was",
+                  "recorded is placed at the time of its message. Two such calls for one message are not counted as a gap."]
+    return lines
 
 
 def _free_route_lines(d: dict[str, Any]) -> list[str]:

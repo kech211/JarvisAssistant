@@ -16,8 +16,14 @@ Prices. There is ONE price table: "prices" in settings.json, the same one
 the cost report reads, through the same function (jarvis/costs.py,
 `cost_at`). Tokens written to the cache cost the "cache_write" price, or the
 hour-long rate when that role's cache is kept for an hour. A model that has
-no price there is charged like the dearest, never as free. The sum is an
-estimate; the Anthropic console has the real bill.
+no price there is charged like the dearest, never as free, and a price that
+was typed in without its input or output part is filled from the dearest.
+The sum is an estimate; the Anthropic console has the real bill.
+
+What nobody reported is guessed, generously, so the cap still holds: one
+guess for every request that ran into the timeout (the model may have run
+all the same, also when a later try was answered) and one for an answer
+that could not be used.
 
 What is kept in the data file (table wa_status):
 - `spent_usd`, `spend_limit_usd`: the overall total and cap, as before.
@@ -33,6 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from jarvis import costs
+from jarvis.costs import UNKNOWN_MODEL  # noqa: F401  (the price of a model without one lives with the prices)
 from jarvis.settings import Settings, load_settings
 from jarvis.types import ModelError, ModelReply
 from jarvis.whatsapp.config import ConfigError
@@ -41,10 +48,6 @@ from jarvis.whatsapp.state import State
 log = logging.getLogger("jarvis.whatsapp")
 
 REPO = Path(__file__).resolve().parent.parent.parent
-# USD per million tokens for a model that settings.json has no price for. Far
-# above any model in use, so an unlisted model can only be counted too high.
-# Where settings.json names a dearer model still, that one's price counts.
-UNKNOWN_MODEL = {"input": 12.50, "output": 50.0, "cache_read": 0.25, "cache_write": 25.0}
 SEARCH_USD = 0.01  # one web search, when settings.json names no fee ("web_search_per_use")
 GUESSED_OUTPUT_TOKENS = 8000
 # A web search that timed out: the pages it read are input tokens nobody reported.
@@ -61,14 +64,7 @@ RECOUNT_VARIABLE = "JARVIS_SPEND_RECOUNT"
 def dearest(settings: Settings) -> dict[str, float]:
     """The price used for a model without one: for each kind of token, the
     highest price found in settings.json or in UNKNOWN_MODEL."""
-    price = dict(UNKNOWN_MODEL)
-    for entry in settings.prices.values():
-        if not isinstance(entry, dict):
-            continue
-        for kind, usd in entry.items():
-            if isinstance(usd, (int, float)) and usd > price.get(kind, 0):
-                price[kind] = float(usd)
-    return price
+    return costs.dearest_price(settings.prices)
 
 
 def charge(settings: Settings, *, model: str, role: str = "", input_tokens: int = 0, output_tokens: int = 0,
@@ -86,17 +82,27 @@ def search_fee(settings: Settings) -> float:
     return settings.web_search_per_use or SEARCH_USD
 
 
-def logged_spend(calls: Iterable[dict[str, Any]], settings: Settings) -> tuple[float, dict[str, float]]:
+def logged_spend(calls: Iterable[dict[str, Any]], settings: Settings,
+                 unpriced: dict[str, float] | None = None) -> tuple[float, dict[str, float]]:
     """What the call log adds up to at today's prices: (everything, per
     business). The log knows less than the counter: a call that failed
     without reporting its tokens is in the log with none, while the counter
-    charged a guess for it. So this is usually the lower of the two."""
+    charged a guess for it. So this is usually the lower of the two.
+
+    A call of a model that has no price today (an old model, taken out of
+    settings.json since) is counted at the dearest price, never as free.
+    `unpriced`, when given, is filled with those models and the dollars
+    they were counted as, so the caller can say it."""
     total, per = 0.0, {}
     for call in calls:
-        usd = charge(settings, model=call.get("model") or "", role=call.get("role") or "",
+        model = call.get("model") or ""
+        usd = charge(settings, model=model, role=call.get("role") or "",
                      input_tokens=call.get("input_tokens") or 0, output_tokens=call.get("output_tokens") or 0,
                      cached_tokens=call.get("cached_tokens") or 0,
                      cache_write_tokens=call.get("cache_write_tokens") or 0)
+        if unpriced is not None and usd and costs.price_entry(model, settings.prices) is None:
+            name = model or "(no model name)"
+            unpriced[name] = unpriced.get(name, 0.0) + usd
         usd += (call.get("web_searches") or 0) * search_fee(settings)
         total += usd
         per[call["business"]] = per.get(call["business"], 0.0) + usd
@@ -144,7 +150,9 @@ class Budget:
     - a business that has no running total yet gets one worked out from the
       call log, so the first start with this version does not put every
       business back to zero;
-    - one line in the log compares the counter with the call log;
+    - one line in the log compares the counter with the call log, and one
+      more names the models in the call log that have no price today, with
+      the dollars they were counted as (at the dearest price);
     - an existing total is NEVER changed, with one exception that has to be
       asked for: `recount` (JARVIS_SPEND_RECOUNT=<any label>). When the
       label is not the one stored from the last recount, the overall total
@@ -164,7 +172,8 @@ class Budget:
         spent = float(notes.get("spent_usd") or 0.0)
         kept = notes.get("business_spend")
         per = {key: float((entry or {}).get("spent") or 0.0) for key, entry in (kept or {}).items()}
-        log_total, log_per = logged_spend(calls(), self.settings) if calls is not None else (0.0, {})
+        unpriced: dict[str, float] = {}
+        log_total, log_per = logged_spend(calls(), self.settings, unpriced) if calls is not None else (0.0, {})
         for key in sorted({*businesses, *self.limits, *log_per}):
             if key not in per:  # no running total yet: start from what the call log shows
                 per[key] = log_per.get(key, 0.0)
@@ -174,6 +183,12 @@ class Budget:
         if calls is not None:
             log.info("The spending counter says $%.2f. The call log adds up to $%.2f. (The log knows less about"
                      " failed calls, so it is usually a little lower. Nothing was changed.)", spent, log_total)
+        if unpriced:
+            # Said at every start, and so always before a recount: nobody should recount blindly.
+            log.warning("The call log holds calls of models that have no price in settings.json today: %s. They are"
+                        " counted at the dearest price of all, in the sum of the call log above and in a recount, so"
+                        " that sum may be too high. Type their prices into settings.json before asking for a recount.",
+                        ", ".join(f"{name} (${usd:.2f})" for name, usd in sorted(unpriced.items())))
         more: dict[str, Any] = {}
         if recount and recount != notes.get("spend_recount_label"):
             log.warning("RECOUNT '%s': the spending counter was $%.2f and is now $%.2f, the sum of the call log.",
@@ -211,7 +226,9 @@ class Budget:
             raise ModelError(f"the spending limit of ${own:.2f} for this business is reached (${spent:.2f} spent)")
 
     def add(self, usd: float, what: str, business: str | None = None) -> None:
-        """Count `usd` on the overall total and, when the business is known, on its own total only."""
+        """Count `usd` on the overall total and, when the business is known,
+        on its own total only. The two are written together or not at all
+        (State.set_status), so they cannot disagree after a crash."""
         notes = self.state.status()
         total = float(notes.get("spent_usd") or 0.0) + usd
         changed: dict[str, Any] = {"spent_usd": total}
@@ -244,21 +261,47 @@ class BudgetedClient:
         except ModelError as err:
             # A refused or expired key ends up here: make it loud in the log.
             log.error("MODEL CALL FAILED (%s): %s", role, err)
-            if _maybe_billed(err):
-                # The model answered but the answer was unusable (cut off, not
-                # JSON), or no answer came in time and the model may have run
-                # all the same. That call was probably billed and its token
-                # counts are lost, so charge a generous guess: the cap must still hold.
-                size = (len(system) + len(user)) // 2
-                guess = charge(settings, model=self._models.get(role, ""), role=role, input_tokens=size,
-                               cache_write_tokens=size, output_tokens=GUESSED_OUTPUT_TOKENS)
-                budget.add(guess, f"failed model call ({role}), estimated", self._business)
+            guesses = _guesses(err)
+            if guesses:
+                budget.add(guesses * self._guess(role, system, user),
+                           f"failed model call ({role}), estimated for {guesses} request(s) that may have been billed",
+                           self._business)
             raise
-        budget.add(charge(settings, model=answer.model, role=role, input_tokens=answer.input_tokens,
-                          output_tokens=answer.output_tokens, cached_tokens=answer.cached_tokens,
-                          cache_write_tokens=getattr(answer, "cache_write_tokens", 0) or 0),
-                   f"model call ({role})", self._business)
+        usd = charge(settings, model=answer.model, role=role, input_tokens=answer.input_tokens,
+                     output_tokens=answer.output_tokens, cached_tokens=answer.cached_tokens,
+                     cache_write_tokens=getattr(answer, "cache_write_tokens", 0) or 0)
+        # Tries that ran into the timeout before this answer came may have been billed too.
+        late = int(getattr(answer, "timed_out_attempts", 0) or 0)
+        what = f"model call ({role})"
+        if late > 0:
+            usd += late * self._guess(role, system, user)
+            what += f", with an estimate for {late} earlier request(s) that timed out"
+        budget.add(usd, what, self._business)
         return answer
+
+    def _guess(self, role: str, system: str, user: str) -> float:
+        """USD for one request whose token counts are lost: the model
+        answered but the answer was unusable (cut off, not JSON), or no
+        answer came in time and the model may have run all the same. That
+        request was probably billed, so a generous guess is charged: the cap
+        must still hold."""
+        size = (len(system) + len(user)) // 2
+        return charge(self._budget.settings, model=self._models.get(role, ""), role=role, input_tokens=size,
+                      cache_write_tokens=size, output_tokens=GUESSED_OUTPUT_TOKENS)
+
+
+def _guesses(err: ModelError) -> int:
+    """How many requests of a failed call are charged a guess: every one
+    that ran into the timeout (the client counts them on the error), and
+    the one that was answered with something unusable (the client hangs
+    what it reported on the error as `usage`). A client that only says "may
+    have been billed", or says nothing so that the words decide, counts as one."""
+    if NOT_BILLED in str(err):
+        return 0
+    timed_out = max(int(getattr(err, "timed_out_attempts", 0) or 0), 0)
+    if getattr(err, "usage", None) is not None:
+        return timed_out + 1
+    return max(timed_out, 1) if _maybe_billed(err) else timed_out
 
 
 def _maybe_billed(err: ModelError) -> bool:
@@ -297,14 +340,14 @@ class BudgetedSearcher:
             model = str(usage.get("model") or "")
             usd = search_fee(settings) * max(1, int(usage.get("web_searches") or 0))  # at least one: never undercount
             for request in usage.get("requests") or ([usage] if usage else []):
-                if request.get("maybe_billed"):
-                    # It timed out: the search may have run. Its tokens are not known, so guess generously.
-                    usd += charge(settings, model=model, role="searcher", input_tokens=GUESSED_SEARCH_INPUT_TOKENS,
-                                  output_tokens=GUESSED_OUTPUT_TOKENS)
-                else:
-                    usd += charge(settings, model=model, role="searcher",
-                                  input_tokens=int(request.get("input_tokens") or 0),
-                                  output_tokens=int(request.get("output_tokens") or 0),
-                                  cached_tokens=int(request.get("cached_tokens") or 0),
-                                  cache_write_tokens=int(request.get("cache_write_tokens") or 0))
+                # Every try that timed out: the search may have run. Its tokens are not known, so guess
+                # generously, also when a later try of the same request was answered.
+                timed_out = int(request.get("timed_out_attempts") or 0) or (1 if request.get("maybe_billed") else 0)
+                usd += timed_out * charge(settings, model=model, role="searcher",
+                                          input_tokens=GUESSED_SEARCH_INPUT_TOKENS, output_tokens=GUESSED_OUTPUT_TOKENS)
+                usd += charge(settings, model=model, role="searcher",  # what it reported; nothing when it failed
+                              input_tokens=int(request.get("input_tokens") or 0),
+                              output_tokens=int(request.get("output_tokens") or 0),
+                              cached_tokens=int(request.get("cached_tokens") or 0),
+                              cache_write_tokens=int(request.get("cache_write_tokens") or 0))
             budget.add(usd, "web search", self._business)

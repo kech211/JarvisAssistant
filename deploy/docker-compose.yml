@@ -32,6 +32,6 @@ services:
       - ../local:/app/local:ro
       - ../data:/app/data          # read-write: SQLite needs it to copy a database that is in use
       - ../backups:/app/backups    # backups stay out of the live data folder
-    mem_limit: 150m
+    mem_limit: 400m   # a backup needs about 35 MB; mailing a 17 MB backup file about 140 MB
     logging:
       options: {max-size: "5m", max-file: "3"}

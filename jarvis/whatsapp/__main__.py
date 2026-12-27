@@ -99,11 +99,16 @@ def run(args: argparse.Namespace) -> int:
 def spending_limits(env: Any, known: Any = None) -> tuple[float, dict[str, float]]:
     """The overall cap (JARVIS_SPEND_LIMIT_USD, 5 dollars when not set) and
     the limits per business (JARVIS_SPEND_LIMITS_USD, none when not set)."""
+    import math
+
     from jarvis.whatsapp.budget import parse_limits
     try:
         limit = float(env.get("JARVIS_SPEND_LIMIT_USD") or 5)
     except ValueError:
-        raise ConfigError("JARVIS_SPEND_LIMIT_USD must be a number") from None
+        limit = math.nan
+    # "nan" and "inf" are numbers to Python, and a cap of either would never stop anything.
+    if not math.isfinite(limit) or limit < 0:
+        raise ConfigError("JARVIS_SPEND_LIMIT_USD must be a number of dollars, 0 or more (for example 5)")
     return limit, parse_limits(env.get("JARVIS_SPEND_LIMITS_USD"), known)
 
 
@@ -222,7 +227,9 @@ def _serve(args: argparse.Namespace) -> int:
         version = probe.server_version()
     except WahaError:
         version = "unknown"
-    print(f"WAHA version: {version}. Session '{session}' is {probe.session_status()}.", flush=True)
+    info = probe.session_info()
+    print(f"WAHA version: {version}. Session '{session}' is {str(info.get('status') or 'UNKNOWN')}.", flush=True)
+    print(message_store_line(probe, info), flush=True)
     if not (root / "local" / "whatsapp.json").exists():
         args.business = env.get("JARVIS_SETUP_BUSINESS") or args.business
         args.group_name = env.get("JARVIS_SETUP_GROUP_NAME") or args.group_name
@@ -230,6 +237,21 @@ def _serve(args: argparse.Namespace) -> int:
         args.minutes = float(env.get("JARVIS_SETUP_MINUTES") or 720)
         discover(args)
     return run(args)
+
+
+def message_store_line(waha: Waha, info: dict[str, Any]) -> str:
+    """One line for the log: does WAHA keep messages, so that the ones
+    missed during an outage could be read afterwards? Only these two
+    settings are taken from WAHA's answer and nothing else of it is
+    printed. Looking must never stop the start: any fault reads "unknown"."""
+    words = {True: "true", False: "false", None: "not set"}
+    try:
+        found = waha.store_settings(info)
+        enabled, full_sync = words[found["enabled"]], words[found["full_sync"]]
+    except Exception:
+        enabled = full_sync = "unknown"
+    return (f"WAHA message store: enabled={enabled}, full sync={full_sync}"
+            " (reading old messages after an outage needs both)")
 
 
 def discover(args: argparse.Namespace) -> int:

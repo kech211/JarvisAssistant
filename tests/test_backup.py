@@ -417,7 +417,7 @@ def test_prune_keeps_only_the_newest_of_a_day(tmp_path):
 def test_prune_days_and_weeks_together(tmp_path):
     dest = tmp_path / "backups"
     names = {d: touch_backup(dest, NOW - timedelta(days=d)) for d in range(70)}
-    backup.prune(dest, NOW)
+    backup.prune(dest, NOW, at_most=1000)
     # NOW is a Sunday, the last day of its ISO week: the newest backup of each
     # of the 8 weeks is a Sunday. Two of those Sundays are also among the 14 days.
     keep = set(range(14)) | {7 * w for w in range(8)}
@@ -429,7 +429,7 @@ def test_prune_week_rule_in_the_middle_of_a_week(tmp_path):
     dest = tmp_path / "backups"
     wednesday = datetime(2026, 12, 23, 3, 0, tzinfo=timezone.utc)
     names = {d: touch_backup(dest, wednesday - timedelta(days=d)) for d in range(30)}
-    backup.prune(dest, wednesday, daily=2, weekly=3)
+    backup.prune(dest, wednesday, daily=2, weekly=3, at_most=1000)
     # Days: Wed 23 and Tue 22. Weeks: this one (newest: Wed 23), then Sun 20 and Sun 13.
     assert sorted(p.name for p in dest.iterdir()) == sorted(names[d] for d in (0, 1, 3, 10))
 
@@ -642,3 +642,280 @@ def test_cli_restore_has_no_default_target(tmp_path, key):
 def test_cli_list_of_an_empty_folder(tmp_path, capsys):
     assert backup.main(["list", "--dest", str(tmp_path / "none")], env={}) == 0
     assert capsys.readouterr().out.strip()
+
+
+# --- review findings: memory, leftovers, limits, clock jumps, a running Jarvis ----
+
+def big_db(folder: Path, megabytes: int) -> Path:
+    """A database of about that size whose content does not compress."""
+    path = make_db(folder)
+    conn = sqlite3.connect(str(path))
+    conn.execute("CREATE TABLE filler (id INTEGER PRIMARY KEY, blob BLOB)")
+    for _ in range(megabytes * 4):
+        conn.execute("INSERT INTO filler (blob) VALUES (?)", (os.urandom(256 * 1024),))
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_the_file_format_is_still_one_plain_fernet_token(tmp_path, scratch, key):
+    """Made in pieces now, but any Fernet tool with the key still opens it."""
+    import io
+    import tarfile
+    db, dest = make_db(tmp_path), tmp_path / "backups"
+    made = backup.make_backup(db, dest, key, NOW)
+    plain = Fernet(key.encode()).decrypt(made.read_bytes())
+    with tarfile.open(fileobj=io.BytesIO(plain), mode="r:gz") as tar:
+        assert tar.getnames() == ["jarvis.db"]
+    # And the other way round: a file sealed by the Fernet library is read here.
+    other = tmp_path / "jarvis-20261226-030000Z.tar.gz.enc"
+    other.write_bytes(Fernet(key.encode()).encrypt(plain) + b"\n")
+    assert backup.verify(other, key) == backup.verify(made, key)
+
+
+def test_a_backup_is_made_in_pieces_not_held_in_memory(tmp_path, scratch, key):
+    import tracemalloc
+    db, dest = big_db(tmp_path, 8), tmp_path / "backups"
+    tracemalloc.start()
+    try:
+        made = backup.make_backup(db, dest, key, NOW)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert made.stat().st_size > 8 * 1024 * 1024
+    assert peak < 4 * 1024 * 1024, f"{peak:,} bytes held at once for an 8 MB database"
+    tracemalloc.start()
+    try:
+        backup.restore(made, key, tmp_path / "restored")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * 1024 * 1024
+    assert counts(tmp_path / "restored" / "jarvis.db") == counts(db)
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize("position", [0, 30, -5])
+def test_one_changed_byte_anywhere_in_a_large_file_is_noticed(tmp_path, scratch, key, position):
+    db, dest = big_db(tmp_path, 1), tmp_path / "backups"
+    made = backup.make_backup(db, dest, key, NOW)
+    data = bytearray(made.read_bytes())
+    data[position] = ord("A") if data[position] != ord("A") else ord("B")
+    made.write_bytes(bytes(data))
+    with pytest.raises(BackupError):
+        backup.verify(made, key)
+    with pytest.raises(BackupError):
+        backup.restore(made, key, tmp_path / "restored")
+    assert not (tmp_path / "restored").exists() and list(scratch.iterdir()) == []
+
+
+def leftovers(scratch: Path, dest: Path) -> tuple[list[Path], list[Path]]:
+    """What a killed backup leaves behind, and things that only look similar."""
+    dest.mkdir(parents=True, exist_ok=True)
+    stale = [scratch / "jarvis-backup-abc123", scratch / "jarvis-verify-xyz789"]
+    for folder in stale:
+        folder.mkdir()
+        (folder / "jarvis.db").write_text("readable rows")
+    part = dest / ".jarvis-20261226-030000Z.tar.gz.enc.part"
+    part.write_text("half a backup")
+    stale.append(part)
+    stay = [scratch / "jarvis-other-abc", scratch / "my-jarvis-backup-1", dest / "notes.part",
+            dest / ".hidden", dest / backup.archive_name(NOW - timedelta(days=1))]
+    stay[0].mkdir()
+    stay[1].mkdir()
+    (scratch / "jarvis-backup-file").write_text("a file, not a scratch folder")
+    stay.append(scratch / "jarvis-backup-file")
+    for path in stay[2:5]:
+        path.write_text("x")
+    return stale, stay
+
+
+def test_clear_leftovers_removes_only_what_a_killed_backup_leaves(tmp_path, scratch):
+    stale, stay = leftovers(scratch, tmp_path / "backups")
+    assert backup.clear_leftovers(tmp_path / "backups") == 3
+    assert not any(path.exists() for path in stale)
+    assert all(path.exists() for path in stay)
+    assert backup.clear_leftovers(tmp_path / "backups") == 0
+    assert backup.clear_leftovers(tmp_path / "no-such-folder") == 0
+
+
+def test_clear_leftovers_can_spare_what_is_fresh(tmp_path, scratch):
+    """A backup that another program is making right now is not torn away."""
+    stale, _ = leftovers(scratch, tmp_path / "backups")
+    assert backup.clear_leftovers(tmp_path / "backups", min_age_seconds=600) == 0
+    assert all(path.exists() for path in stale)
+    long_ago = NOW.timestamp() - 86400
+    for path in stale:
+        os.utime(path, (long_ago, long_ago))
+    assert backup.clear_leftovers(tmp_path / "backups", min_age_seconds=600) == 3
+
+
+def test_run_once_first_clears_what_an_earlier_killed_run_left(tmp_path, scratch, key):
+    db, dest = make_db(tmp_path), tmp_path / "backups"
+    stale, stay = leftovers(scratch, dest)
+    long_ago = NOW.timestamp() - 86400
+    for path in stale:
+        os.utime(path, (long_ago, long_ago))
+    status = backup.run_once(db, dest, {"JARVIS_BACKUP_KEY": key}, NOW)
+    assert status["ok"] is True
+    assert not any(path.exists() for path in stale) and all(path.exists() for path in stay)
+
+
+def test_a_stop_in_the_middle_leaves_nothing_readable(tmp_path, scratch, key, monkeypatch):
+    """SIGTERM arrives as SystemExit: it must pass through, and the scratch copy must be gone."""
+    db, dest = make_db(tmp_path), tmp_path / "backups"
+
+    def stopped(*args, **kwargs):
+        assert any(scratch.iterdir())  # the readable copy exists at this moment
+        raise SystemExit(0)
+    monkeypatch.setattr(backup, "_encrypt", stopped)
+    with pytest.raises(SystemExit):
+        backup.run_once(db, dest, {"JARVIS_BACKUP_KEY": key}, NOW, status_file=tmp_path / "backup.json")
+    assert list(scratch.iterdir()) == []
+    assert not dest.exists() or list(dest.iterdir()) == []
+
+
+def test_a_database_over_the_limit_is_refused_with_a_plain_sentence(tmp_path, scratch, key):
+    db, dest = big_db(tmp_path, 2), tmp_path / "backups"
+    env = {"JARVIS_BACKUP_KEY": key, "JARVIS_BACKUP_MAX_DB_MB": "1"}
+    status = backup.run_once(db, dest, env, NOW)
+    assert status["ok"] is False and "larger than 1 MB" in status["error"]
+    assert "JARVIS_BACKUP_MAX_DB_MB" in status["error"] and str(tmp_path) not in status["error"]
+    assert not dest.exists() or list(dest.iterdir()) == []
+    assert list(scratch.iterdir()) == []
+    assert backup.run_once(db, dest, {**env, "JARVIS_BACKUP_MAX_DB_MB": "3"}, NOW)["ok"] is True
+    assert backup.run_once(db, dest, {"JARVIS_BACKUP_KEY": key}, NOW + timedelta(seconds=1))["ok"] is True  # 60 MB
+
+
+def test_the_limit_counts_rows_that_are_still_in_the_wal(tmp_path, scratch, key):
+    db = make_db(tmp_path)
+    writer = sqlite3.connect(str(db))  # stays open, so its rows stay in the -wal file
+    writer.execute("CREATE TABLE filler (blob BLOB)")
+    for _ in range(8):
+        writer.execute("INSERT INTO filler VALUES (?)", (os.urandom(256 * 1024),))
+    writer.commit()
+    assert db.stat().st_size < 1024 * 1024 < Path(str(db) + "-wal").stat().st_size
+    status = backup.run_once(db, tmp_path / "backups", {"JARVIS_BACKUP_KEY": key, "JARVIS_BACKUP_MAX_DB_MB": "1"}, NOW)
+    writer.close()
+    assert status["ok"] is False and "larger than" in status["error"]
+
+
+@pytest.mark.parametrize("value", ["sixty", "0", "-5", "nan"])
+def test_a_limit_that_is_not_a_number_is_said_and_no_backup_is_made(tmp_path, scratch, key, value):
+    db, dest = make_db(tmp_path), tmp_path / "backups"
+    status = backup.run_once(db, dest, {"JARVIS_BACKUP_KEY": key, "JARVIS_BACKUP_MAX_DB_MB": value}, NOW)
+    assert status["ok"] is False and "JARVIS_BACKUP_MAX_DB_MB" in status["error"]
+    assert not dest.exists() or list(dest.iterdir()) == []
+
+
+@pytest.mark.parametrize("full", ["temp", "dest"])
+def test_too_little_free_disk_space_is_refused_before_anything_is_copied(tmp_path, scratch, key, monkeypatch, full):
+    db, dest = make_db(tmp_path), tmp_path / "backups"
+    size = db.stat().st_size + Path(str(db) + "-wal").stat().st_size if Path(str(db) + "-wal").exists() \
+        else db.stat().st_size
+    asked = []
+
+    def free(folder):
+        asked.append(Path(folder))
+        in_temp = Path(folder) == scratch
+        return 2 * size - 1 if in_temp == (full == "temp") else 10 ** 12
+    monkeypatch.setattr(backup, "_free_bytes", free)
+    status = backup.run_once(db, dest, {"JARVIS_BACKUP_KEY": key}, NOW)
+    assert status["ok"] is False and "free disk space" in status["error"]
+    assert asked == ([scratch] if full == "temp" else [scratch, dest])  # both places are asked
+    assert not dest.exists() or list(dest.iterdir()) == []
+    monkeypatch.setattr(backup, "_free_bytes", lambda folder: 2 * size)
+    assert backup.run_once(db, dest, {"JARVIS_BACKUP_KEY": key}, NOW)["ok"] is True
+
+
+def test_prune_deletes_at_most_three_files_in_one_run(tmp_path):
+    dest = tmp_path / "backups"
+    names = [touch_backup(dest, NOW - timedelta(days=100 + d)) for d in range(10)]  # newest first
+    touch_backup(dest, NOW)
+    assert backup.prune(dest, NOW) == sorted(names)[:3]  # the three oldest
+    assert len(list(dest.iterdir())) == 8
+    assert len(backup.prune(dest, NOW)) == 3 and len(backup.prune(dest, NOW)) == 3
+    assert len(backup.prune(dest, NOW)) == 1 and backup.prune(dest, NOW) == []
+
+
+def test_a_clock_that_jumps_forward_once_costs_at_most_three_old_backups(tmp_path, scratch, key):
+    db, dest, env = make_db(tmp_path), tmp_path / "backups", {"JARVIS_BACKUP_KEY": key}
+    names = [touch_backup(dest, NOW - timedelta(days=d)) for d in range(1, 15)]
+    status = backup.run_once(db, dest, env, NOW + timedelta(days=400))  # the clock is wrong for one run
+    assert status["ok"] is True and status["kept"] == 12  # 14 old ones less 3, plus the new one
+    assert sorted(p.name for p in dest.iterdir())[:11] == sorted(names)[3:]
+    # The clock is right again: nothing more is lost, and the new backup is kept.
+    status = backup.run_once(db, dest, env, NOW)
+    assert status["ok"] is True and status["kept"] == 13
+    assert backup.archive_name(NOW) in [p.name for p in dest.iterdir()]
+
+
+def test_a_clock_that_jumps_backward_deletes_nothing(tmp_path, scratch, key):
+    db, dest, env = make_db(tmp_path), tmp_path / "backups", {"JARVIS_BACKUP_KEY": key}
+    names = [touch_backup(dest, NOW - timedelta(days=d)) for d in range(1, 15)]
+    status = backup.run_once(db, dest, env, NOW - timedelta(days=400))
+    assert status["ok"] is True and status["kept"] == 15
+    assert set(names) < {p.name for p in dest.iterdir()}
+
+
+def running_database(folder: Path, beat_ago: float) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    state = State(folder / "jarvis.db")
+    state.set_status(heartbeat_at=NOW.timestamp() - beat_ago)
+    state.close()
+    return folder / "jarvis.db"
+
+
+def test_restore_with_force_refuses_a_database_jarvis_is_running_on(tmp_path, scratch, key):
+    db, dest = make_db(tmp_path), tmp_path / "backups"
+    made = backup.make_backup(db, dest, key, NOW)
+    target = tmp_path / "live-data"
+    live = running_database(target, beat_ago=40)
+    before = dump(live)
+    with pytest.raises(BackupError, match="running"):
+        backup.restore(made, key, target, force=True, now=NOW)
+    assert dump(live) == before
+    assert not any(p.name.startswith(".restore") for p in target.iterdir())
+    # Said on purpose: it goes through.
+    backup.restore(made, key, target, force=True, even_if_running=True, now=NOW)
+    assert dump(live) == dump(db)
+
+
+def test_restore_with_force_goes_through_when_the_last_sign_of_life_is_old(tmp_path, scratch, key):
+    db, dest = make_db(tmp_path), tmp_path / "backups"
+    made = backup.make_backup(db, dest, key, NOW)
+    target = tmp_path / "stopped-data"
+    running_database(target, beat_ago=301)
+    backup.restore(made, key, target, force=True, now=NOW)
+    assert dump(target / "jarvis.db") == dump(db)
+
+
+def test_cli_restore_force_and_even_if_running(tmp_path, scratch, key, capsys):
+    db, dest, env = make_db(tmp_path), tmp_path / "backups", {"JARVIS_BACKUP_KEY": key}
+    made = backup.make_backup(db, dest, key, NOW)
+    target = tmp_path / "live-data"
+    running_database(target, beat_ago=10)
+    args = ["restore", "--file", str(made), "--to", str(target), "--force"]
+    assert backup.main(args, env=env, now=NOW) != 0
+    out = capsys.readouterr().out
+    assert "running" in out and "--even-if-running" in out and str(tmp_path) not in out
+    assert backup.main(args + ["--even-if-running"], env=env, now=NOW) == 0
+    assert dump(target / "jarvis.db") == dump(db)
+
+
+def test_record_offsite_changes_only_that_part_of_the_status(tmp_path, scratch, key):
+    db, status_file = make_db(tmp_path), tmp_path / "backup.json"
+
+    def refuse(path):
+        raise OSError("no line")
+    first = backup.run_once(db, tmp_path / "backups", {"JARVIS_BACKUP_KEY": key}, NOW, offsite=refuse,
+                            status_file=status_file)
+    later = NOW + timedelta(minutes=1)
+    backup.record_offsite(status_file, True, later)
+    now = json.loads(status_file.read_text())
+    assert now["offsite"] == {"ok": True, "at": later.isoformat(timespec="seconds"), "error": None}
+    assert {k: v for k, v in now.items() if k != "offsite"} == {k: v for k, v in first.items() if k != "offsite"}
+    backup.record_offsite(status_file, False, later, "The copy to the second place failed (MailError).")
+    assert json.loads(status_file.read_text())["offsite"]["ok"] is False
+    backup.record_offsite(tmp_path / "missing.json", True, later)  # nothing to change: no file appears
+    assert not (tmp_path / "missing.json").exists()

@@ -102,6 +102,52 @@ def test_serve_says_clearly_when_the_session_does_not_exist(server, tmp_path, mo
     assert "no such session" in capsys.readouterr().out
 
 
+STORE_LINE = "WAHA message store: enabled={}, full sync={} (reading old messages after an outage needs both)"
+
+
+def _serve_until_it_waits(tmp_path, monkeypatch, capsys):
+    """Run `serve` up to the point where it waits for the missing model key; what it printed."""
+    monkeypatch.setenv("WAHA_SESSION", "Jarvis")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    (tmp_path / "local").mkdir(exist_ok=True)
+    (tmp_path / "local" / "whatsapp.json").write_text(json.dumps({"session": "Jarvis", "listen_groups": [GROUP]}))
+    monkeypatch.setattr(cli.time, "sleep", lambda s: (_ for _ in ()).throw(Stop()))
+    with pytest.raises(Stop):
+        cli.main(["serve", "--root", str(tmp_path), "--db", str(tmp_path / "data" / "j.db")])
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize("config, words", [
+    ({"noweb": {"store": {"enabled": True, "fullSync": False}}}, ("true", "false")),
+    ({"noweb": {"store": {"enabled": True, "fullSync": True}}}, ("true", "true")),
+    ({"metadata": {"SECRET-CONFIG-VALUE": "SECRET-CONFIG-VALUE"}}, ("not set", "not set")),
+    (None, ("not set", "not set")),
+])
+def test_serve_says_in_one_line_whether_waha_keeps_old_messages(server, tmp_path, monkeypatch, capsys, config, words):
+    if config is not None:
+        server.session["config"] = config
+    out = _serve_until_it_waits(tmp_path, monkeypatch, capsys)
+    lines = out.splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("WAHA version:"))
+    assert lines[at + 1] == STORE_LINE.format(*words)  # right after the version line
+    assert out.count("WAHA message store") == 1
+    assert "SECRET-CONFIG-VALUE" not in out and "6200000001" not in out  # nothing else of that answer is printed
+    assert "Session 'Jarvis' is WORKING" in out
+    # Reading only: every request to WAHA was a GET, and the session was asked about once.
+    assert {method for method, _, _ in server.requests} == {"GET"}
+    assert [path for _, path, _ in server.requests].count("/api/sessions/Jarvis") == 1
+
+
+def test_serve_starts_all_the_same_when_the_message_store_cannot_be_read(server, tmp_path, monkeypatch, capsys):
+    def broken(self, info=None):
+        raise RuntimeError("SECRET-FAULT-TEXT")
+
+    monkeypatch.setattr(cli.Waha, "store_settings", broken)
+    out = _serve_until_it_waits(tmp_path, monkeypatch, capsys)
+    assert STORE_LINE.format("unknown", "unknown") in out and "SECRET-FAULT-TEXT" not in out
+    assert "WAITING, not running: ANTHROPIC_API_KEY must be set" in out  # it went on to the next step as always
+
+
 def test_status_command_prints_one_clear_line(tmp_path, capsys):
     assert cli.main(["status", "--db", str(tmp_path / "none.db")]) == 1
     assert capsys.readouterr().out.startswith("Jarvis has never been connected")

@@ -46,7 +46,31 @@ def test_every_call_the_client_can_make_is_on_the_safe_list(server):
 
 def test_the_client_has_no_way_to_touch_the_session_or_its_webhooks():
     public = {n for n in dir(Waha) if not n.startswith("_")}
-    assert public == {"session_info", "session_status", "server_version", "group_participants", "send_text", "react", "typing"}
+    assert public == {"session_info", "session_status", "server_version", "store_settings", "group_participants",
+                      "send_text", "react", "typing"}
+
+
+@pytest.mark.parametrize("config, found", [
+    ({"noweb": {"store": {"enabled": True, "fullSync": False}}}, {"enabled": True, "full_sync": False}),
+    ({"noweb": {"store": {"enabled": True, "fullSync": True}}}, {"enabled": True, "full_sync": True}),
+    ({"noweb": {"store": {"enabled": False}}}, {"enabled": False, "full_sync": None}),
+    ({"noweb": {"store": {}}}, {"enabled": None, "full_sync": None}),
+    ({"noweb": {}}, {"enabled": None, "full_sync": None}),
+    ({"webhooks": []}, {"enabled": None, "full_sync": None}),
+    (None, {"enabled": None, "full_sync": None}),  # a session without a config
+    ("odd", {"enabled": None, "full_sync": None}),
+    ({"noweb": {"store": "odd"}}, {"enabled": None, "full_sync": None}),
+    ({"noweb": {"store": {"enabled": "true", "fullSync": 1}}}, {"enabled": None, "full_sync": None}),  # not a yes or no
+])
+def test_the_message_store_settings_are_read_from_the_session_info_and_nothing_is_changed(server, config, found):
+    server.session = {"name": "Jarvis", "status": "WORKING", "me": {"id": "6200000001@c.us"}}
+    if config is not None:
+        server.session["config"] = config
+    w = client(server)
+    assert w.store_settings() == found
+    assert server.requests == [("GET", "/api/sessions/Jarvis", None)]  # one read; nothing was sent or set
+    # Handed the session info someone already fetched, it asks WAHA nothing at all.
+    assert w.store_settings(server.session) == found and len(server.requests) == 1
 
 
 def test_a_send_to_an_unlisted_group_never_leaves_the_program(server):

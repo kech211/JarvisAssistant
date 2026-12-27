@@ -33,6 +33,7 @@ from jarvis.store import Store
 ROOT = Path(__file__).resolve().parent.parent.parent
 STALE_AFTER = timedelta(minutes=5)
 STARTING_FOR = timedelta(minutes=2)
+KEEP_GOOD_LOOK = timedelta(minutes=5)  # how long the last good health look is shown when looks fail
 idle = time.sleep  # a name of its own, so a test can stand in for the waiting
 
 
@@ -59,18 +60,28 @@ def read_connection(path: Path | None, now: datetime, started: datetime | None =
 def health_reader(db: Path | str, every: timedelta = timedelta(seconds=60)):
     """A function `(now) -> Health or None` for the alarm rows of the page.
     It looks at most once a minute, however often the page is drawn, and
-    gives None instead of failing: the page is then drawn without those rows."""
-    last: list = [None, None]  # when it last looked, and what it saw
+    gives None instead of failing: the page is then drawn without those rows.
+
+    A look that fails (the data file is locked for a moment, say) is not
+    shown at once: the last good look stays for up to five minutes. Without
+    that, the rows would vanish and come back, and each time the Sheet
+    would be rewritten."""
+    last: list = [None, None]  # when it last looked, and what it shows
+    good: list = [None, None]  # when a look last worked, and what it saw
 
     def read(now: datetime):
         if str(db) == ":memory:":
             return None  # a pretend store: there is no data folder to look in
         if last[0] is None or now - last[0] >= every:
-            last[0] = now
             try:
-                last[1] = read_health(Path(db), Path(db).parent, now)
+                seen = read_health(Path(db), Path(db).parent, now)
             except Exception:
-                last[1] = None
+                seen = None
+            if seen is not None and not seen.unknown:
+                good[:] = [now, seen]
+            elif good[0] is not None and now - good[0] <= KEEP_GOOD_LOOK:
+                seen = good[1]
+            last[:] = [now, seen]
         return last[1]
     return read
 

@@ -1,8 +1,13 @@
 """The guard: when to mail the owner (the Watch) and when to make a backup."""
 
 import json
+import os
+import signal
 import sqlite3
-from datetime import timedelta
+import tempfile
+import threading
+import time
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -19,9 +24,10 @@ HOUR = timedelta(hours=1)
 
 class PretendMailer:
     def __init__(self):
-        self.sent, self.failing = [], False
+        self.sent, self.failing, self.file_tries = [], False, 0
 
     def send(self, subject, body, attachment=None, to=None):
+        self.file_tries += attachment is not None
         if self.failing:
             raise MailError("the mail could not be sent (OSError)")
         self.sent.append({"subject": subject, "body": body, "attachment": attachment, "to": to})
@@ -45,6 +51,11 @@ class Scene:
     def round(self, *problems, after=MIN, unknown=()):
         self.now += after
         self.watch.round(Health(at=self.now, problems=tuple(problems), unknown=frozenset(unknown)), self.now)
+
+    def good(self, looks=3, *problems):
+        """Three good looks in a row: what it takes for an incident to count as over."""
+        for _ in range(looks):
+            self.round(*problems)
 
     @property
     def subjects(self):
@@ -102,8 +113,7 @@ def test_a_short_outage_is_never_mailed(scene):
     start = scene.now
     for _ in range(5):
         scene.round(down(start))
-    scene.round()
-    scene.round()
+    scene.good()
     assert scene.subjects == []
     assert json.loads((scene.folder / "alerts.json").read_text())["incidents"] == {}
 
@@ -113,7 +123,7 @@ def test_recovery_is_mailed_once_with_the_duration(scene):
     for _ in range(11):
         scene.round(down(start))
     scene.round(down(start), after=3 * HOUR)
-    scene.round()
+    scene.good()
     assert len(scene.subjects) == 2 and scene.subjects[1].startswith("[Jarvis Lab] RECOVERED")
     body = scene.mailer.sent[1]["body"]
     assert "3 hours 12 minutes" in body and "were not read" in body
@@ -143,7 +153,7 @@ def test_one_outage_that_changes_its_face_is_one_incident(scene):
         scene.round(down(start, "not_running"))
     for _ in range(11):
         scene.round(down(start, "connection"))
-    scene.round()
+    scene.good()
     assert [s.split("]")[1].split(":")[0].strip() for s in scene.subjects] == ["PROBLEM", "RECOVERED"]
 
 
@@ -173,7 +183,7 @@ def test_the_same_kind_for_two_businesses_is_two_incidents(scene):
     scene.round(alpha, beta)
     scene.round(alpha, beta)
     assert len(scene.subjects) == 2
-    scene.round(beta)
+    scene.good(3, beta)
     assert len(scene.subjects) == 3 and "RECOVERED" in scene.subjects[2] and "alpha" in scene.mailer.sent[2]["body"]
 
 
@@ -185,9 +195,9 @@ def test_two_problems_at_once_each_follow_their_own_rules(scene):
     for _ in range(10):
         scene.round(down(start), failed)
     assert len(scene.subjects) == 2
-    scene.round(down(start))  # the backup works again, the outage goes on
+    scene.good(3, down(start))  # the backup works again, the outage goes on
     assert len(scene.subjects) == 3 and "RECOVERED" in scene.subjects[2] and "backup" in scene.subjects[2].lower()
-    scene.round()
+    scene.good()
     assert len(scene.subjects) == 4
 
 
@@ -202,6 +212,10 @@ def test_a_restart_in_the_middle_of_an_incident_neither_repeats_nor_forgets(scen
     scene.restart()
     scene.round(down(start))
     assert len(scene.subjects) == 1  # not mailed again
+    scene.round()
+    scene.restart()  # also between the good looks: the count is kept
+    scene.round()
+    assert len(scene.subjects) == 1
     scene.restart()
     scene.round()
     assert len(scene.subjects) == 2 and "RECOVERED" in scene.subjects[1]
@@ -225,7 +239,7 @@ def test_a_mail_that_cannot_be_sent_is_tried_again_next_round(scene):
 def test_a_failed_alert_and_its_recovery_both_arrive_in_order(scene):
     scene.mailer.failing = True
     scene.round(Problem("backup_failed", "problem", since=scene.now))
-    scene.round()
+    scene.good()
     scene.mailer.failing = False
     scene.round()
     assert [s.split("]")[1].split(":")[0].strip() for s in scene.subjects] == ["PROBLEM", "RECOVERED"]
@@ -239,7 +253,7 @@ def test_without_mail_the_state_is_still_kept_and_logged(tmp_path):
     assert len(scene.lines) == 1 and "PROBLEM" in scene.lines[0] and "not mailed" in scene.lines[0]
     notes = json.loads((tmp_path / "alerts.json").read_text())
     assert notes["incidents"]["connection"]["alerted_at"] and notes["pending"] == []
-    scene.round()
+    scene.good()
     assert len(scene.lines) == 2 and "RECOVERED" in scene.lines[1]
 
 
@@ -251,6 +265,10 @@ def test_what_cannot_be_read_right_now_is_not_called_recovered(scene):
     scene.round(Problem("unreadable", "problem"), unknown={"database"})
     assert len(scene.subjects) == 1
     scene.round(down(start))
+    scene.round()
+    scene.round(Problem("unreadable", "problem"), unknown={"database"})  # not a good look, and not a bad one
+    scene.round()
+    assert len(scene.subjects) == 1
     scene.round()
     assert len(scene.subjects) == 2 and "RECOVERED" in scene.subjects[1]
 
@@ -266,7 +284,7 @@ def test_notes_that_cannot_be_written_do_not_make_the_same_mail_go_out_every_min
     assert len([line for line in scene.lines if "could not be written" in line]) == 1
     monkeypatch.undo()
     scene.round(problem)
-    scene.round()
+    scene.good()
     assert len(scene.subjects) == 2 and "RECOVERED" in scene.subjects[1]
     assert json.loads((scene.folder / "alerts.json").read_text())["incidents"] == {}
 
@@ -304,7 +322,7 @@ class PretendBackup:
     """Stands in for jarvis.backup.run_once and writes the same status file."""
 
     def __init__(self):
-        self.calls, self.ok, self.explode = [], True, False
+        self.calls, self.ok, self.explode, self.error = [], True, False, "no room"
 
     def __call__(self, db_path, dest, env, now, *, extras=(), offsite=None, status_file=None, **more):
         self.calls.append({"db": db_path, "dest": dest, "env": env, "now": now, "extras": list(extras),
@@ -314,7 +332,7 @@ class PretendBackup:
         earlier = json.loads(status_file.read_text()).get("last_ok_at") if status_file.exists() else None
         stamp = now.isoformat(timespec="seconds")
         status = {"ok": self.ok, "at": stamp, "last_ok_at": stamp if self.ok else earlier, "file": "x.bak",
-                  "bytes": 10, "kept": 1, "error": None if self.ok else "no room", "offsite": None}
+                  "bytes": 10, "kept": 1, "error": None if self.ok else self.error, "offsite": None}
         status_file.write_text(json.dumps(status))
         return status
 
@@ -395,6 +413,9 @@ def test_a_failed_backup_is_tried_again_after_an_hour_and_mailed_once(post):
     post.round(after=30 * MIN)
     assert len(post.backup.calls) == 2
     post.round()
+    post.round()
+    assert len(post.mailer.sent) == 1  # the look of a round comes before its backup, and one good look is not enough
+    post.round()
     assert "RECOVERED" in post.mailer.subjects[-1] and len(post.mailer.sent) == 2
 
 
@@ -422,8 +443,8 @@ def test_the_copy_elsewhere_is_one_mail_with_the_file(tmp_path):
     assert mail["subject"].startswith("[Jarvis Lab] ")
     big = tmp_path / "big.bak"
     with big.open("wb") as handle:
-        handle.truncate(20 * 1024 * 1024 + 1)  # a file with a size and nothing in it
-    with pytest.raises(MailError, match="20 MB"):
+        handle.truncate(17 * 1024 * 1024 + 1)  # a file with a size and nothing in it
+    with pytest.raises(MailError, match="17 MB"):
         send(big)
     assert len(post.mailer.sent) == 1
 
@@ -434,7 +455,8 @@ def test_an_outage_seen_by_the_guard_is_mailed(post):
     for _ in range(12):
         post.round(beat=False)
     assert len(post.mailer.sent) == 1 and "PROBLEM" in post.mailer.subjects[0]
-    post.round()
+    for _ in range(3):
+        post.round()
     assert "RECOVERED" in post.mailer.subjects[-1]
 
 
@@ -484,6 +506,7 @@ def test_the_loop_sleeps_a_minute_between_rounds(post):
 
 def test_the_command_line(tmp_path, monkeypatch):
     made = {}
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))  # the start clears leftovers in the temp folder
 
     def pretend_run(self, sleep=None):
         made["guard"] = self
@@ -523,7 +546,7 @@ def test_the_server_files_run_the_guard_apart_from_the_live_data():
     assert len(text) < 8192, "the panel takes no more than 8192 characters"
     compose = yaml.safe_load(text)
     guard, jarvis, page = (compose["services"][name] for name in ("guard", "jarvis", "page"))
-    assert guard["mem_limit"] == "150m" and "networks" not in guard and "ports" not in guard
+    assert guard["mem_limit"] == "400m" and "networks" not in guard and "ports" not in guard
     assert guard["environment"]["JARVIS_RUN"] == (
         "jarvis.guard --db /app/data/jarvis.db --data /app/data --backups /app/backups --local /app/local")
     volumes = [v.split()[0] for v in guard["volumes"]]
@@ -532,7 +555,7 @@ def test_the_server_files_run_the_guard_apart_from_the_live_data():
     assert not any("backups" in v for service in (jarvis, page) for v in service["volumes"])
     optional = ["JARVIS_PROJECT_LABEL", "JARVIS_BACKUP_KEY", "JARVIS_BUNDLE_KEY", "JARVIS_BACKUP_EMAIL_TO",
                 "JARVIS_SMTP_HOST", "JARVIS_SMTP_PORT", "JARVIS_SMTP_USER", "JARVIS_SMTP_PASSWORD",
-                "JARVIS_ALERT_EMAIL_TO", "JARVIS_ALERT_EMAIL_FROM"]
+                "JARVIS_ALERT_EMAIL_TO", "JARVIS_ALERT_EMAIL_FROM", "JARVIS_BACKUP_MAX_DB_MB"]
     assert all(guard["environment"][name] == "${" + name + ":-}" for name in optional)
     assert "ANTHROPIC_API_KEY" not in guard["environment"] and "WAHA_API_KEY" not in guard["environment"]
     assert all(jarvis["environment"][name] == "${" + name + ":-}"
@@ -543,6 +566,7 @@ def test_the_server_files_run_the_guard_apart_from_the_live_data():
     local = yaml.safe_load((deploy / "docker-compose.yml").read_text())["services"]["guard"]
     assert local["entrypoint"][:3] == ["python", "-m", "jarvis.guard"] and "../backups:/app/backups" in [
         v.split()[0] for v in local["volumes"]]
+    assert local["mem_limit"] == "400m"
     example = (deploy / "env.example").read_text()
     assert all(f"\n{name}=\n" in example for name in optional)
 
@@ -584,3 +608,254 @@ def test_with_the_real_backup_step_a_sealed_file_lands_outside_the_data_folder(t
     bare.round()
     assert backup.list_backups(bare.backups) == [] and len(bare.mailer.sent) == 1
     assert "backup failed" in bare.mailer.subjects[0]
+
+
+# --- review findings ----------------------------------------------------------
+
+SENTENCE = "The database could not be copied (OSError). Nothing was kept."
+
+
+def test_the_watch_step_runs_before_the_backup_step(post, monkeypatch):
+    """A backup that gets the guard killed must not take the alarms down with it."""
+    order = []
+    real = guard_module.read_health
+
+    def look(*args, **more):
+        order.append("watch")
+        return real(*args, **more)
+    monkeypatch.setattr(guard_module, "read_health", look)
+    make = post.backup
+
+    def backup(*args, **more):
+        order.append("backup")
+        return make(*args, **more)
+    post.guard._backup = backup
+    post.round()
+    assert order == ["watch", "backup"]
+
+
+def test_the_log_says_why_a_backup_failed(post):
+    post.backup.ok, post.backup.error = False, SENTENCE
+    post.round()
+    assert any(SENTENCE in line and "one hour" in line for line in post.lines)
+
+
+def test_a_reason_that_is_not_one_plain_sentence_is_not_copied_into_the_log(post):
+    post.backup.ok, post.backup.error = False, "Traceback (most recent call last):\n  File x"
+    post.round()
+    assert not any("Traceback" in line for line in post.lines)
+    assert any("did not work" in line for line in post.lines)
+
+
+def test_the_start_clears_what_a_killed_backup_left_and_sigterm_is_a_clean_stop(tmp_path, monkeypatch):
+    scratch = tmp_path / "temp"
+    for path in (scratch / "jarvis-backup-old", scratch / "jarvis-verify-old", tmp_path / "b"):
+        path.mkdir(parents=True)
+    (scratch / "jarvis-backup-old" / "jarvis.db").write_text("readable rows")
+    (tmp_path / "b" / ".jarvis-20261226-030000Z.tar.gz.enc.part").write_text("half")
+    (tmp_path / "b" / "jarvis-20261226-030000Z.tar.gz.enc").write_text("a backup")
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("signals can only be caught in the main thread")
+    seen, before = {}, signal.getsignal(signal.SIGTERM)
+
+    def run_until_told_to_stop(self, sleep=None):
+        seen["leftovers"] = sorted(p.name for p in scratch.iterdir())
+        # Without a handler of the guard's own, the signal below would end the test run itself.
+        assert signal.getsignal(signal.SIGTERM) not in (signal.SIG_DFL, signal.SIG_IGN, before)
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)  # what `docker stop` sends
+            for _ in range(100):  # the signal arrives within a moment
+                time.sleep(0.05)
+            seen["survived"] = True
+        finally:
+            seen["finally_ran"] = True  # this is where a backup removes its readable copy
+    monkeypatch.setattr(Guard, "run_forever", run_until_told_to_stop)
+    lines = []
+    code = guard_module.main(["--db", str(tmp_path / "d" / "jarvis.db"), "--data", str(tmp_path / "d"),
+                              "--backups", str(tmp_path / "b"), "--local", str(tmp_path / "l")],
+                             env={}, log=lines.append)
+    assert code == 0 and seen == {"leftovers": [], "finally_ran": True}
+    assert sorted(p.name for p in (tmp_path / "b").iterdir()) == ["jarvis-20261226-030000Z.tar.gz.enc"]
+    assert any("asked to stop" in line for line in lines) and any("left" in line for line in lines)
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+# --- a clock that jumps ---
+
+def test_a_clock_that_jumps_forward_once_does_not_stop_the_backups(post):
+    post.round()
+    assert len(post.backup.calls) == 1
+    post.round(after=timedelta(days=400))  # the clock is wrong for a moment: a backup with that stamp
+    assert len(post.backup.calls) == 2
+    post.round(after=-timedelta(days=400))  # right again; the next backup would be 400 days away
+    assert len(post.backup.calls) == 3 and any("clock" in line for line in post.lines)
+    for _ in range(23):  # and from here on: one a day, as always
+        post.round(after=HOUR)
+    assert len(post.backup.calls) == 3
+    post.round(after=HOUR)
+    assert len(post.backup.calls) == 4
+
+
+def test_after_a_restart_a_last_good_backup_from_the_future_is_not_believed(post):
+    post.round(after=timedelta(days=400))
+    assert len(post.backup.calls) == 1
+    post.now -= timedelta(days=400)
+    post.start()  # backup.json says: last good one in 400 days
+    post.round()
+    assert len(post.backup.calls) == 2
+    post.start()
+    post.round(after=HOUR)
+    assert len(post.backup.calls) == 2  # recovered: the stamp is believable again
+
+
+def test_a_clock_that_jumps_backward_and_comes_back(post):
+    post.round()
+    post.round(after=-timedelta(days=400))  # back a year: "last good one" is in the future now
+    assert len(post.backup.calls) == 2
+    post.round(after=HOUR)
+    assert len(post.backup.calls) == 2  # not one per round
+    post.round(after=timedelta(days=400))  # right again: the last good one is a year old
+    assert len(post.backup.calls) == 3
+    post.round(after=HOUR)
+    assert len(post.backup.calls) == 3
+
+
+def test_a_few_minutes_between_two_clocks_is_not_a_jump(post):
+    post.round()
+    post.now -= 4 * MIN
+    post.start()
+    post.round()
+    assert len(post.backup.calls) == 1 and not any("clock" in line for line in post.lines)
+
+
+# --- a connection that flaps ---
+
+def flap(scene, down_minutes, up_minutes, hours):
+    start = scene.now
+    while scene.now - start < hours * HOUR:
+        since = scene.now + MIN
+        for _ in range(down_minutes):
+            scene.round(down(since))
+        for _ in range(up_minutes):
+            scene.round()
+
+
+def test_an_incident_ends_only_after_three_good_looks_in_a_row(scene):
+    start = scene.now
+    for _ in range(11):
+        scene.round(down(start))
+    assert len(scene.subjects) == 1
+    scene.round()
+    scene.round()
+    scene.round(down(scene.now))  # two good looks, then down again: still the same incident
+    scene.round()
+    scene.round()
+    assert len(scene.subjects) == 1
+    scene.round()  # the third good look in a row
+    assert len(scene.subjects) == 2 and "RECOVERED" in scene.subjects[1]
+    # It ended at the first of the three good looks, 15 minutes after the start.
+    assert "It lasted 15 minutes" in scene.mailer.sent[1]["body"]
+
+
+def test_nine_minutes_down_one_minute_up_for_hours_is_one_alarm(scene):
+    flap(scene, 9, 1, hours=5)
+    assert len(scene.subjects) == 1 and "PROBLEM" in scene.subjects[0]
+    assert len(scene.mailer.sent) == 1 and scene.now - NOW >= 5 * HOUR
+
+
+def test_twelve_minutes_down_one_minute_up_for_hours_is_no_mail_storm(scene):
+    flap(scene, 12, 1, hours=5)
+    assert len(scene.subjects) == 1 and "PROBLEM" in scene.subjects[0]
+
+
+def test_incidents_that_really_end_and_come_back_are_mailed_once_per_six_hours(scene):
+    flap(scene, 12, 3, hours=5)
+    assert [s.split("] ")[1].split(":")[0] for s in scene.subjects] == ["PROBLEM", "RECOVERED"]
+    assert sum("No second mail" in line or "not mailed again" in line for line in scene.lines) >= 1
+    flap(scene, 12, 3, hours=2)  # the six hours are over in here
+    tags = [s.split("] ")[1].split(":")[0] for s in scene.subjects]
+    assert tags == ["PROBLEM", "RECOVERED", "PROBLEM", "RECOVERED"]
+    flap(scene, 12, 3, hours=12)
+    assert len(scene.subjects) <= 4 + 2 * 2
+
+
+def test_reminders_still_come_once_a_day_while_it_flaps(scene):
+    flap(scene, 9, 1, hours=49)
+    tags = [s.split("] ")[1].split(":")[0] for s in scene.subjects]
+    assert tags == ["PROBLEM", "STILL A PROBLEM", "STILL A PROBLEM"]
+
+
+# --- mail switched on later, and the copy by email ---
+
+def test_mail_switched_on_during_an_incident_sends_the_alert_at_the_next_round(tmp_path):
+    scene = Scene(tmp_path, mail=False)
+    start = scene.now
+    for _ in range(12):
+        scene.round(down(start))
+    assert any("not mailed" in line for line in scene.lines)
+    scene.mailer = PretendMailer()
+    scene.restart()  # the settings went in; the guard was started again
+    scene.round(down(start))
+    assert len(scene.subjects) == 1 and "PROBLEM" in scene.subjects[0]
+    scene.round(down(start), after=HOUR)
+    assert len(scene.subjects) == 1  # once
+    for _ in range(3):
+        scene.round()
+    assert "RECOVERED" in scene.subjects[-1] and len(scene.subjects) == 2
+
+
+def real_post(tmp_path):
+    """A guard with the real backup step and a copy by email asked for."""
+    pytest.importorskip("jarvis.backup")
+    from cryptography.fernet import Fernet
+    post = Post(tmp_path, env={"JARVIS_BACKUP_KEY": Fernet.generate_key().decode(),
+                               "JARVIS_BACKUP_EMAIL_TO": "vault@example.test"})
+    post.guard = Guard(post.db, post.data, post.backups, post.local, post.env, now=lambda: post.now,
+                       mailer=post.mailer, log=post.lines.append)
+    return post
+
+
+def offsite_note(post):
+    return json.loads((post.data / "backup.json").read_text())["offsite"]
+
+
+def test_a_failed_copy_by_email_is_tried_again_on_the_next_round(tmp_path):
+    post = real_post(tmp_path)
+    post.mailer.failing = True
+    post.round()
+    assert offsite_note(post)["ok"] is False and post.mailer.file_tries == 1
+    post.mailer.failing = False
+    post.round()
+    note = offsite_note(post)
+    assert (note["ok"], note["error"]) == (True, None) and datetime.fromisoformat(note["at"]) == post.now
+    files = [m for m in post.mailer.sent if m["attachment"] is not None]
+    assert len(files) == 1 and files[0]["to"] == ["vault@example.test"]
+    post.round()
+    post.round()
+    assert len([m for m in post.mailer.sent if m["attachment"] is not None]) == 1  # sent once
+
+
+def test_the_copy_is_tried_three_more_times_and_then_waits_for_the_next_backup(tmp_path):
+    post = real_post(tmp_path)
+    post.mailer.failing = True
+    for _ in range(10):
+        post.round()
+    assert post.mailer.file_tries == 1 + 3  # with the backup, then three rounds
+    note = offsite_note(post)
+    assert note["ok"] is False and note["error"] == "The copy to the second place failed (MailError)."
+    assert any("next backup" in line for line in post.lines)
+    post.mailer.failing = False
+    post.round(after=24 * HOUR)  # the next backup takes its copy along
+    assert offsite_note(post)["ok"] is True
+    assert len([m for m in post.mailer.sent if m["attachment"] is not None]) == 1
+
+
+def test_the_local_image_installs_what_the_backups_need():
+    """deploy/Dockerfile installs the project itself: what it needs must be in pyproject.toml."""
+    import tomllib
+    from pathlib import Path
+    root = Path(__file__).parents[1]
+    needed = tomllib.loads((root / "pyproject.toml").read_text())["project"]["dependencies"]
+    assert "cryptography" in needed and "anthropic" in needed
+    assert "pip install --no-cache-dir ." in (root / "deploy" / "Dockerfile").read_text()

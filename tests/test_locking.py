@@ -147,3 +147,78 @@ def test_an_older_database_gets_the_new_cost_columns(tmp_path):
                       cached_tokens=60, cache_write_tokens=30, ok=False, at="2027-01-05T10:00:00+07:00")
     rows = Store(path).for_business("alpha").model_calls()  # opening twice adds nothing twice
     assert [(r["input_tokens"], r["cache_write_tokens"], r["ok"]) for r in rows] == [(10, 0, 1), (100, 30, 0)]
+
+
+# --- an old file opened by several programs at the same moment ----------------
+OLD_CALL_LOG = ("CREATE TABLE model_calls (id INTEGER PRIMARY KEY, business TEXT NOT NULL, message_id TEXT, role TEXT,"
+                " model TEXT, input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, at TEXT)")
+
+
+def old_file(path):
+    """A database as the first version made it: a call log without the later columns."""
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")  # as the live file is
+    conn.execute(OLD_CALL_LOG)
+    conn.execute("INSERT INTO model_calls (business, message_id, role, model, input_tokens, output_tokens,"
+                 " cached_tokens, at) VALUES ('alpha', 'm1', 'router', 'm', 1, 1, 0, '2027-01-05T10:00:00+07:00')")
+    conn.commit()
+    conn.close()
+
+
+def test_an_old_file_opened_by_several_programs_at_once_gets_each_column_once(tmp_path):
+    """The worker, the guard and the cost report may all open the file right
+    after an update. Each finds the new columns missing; only one may add them."""
+    from jarvis.store import ADDED_COLUMNS
+
+    for round_number in range(40):
+        path = tmp_path / f"old-{round_number}.db"
+        old_file(path)
+        together, problems = threading.Barrier(6), []
+
+        def open_it():
+            try:
+                together.wait(5)
+                store = Store(path)
+                store.for_business("alpha").log_model_call(message_id="m2", role="router", model="m", input_tokens=1,
+                                                           output_tokens=1, cached_tokens=0, at="x", attempts=2)
+                store.close()
+            except Exception as err:  # collected, so the failure is shown by the test and not lost in a thread
+                problems.append(f"{type(err).__name__}: {err}")
+
+        threads = [threading.Thread(target=open_it) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert problems == []
+        conn = sqlite3.connect(path)
+        names = [row[1] for row in conn.execute("PRAGMA table_info(model_calls)")]
+        assert set(ADDED_COLUMNS["model_calls"]) <= set(names) and len(names) == len(set(names))
+        assert conn.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0] == 7  # the old row and one per program
+        conn.close()
+
+
+def test_a_column_another_program_added_a_moment_ago_is_not_an_error(tmp_path, monkeypatch):
+    """The other half of the same race, made certain: this program still
+    believes the column is missing when it asks for it to be added."""
+    from jarvis import store as stores
+
+    path = tmp_path / "old.db"
+    old_file(path)
+    Store(path).close()  # every column is there now
+    monkeypatch.setattr(stores, "_missing_columns", lambda conn: [("model_calls", "attempts", "INTEGER NOT NULL DEFAULT 1")])
+    store = Store(path)  # asks for a column that exists: "duplicate column name" is swallowed
+    assert len(store.for_business("alpha").model_calls()) == 1
+    store.close()
+
+
+def test_another_fault_while_adding_a_column_is_not_swallowed(tmp_path, monkeypatch):
+    from jarvis import store as stores
+
+    path = tmp_path / "old.db"
+    old_file(path)
+    monkeypatch.setattr(stores, "_missing_columns", lambda conn: [("no_such_table", "x", "TEXT")])
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        Store(path)
+    monkeypatch.undo()
+    Store(path).close()  # the failed try left no lock and nothing half-done behind

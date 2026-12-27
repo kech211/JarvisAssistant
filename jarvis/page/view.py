@@ -7,6 +7,7 @@ place where businesses meet: on the owner's screen.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Callable
@@ -20,6 +21,7 @@ from jarvis.store import Store
 from jarvis.types import Task
 
 PAGE_KINDS = ("page_conflict", "page_rejected_edit")
+SPEND_STEP_USD, SPEND_STEP_SHARE = 0.10, 0.05  # the steps spending is shown in while it is below the warning
 WIDTHS = (20, 130, 330, 110, 105, 120, 150, 90, 120)
 
 # Where the "page last checked" time sits on the first tab, so the sync can
@@ -226,17 +228,27 @@ def _warn_row(label: str, text: str, warn: bool) -> list[Cell]:
     return _pad([Cell(), Cell(label, NOTE), Cell(text, WARN if warn else NOTE)])
 
 
+def _rounded(spent: float, limit: float | None) -> str:
+    """Spending in big steps, "1.00": the nearest 10 cents, or the nearest
+    5% of the limit when that is the bigger step. Every model call moves the
+    real figure by a cent or so, and a row that changed each time would
+    rewrite the Sheet all day."""
+    step = max(SPEND_STEP_USD, SPEND_STEP_SHARE * limit) if limit else SPEND_STEP_USD
+    return f"{math.floor(spent / step + 0.5 + 1e-9) * step:.2f}"
+
+
 def _spend_text(spend: Any, w: dict) -> tuple[str, bool]:
-    """("$0.91 dari $4.00", in the warning style or not)."""
+    """("~$1.00 dari $4.00", in the warning style or not). Rounded while all
+    is well; to the cent from the warning on, where the exact figure matters."""
     if spend.limit is None:
-        return f"${spend.spent:.2f}", False
-    text = w["spend_of"].format(spent=f"{spend.spent:.2f}", limit=f"{spend.limit:.2f}")
+        return f"~${_rounded(spend.spent, None)}", False
     share = spend.share or 0.0
+    exact = w["spend_of"].format(spent=f"{spend.spent:.2f}", limit=f"{spend.limit:.2f}")
     if share >= 1:
-        return text + w["spend_reached"], True
+        return exact + w["spend_reached"], True
     if share >= DEFAULT_LIMITS["spend_warning_share"]:
-        return text + w["spend_share"].format(n=int(share * 100 + 1e-9)), True
-    return text, False
+        return exact + w["spend_share"].format(n=int(share * 100 + 1e-9)), True
+    return "~" + w["spend_of"].format(spent=_rounded(spend.spent, spend.limit), limit=f"{spend.limit:.2f}"), False
 
 
 def _health_rows(health: Any, down: bool, state: str, now: datetime, tz, w: dict,

@@ -91,18 +91,23 @@ class ModelReply:
     cache_write_tokens: int = 0  # written to the prompt cache (part of input_tokens)
     attempts: int = 1  # how many requests it took (2 when the first one failed and was tried again)
     seconds: float = 0.0  # how long the whole call took, with every try and pause; 0 when not measured
+    # How many requests of this call ran into the timeout before the answer came. Each may have
+    # been billed although nothing came back, so the spending counter charges a guess for each.
+    timed_out_attempts: int = 0
 
 
 class ModelError(Exception):
     """The model call failed or returned something unusable.
 
     A client may say more about the failure by setting these on the error:
-    how many requests were made, how long it all took, and whether the model
-    may have run (and been charged) although no usable answer came back.
-    `maybe_billed` stays None when the client does not know."""
+    how many requests were made, how long it all took, how many of the
+    requests ran into the timeout, and whether the model may have run (and
+    been charged) although no usable answer came back. `maybe_billed` stays
+    None when the client does not know."""
 
     attempts: int = 1
     seconds: float = 0.0
+    timed_out_attempts: int = 0
     maybe_billed: bool | None = None
 
 

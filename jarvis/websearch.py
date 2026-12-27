@@ -110,19 +110,22 @@ class AnthropicWebSearcher:
             for _ in range(MAX_REQUESTS):
                 # Counted before it is sent: a failed request is one too.
                 made.append({"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0,
-                             "web_searches": 0, "ok": False, "attempts": 1, "seconds": 0.0})
+                             "web_searches": 0, "ok": False, "attempts": 1, "seconds": 0.0, "timed_out_attempts": 0})
                 try:
                     # The same time limits as every other model call (settings.json, "api").
                     sent = send(self._sdk, self._settings.api, sleep=self._sleep, clock=self._clock,
                                 messages=messages, **request)
                 except ModelError as err:
                     # `maybe_billed`: it timed out, so the search may have run and been charged.
-                    made[-1].update(attempts=err.attempts, seconds=err.seconds, maybe_billed=bool(err.maybe_billed))
+                    # `timed_out_attempts`: how many of its tries did; the spending counter charges a guess for each.
+                    made[-1].update(attempts=err.attempts, seconds=err.seconds, maybe_billed=bool(err.maybe_billed),
+                                    timed_out_attempts=err.timed_out_attempts)
                     raise
                 response = sent.response
                 model = getattr(response, "model", model) or model
                 made[-1] = {**usage_of(response), "web_searches": web_searches_of(response), "ok": True,
-                            "attempts": sent.attempts, "seconds": sent.seconds}
+                            "attempts": sent.attempts, "seconds": sent.seconds,
+                            "timed_out_attempts": sent.timed_out_attempts}
                 if response.stop_reason != "pause_turn":
                     break
                 # The server paused a long search. The resume may only use the web

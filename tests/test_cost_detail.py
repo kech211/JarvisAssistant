@@ -183,6 +183,66 @@ def test_gaps_between_calls_of_the_same_role(d):
     assert d["gaps"]["alpha"]["researcher"] == {"gaps": 0, "within_5m": None, "within_60m": None, "median_seconds": None}
 
 
+def clocked(*calls):
+    """A store with one business and the given calls: (message id, role, minute of the message, moment of
+    the call in seconds after NOW, or None for a call logged before that moment was recorded)."""
+    store = Store(":memory:")
+    bs = store.for_business("alpha")
+    for mid, role, minute, second in calls:
+        moment = None if second is None else (NOW + timedelta(seconds=second)).astimezone(timezone.utc).isoformat(timespec="seconds")
+        bs.log_model_call(message_id=mid, role=role, model="big", input_tokens=1, output_tokens=0, cached_tokens=0,
+                          at=at(minute), called_at=moment)
+    return store
+
+
+def test_gaps_are_measured_between_the_moments_of_the_calls_not_the_times_of_the_messages():
+    # Three messages written within one minute, but handled late and far apart (a backlog after an outage):
+    # the calls were made 0, 400 and 4,400 seconds after NOW. The cache cares about the calls.
+    store = clocked(("MID-1", "assistant", 0, 0), ("MID-2", "assistant", 0, 400), ("MID-3", "assistant", 1, 4400))
+    found = costs.detail(store, SETTINGS)
+    assert found["gaps"]["alpha"]["assistant"] == {"gaps": 2, "within_5m": 0.0, "within_60m": 0.5,
+                                                   "median_seconds": pytest.approx(2200)}
+    assert found["gap_basis"] == {"call_times": 2, "message_times": 0}
+
+
+def test_two_calls_for_one_message_are_a_gap_only_when_their_own_moments_are_known():
+    # The same message handled twice (it failed and was delivered again 90 seconds later): with the
+    # moments of the calls on record that is a real gap of 90 seconds between two calls.
+    store = clocked(("MID-1", "assistant", 0, 5), ("MID-1", "assistant", 0, 95), ("MID-2", "assistant", 10, 605))
+    found = costs.detail(store, SETTINGS)
+    assert found["gaps"]["alpha"]["assistant"] == {"gaps": 2, "within_5m": 0.5, "within_60m": 1.0,
+                                                   "median_seconds": pytest.approx(300)}
+    assert found["gap_basis"] == {"call_times": 2, "message_times": 0}
+    # Rows from before the moment was recorded only have the time of their message. Two calls for one
+    # message would look like "two messages 0 seconds apart": that pair is not counted as a gap at all.
+    old = clocked(("MID-1", "assistant", 0, None), ("MID-1", "assistant", 0, None), ("MID-2", "assistant", 10, None))
+    found = costs.detail(old, SETTINGS)
+    assert found["gaps"]["alpha"]["assistant"] == {"gaps": 1, "within_5m": 0.0, "within_60m": 1.0,
+                                                   "median_seconds": pytest.approx(600)}
+    assert found["gap_basis"] == {"call_times": 0, "message_times": 1}
+
+
+def test_old_rows_fall_back_to_the_time_of_their_message_and_the_report_says_how_many():
+    # Two old calls (message times: minute 0 and minute 10), then two new ones made at 1,500 and 1,560 seconds.
+    store = clocked(("MID-1", "router", 0, None), ("MID-2", "router", 10, None),
+                    ("MID-3", "router", 20, 1500), ("MID-4", "router", 20, 1560))
+    found = costs.detail(store, SETTINGS)
+    assert found["gaps"]["alpha"]["router"] == {"gaps": 3, "within_5m": pytest.approx(1 / 3), "within_60m": 1.0,
+                                                "median_seconds": pytest.approx(600)}  # 600, 900 and 60 seconds
+    assert found["gap_basis"] == {"call_times": 1, "message_times": 2}
+    text = costs.detail_report(found)
+    assert "Measured between the moments two calls in a row were made" in text
+    assert "2 of the 3 gaps" in text and "the time of its message" in text
+    # With every moment on record the second sentence is not needed.
+    text = costs.detail_report(costs.detail(clocked(("MID-1", "router", 0, 0), ("MID-2", "router", 1, 30)), SETTINGS))
+    assert "Measured between the moments two calls in a row were made" in text and "gaps had to be" not in text
+
+
+def test_the_hand_built_store_has_no_call_moments_so_all_its_gaps_are_between_message_times(d):
+    assert d["gap_basis"] == {"call_times": 0, "message_times": 9}
+    assert "9 of the 9 gaps" in costs.detail_report(d)
+
+
 def test_retries_and_speed_leave_untimed_rows_unknown_not_zero(d):
     assistant = d["speed"]["assistant"]
     assert (assistant["calls"], assistant["retried"], assistant["failed"]) == (8, 2, 1)

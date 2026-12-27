@@ -47,6 +47,11 @@ def _wall_clock() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _moment() -> str:
+    """The real time now as UTC text, for the call log's `called_at`."""
+    return _wall_clock().astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
 def _stopwatch() -> float:
     """Seconds on a clock that only runs forward, to time a model call. Its own function so that tests can set it."""
     return time.monotonic()
@@ -70,24 +75,26 @@ class _Meter:
         if self.calls >= self._cap:
             raise BudgetExceeded(f"call budget of {self._cap} per message reached before '{role}'")
         self.calls += 1
-        started = _stopwatch()
+        # `started` times the call; `called` is the moment on the real clock, for the call log.
+        started, called = _stopwatch(), _moment()
         try:
             answer = self._model.complete(role=role, system=system, user=user, schema=schema)
         except Exception as err:
             # A failed call is logged too. When the model did answer (cut off,
             # not JSON) the client hangs what it cost on the error as `usage`,
             # and how often it tried and how long it took as `attempts` and `seconds`.
-            self._log(role, getattr(err, "usage", None), ok=False, started=started,
+            self._log(role, getattr(err, "usage", None), ok=False, started=started, called=called,
                       attempts=getattr(err, "attempts", 1), seconds=getattr(err, "seconds", 0))
             raise
         if not isinstance(answer, ModelReply) or not isinstance(answer.data, dict):
-            self._log(role, answer if isinstance(answer, ModelReply) else None, ok=False, started=started)
+            self._log(role, answer if isinstance(answer, ModelReply) else None, ok=False, started=started,
+                      called=called)
             raise ModelError(f"'{role}' returned something that is not a JSON object")
-        self._log(role, answer, ok=True, started=started)
+        self._log(role, answer, ok=True, started=started, called=called)
         return answer
 
-    def _log(self, role: str, used: ModelReply | None, ok: bool, started: float, attempts: int | None = None,
-             seconds: float | None = None) -> None:
+    def _log(self, role: str, used: ModelReply | None, ok: bool, started: float, called: str,
+             attempts: int | None = None, seconds: float | None = None) -> None:
         used = used if isinstance(used, ModelReply) else ModelReply(data={})
         attempts = attempts or used.attempts or 1
         # The client's own count of the seconds when it gave one; else the time measured here.
@@ -98,7 +105,7 @@ class _Meter:
                                    model=used.model or self._models.get(role, ""),
                                    input_tokens=used.input_tokens, output_tokens=used.output_tokens,
                                    cached_tokens=used.cached_tokens, cache_write_tokens=used.cache_write_tokens,
-                                   ok=ok, at=self._at, attempts=attempts, seconds=seconds)
+                                   ok=ok, at=self._at, attempts=attempts, seconds=seconds, called_at=called)
 
 
 class _SearchMeter:
@@ -114,14 +121,16 @@ class _SearchMeter:
         if self.searches >= self._cap:
             raise BudgetExceeded(f"search budget of {self._cap} per message reached")
         self.searches += 1
+        called = _moment()
         try:
             return self._searcher.search(query)
         finally:  # a search that fails has still cost money: count and log it either way
-            self._count(getattr(self._searcher, "last_usage", None))
+            self._count(getattr(self._searcher, "last_usage", None), called)
 
-    def _count(self, used: dict[str, Any] | None) -> None:
+    def _count(self, used: dict[str, Any] | None, called: str | None = None) -> None:
         """A search done by a model is one or two API requests. Each is
-        counted and logged like a model call."""
+        counted and logged like a model call, with the moment the lookup
+        started (`called`): the requests of one lookup follow each other at once."""
         for request in (used or {}).get("requests") or ([used] if used else []):
             self.model_calls += 1
             self.input_tokens += request["input_tokens"]
@@ -132,7 +141,7 @@ class _SearchMeter:
                                        cache_write_tokens=request.get("cache_write_tokens", 0),
                                        ok=request.get("ok", True), web_searches=request.get("web_searches", 0),
                                        at=self._at, attempts=request.get("attempts", 1),
-                                       seconds=request.get("seconds") or None)
+                                       seconds=request.get("seconds") or None, called_at=called)
 
 
 class Jarvis:
@@ -355,8 +364,11 @@ class Jarvis:
             if any(row["in_reply_to"] == msg.message_id and row["group_id"] == msg.group_id
                    and row["text"] == reply_policy.TROUBLE for row in bs.outbox()):
                 return  # this message failed before and was delivered again: one apology and one note are enough
-            bs.add_attention(kind=kind, detail=clean(result.error), message_id=msg.message_id, at=at)
-            self._write_notes(bs, notes, msg, at)  # gathered before the failure; written after the rollback
+            # The same for a message nobody addressed to Jarvis, which gets no apology to go by:
+            # one note per kind of failure and message, however often it is delivered again.
+            if not bs.has_attention_for(kind, msg.message_id):
+                bs.add_attention(kind=kind, detail=clean(result.error), message_id=msg.message_id, at=at)
+                self._write_notes(bs, notes, msg, at)  # gathered before the failure; written after the rollback
             if mentioned:  # someone spoke to Jarvis: one honest line beats silence
                 result.reply = Reply(kind="answer", text=reply_policy.TROUBLE)
                 bs.add_outbox(group_id=msg.group_id, kind="text", text=result.reply.text,

@@ -61,6 +61,23 @@ class Waha:
     def session_status(self) -> str:
         return str(self.session_info().get("status") or "UNKNOWN")
 
+    def store_settings(self, info: dict[str, Any] | None = None) -> dict[str, bool | None]:
+        """Does this WAHA session keep the messages it receives, and does it
+        fetch the older ones when it connects? Read from the session info
+        (`info` when the caller already has it, else one GET), from
+        config.noweb.store.enabled and config.noweb.store.fullSync. Each is
+        True, False, or None when WAHA does not say. Reading old messages
+        after an outage would need both. This only reads: nothing here can
+        set them (that would mean re-configuring the session, see the top)."""
+        info = self.session_info() if info is None else info
+        store: Any = info
+        for name in ("config", "noweb", "store"):
+            store = store.get(name) if isinstance(store, dict) else None
+        store = store if isinstance(store, dict) else {}
+        enabled, full_sync = store.get("enabled"), store.get("fullSync")
+        return {"enabled": enabled if isinstance(enabled, bool) else None,
+                "full_sync": full_sync if isinstance(full_sync, bool) else None}
+
     def group_participants(self, group_id: str) -> Any:
         """Who is in a listed group, as WAHA reports it (a list of {"id", "role", ...})."""
         session, group = (urllib.parse.quote(v, safe="@") for v in (self._session, self._check(group_id)))

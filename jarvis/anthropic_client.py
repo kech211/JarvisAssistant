@@ -6,17 +6,26 @@ ANTHROPIC_API_KEY. It is never passed in code and never written to a file.
 Time limits. Jarvis has one worker, so a request that hangs holds up every
 message behind it. Left alone the SDK waits up to ten minutes and tries
 again by itself, out of sight. Here both are switched off and done in the
-open instead: every request has the timeout from settings.json ("api"), a
-failure that may pass (a timeout, a broken connection, "slow down", a busy
-server) is tried once more after a short pause, and the whole call never
-takes longer than `total_seconds`. A refused key or a rejected request is
-never tried again: the answer would be the same.
+open instead, with the numbers from settings.json ("api"):
+
+- every request has a timeout. A request that runs into it is NEVER tried
+  again: the same long answer would run into it again, and the model may
+  have been working, and been charged, both times. It is counted as a
+  request that may have been billed (`timed_out_attempts`).
+- trouble that passes (the connection failed before an answer, "slow
+  down", a busy server) is tried again after a pause: 2 seconds, then 4.
+  When the API itself says how long to wait (its `retry-after` header),
+  that is what is waited. No pause is longer than 30 seconds.
+- the whole call, with every try and pause, stays within `total_seconds`.
+- a refused key or a rejected request is never tried again: the answer
+  would be the same.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -29,7 +38,9 @@ log = logging.getLogger("jarvis")
 NO_KEY = "the API key is missing or was refused: set ANTHROPIC_API_KEY in the environment"
 DEFAULT_MAX_TOKENS = 8000  # these models think before answering; leave room for that
 # The kinds of failure (see kind_of) where the same request may work a moment later.
-TRY_AGAIN = ("timeout", "connection", "rate_limit", "server")
+# A timeout is not one of them: see the top of this file.
+TRY_AGAIN = ("connection", "rate_limit", "server")
+MAX_WAIT_SECONDS = 30  # no pause between two tries is longer, whatever the API asks for
 
 
 @dataclass
@@ -39,6 +50,10 @@ class Sent:
     response: Any
     attempts: int  # how many requests were made
     seconds: float  # from the first request to the answer, pauses included
+    # How many of those requests ran into the timeout: each may have been billed
+    # although nothing came back. Always 0 today (a timeout ends the call), but
+    # carried, so that such a request can never go uncharged if that changes.
+    timed_out_attempts: int = 0
 
 
 def new_sdk(settings: Settings) -> Any:
@@ -99,6 +114,18 @@ def _plain(err: BaseException, kind: str, waited: float) -> ModelError:
     return ModelError(f"could not call the API (is ANTHROPIC_API_KEY set?): {err}")
 
 
+def asked_wait(err: BaseException) -> float | None:
+    """How many seconds the API asked us to wait before trying again (the
+    `retry-after` header of its answer), or None when it did not say. Only
+    a plain number of seconds is understood; a date is not, and then our
+    own pause is used."""
+    try:
+        seconds = float(err.response.headers.get("retry-after"))  # type: ignore[attr-defined]
+    except Exception:  # no response, no such header, or not a number
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
 def send(client: Any, api: dict[str, Any] | None = None, *, sleep: Callable[[float], Any] = time.sleep,
          clock: Callable[[], float] = time.monotonic, **request: Any) -> Sent:
     """One `messages.create` call inside the time limits of `api` (the "api"
@@ -106,12 +133,13 @@ def send(client: Any, api: dict[str, Any] | None = None, *, sleep: Callable[[flo
 
     Every way the SDK can fail becomes a ModelError with a plain sentence,
     so callers handle one kind of error. The error carries `attempts`,
-    `seconds` and `maybe_billed`: True when a request timed out, because the
-    model may have run, and been charged, although no answer came back."""
+    `seconds`, `timed_out_attempts` and `maybe_billed`: True when a request
+    timed out, because the model may have run, and been charged, although
+    no answer came back."""
     api = {**DEFAULT_API, **(api or {})}
     timeout, total = float(api["timeout_seconds"]), float(api["total_seconds"])
-    wait, most = float(api["retry_wait_seconds"]), int(api["max_attempts"])
-    started, attempts, timed_out = clock(), 0, False
+    first_wait, most = float(api["retry_wait_seconds"]), int(api["max_attempts"])
+    started, attempts, timed_out = clock(), 0, 0
     while True:
         attempts += 1
         allowed = min(timeout, max(total - (clock() - started), 0.001))  # a later try only gets what is left
@@ -119,20 +147,25 @@ def send(client: Any, api: dict[str, Any] | None = None, *, sleep: Callable[[flo
             allowed = int(allowed)
         try:
             response = client.messages.create(timeout=allowed, **request)
-            return Sent(response, attempts, round(clock() - started, 3))
+            return Sent(response, attempts, round(clock() - started, 3), timed_out)
         except Exception as err:
             kind = kind_of(err)
             if kind is None:
                 raise
-            timed_out = timed_out or kind == "timeout"
+            timed_out += kind == "timeout"
             problem = _plain(err, kind, allowed)
             spent = clock() - started
+            wait = asked_wait(err)
+            if wait is None:
+                wait = first_wait * 2 ** (attempts - 1)  # 2 seconds, then 4, ...
+            wait = min(wait, MAX_WAIT_SECONDS)
             if kind in TRY_AGAIN and attempts < most and spent + wait < total:
-                log.warning("The model API did not answer properly (%s). Waiting %g seconds, then trying once more.",
-                            kind, wait)
+                log.warning("The model API did not answer properly (%s). Waiting %g seconds, then trying again"
+                            " (try %d of at most %d).", kind, wait, attempts + 1, most)
                 sleep(wait)
                 continue
-            problem.attempts, problem.seconds, problem.maybe_billed = attempts, round(spent, 3), timed_out
+            problem.attempts, problem.seconds = attempts, round(spent, 3)
+            problem.timed_out_attempts, problem.maybe_billed = timed_out, timed_out > 0
             raise problem from err
 
 
@@ -230,11 +263,12 @@ class AnthropicClient:
 
         response = sent.response
         used = ModelReply(data={}, model=getattr(response, "model", model) or model, attempts=sent.attempts,
-                          seconds=sent.seconds, **usage_of(response))
+                          seconds=sent.seconds, timed_out_attempts=sent.timed_out_attempts, **usage_of(response))
         try:
             used.data = json_object_from(response)
         except ModelError as err:
             err.usage = used  # an unusable answer was still paid for: the meter logs it as a failed call
             err.attempts, err.seconds, err.maybe_billed = sent.attempts, sent.seconds, True
+            err.timed_out_attempts = sent.timed_out_attempts
             raise
         return used

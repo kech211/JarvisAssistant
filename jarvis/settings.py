@@ -38,10 +38,13 @@ CACHE_TTLS = ("5m", "1h", "off")
 # How long Jarvis waits for the model API, used when settings.json leaves "api" (or a part of it) out.
 # One request that hangs would otherwise hold up every message behind it.
 DEFAULT_API = {
-    "timeout_seconds": 90,  # one request; after this it counts as failed
-    "max_attempts": 2,  # the first try and at most one more, only for trouble that passes (see anthropic_client.py)
-    "retry_wait_seconds": 2,  # the pause before the second try
-    "total_seconds": 200,  # the whole call, with every try and pause: never longer than this
+    # One request; after this it counts as failed and is NOT tried again (the same long answer would
+    # time out again and may be billed twice). Generous on purpose: how long the calls really take
+    # is only measured from this version on (python -m jarvis.costs --detail, "Retries and speed").
+    "timeout_seconds": 240,
+    "max_attempts": 3,  # the first try and at most two more, only for trouble that passes (see anthropic_client.py)
+    "retry_wait_seconds": 2,  # the pause before the second try; it doubles for the third (2 s, then 4 s)
+    "total_seconds": 500,  # the whole call, with every try and pause: no new try or pause starts past this
 }
 
 
@@ -79,7 +82,9 @@ def load_settings(root: Path | str) -> Settings:
         api=api,
         cache_ttl=cache_ttl,
         web_search_per_use=float(prices.pop("web_search_per_use", 0)),  # a fee per search, not a model
-        prices={model: dict(price) for model, price in prices.items()},
+        # An entry that is not a table of prices is kept as written: it is never used as a price
+        # (costs.py), so that model counts as one without a price instead of stopping the start.
+        prices={model: dict(price) if isinstance(price, dict) else price for model, price in prices.items()},
         models=dict(data.get("models", {})),
         effort=dict(data.get("effort", {})),
         max_output_tokens=dict(data.get("max_output_tokens", {})),

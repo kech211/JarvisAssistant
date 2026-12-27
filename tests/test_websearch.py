@@ -66,7 +66,8 @@ def test_the_real_search_sends_only_the_query_and_uses_the_server_side_tool():
 def used(input_tokens, output_tokens, ok=True, web_searches=0):
     """One API request as the searcher records it for the call log."""
     return {"input_tokens": input_tokens, "output_tokens": output_tokens, "cached_tokens": 0,
-            "cache_write_tokens": 0, "web_searches": web_searches, "ok": ok, "attempts": 1, "seconds": 0.0}
+            "cache_write_tokens": 0, "web_searches": web_searches, "ok": ok, "attempts": 1, "seconds": 0.0,
+            "timed_out_attempts": 0}
 
 
 def test_the_number_of_searches_per_lookup_comes_from_settings_and_the_model_is_told_to_search_once():
@@ -124,12 +125,17 @@ def test_a_search_that_fails_is_a_model_error_and_its_cost_is_still_known():
     with pytest.raises(ModelError, match="JSON"):
         s.search("q")
     assert s.last_usage["requests"] == [used(40, 9, ok=False)]  # answered and paid for, but unusable
-    s, sdk = searcher(anthropic.APIConnectionError(request=None), anthropic.APIConnectionError(request=None))
+    s, sdk = searcher(*[anthropic.APIConnectionError(request=None)] * 3)
     with pytest.raises(ModelError, match="connection"):
         s.search("q")
-    assert len(sdk.requests) == 2 and sdk.requests[0]["timeout"] == 90  # tried once more, each time with the timeout
+    assert len(sdk.requests) == 3 and sdk.requests[0]["timeout"] == 240  # tried three times, each time with the timeout
     assert s.last_usage == {"model": "test-search-model", "input_tokens": 0, "output_tokens": 0, "web_searches": 0,
-                            "requests": [{**used(0, 0, ok=False), "attempts": 2, "maybe_billed": False}]}  # the request was made
+                            "requests": [{**used(0, 0, ok=False), "attempts": 3, "maybe_billed": False}]}  # the request was made
+    s, sdk = searcher(anthropic.APITimeoutError(request=None), response())
+    with pytest.raises(ModelError, match="did not answer within 240 seconds"):
+        s.search("q")
+    assert len(sdk.requests) == 1  # a timeout is not tried again: it may have been billed, and is charged a guess
+    assert s.last_usage["requests"] == [{**used(0, 0, ok=False), "maybe_billed": True, "timed_out_attempts": 1}]
     s, _ = searcher(response("", stop="pause_turn", tokens=(30, 5)), RuntimeError("boom"))
     with pytest.raises(RuntimeError):
         s.search("q")

@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS model_calls (
   id INTEGER PRIMARY KEY, business TEXT NOT NULL, message_id TEXT, role TEXT, model TEXT,
   input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, at TEXT,
   cache_write_tokens INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 1,
-  web_searches INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 1, seconds REAL);
+  web_searches INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 1, seconds REAL,
+  called_at TEXT);
 CREATE TABLE IF NOT EXISTS routine_runs (
   business TEXT NOT NULL, routine_key TEXT NOT NULL, due_date TEXT NOT NULL, task_id TEXT NOT NULL,
   created_at TEXT, PRIMARY KEY (business, routine_key, due_date));
@@ -63,7 +64,11 @@ ADDED_COLUMNS = {"model_calls": {"cache_write_tokens": "INTEGER NOT NULL DEFAULT
                                  "web_searches": "INTEGER NOT NULL DEFAULT 0",
                                  # `seconds` has no default: for a call logged before the column
                                  # existed, how long it took is not known, which is not the same as 0.
-                                 "attempts": "INTEGER NOT NULL DEFAULT 1", "seconds": "REAL"}}
+                                 "attempts": "INTEGER NOT NULL DEFAULT 1", "seconds": "REAL",
+                                 # `at` is the time of the MESSAGE the call was made for. `called_at` is the
+                                 # moment the call itself was made, on the server's clock, in UTC. Empty for
+                                 # calls logged before the column existed.
+                                 "called_at": "TEXT"}}
 DEFAULT_BUSY_TIMEOUT_MS = 5000
 
 
@@ -79,6 +84,15 @@ def clean(text: Any) -> Any:
 def _utc(moment: datetime) -> str:
     """Times are stored in UTC so that text order is time order."""
     return moment.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _missing_columns(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
+    """(table, column, type) for every column of ADDED_COLUMNS the file does not have yet."""
+    missing = []
+    for table, columns in ADDED_COLUMNS.items():
+        have = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}  # row[1] is the column's name
+        missing += [(table, name, kind) for name, kind in columns.items() if name not in have]
+    return missing
 
 
 class Store:
@@ -97,11 +111,32 @@ class Store:
             # property of the file and stays on. (Memory databases cannot use it.)
             self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
-        for table, columns in ADDED_COLUMNS.items():
-            have = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})")}
-            for name, kind in columns.items():
-                if name not in have:
+        self._add_columns()
+
+    def _add_columns(self) -> None:
+        """Give an older file the columns of ADDED_COLUMNS.
+
+        Several programs can open the same old file at the same moment (the
+        worker, the guard, the cost report). Each would see a column missing
+        and add it, and all but the first would stop with "duplicate column
+        name". So the columns are added while holding the write lock, after
+        looking again once the lock is held: whoever comes second finds them
+        there. A file that already has every column is not locked at all."""
+        if not _missing_columns(self._conn):
+            return
+        self._conn.execute("BEGIN IMMEDIATE")  # waits (up to the busy timeout) for another program doing the same
+        try:
+            for table, name, kind in _missing_columns(self._conn):
+                try:
                     self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+                except sqlite3.OperationalError as err:
+                    # "duplicate column name": it is there already, which is all that was wanted.
+                    if "duplicate column name" not in str(err):
+                        raise
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
 
     def for_business(self, key: str) -> "BusinessStore":
         return BusinessStore(self._conn, key)
@@ -391,23 +426,32 @@ class BusinessStore:
         return bool(self._rows("SELECT 1 FROM attention WHERE business=? AND kind=? AND detail=? LIMIT 1",
                                (self._business, kind, detail)))
 
+    def has_attention_for(self, kind: str, message_id: str) -> bool:
+        """Is there already a note of this kind about this message? (A
+        message that fails is handed to Jarvis again; one note is enough.)"""
+        return bool(self._rows("SELECT 1 FROM attention WHERE business=? AND kind=? AND message_id=? LIMIT 1",
+                               (self._business, kind, message_id)))
+
     def attention(self) -> list[dict[str, Any]]:
         return self._rows("SELECT * FROM attention WHERE business=? ORDER BY id", (self._business,))
 
     def log_model_call(self, *, message_id: str, role: str, model: str, input_tokens: int, output_tokens: int,
                        cached_tokens: int, at: str, cache_write_tokens: int = 0, ok: bool = True,
-                       web_searches: int = 0, attempts: int = 1, seconds: float | None = None) -> None:
+                       web_searches: int = 0, attempts: int = 1, seconds: float | None = None,
+                       called_at: str | None = None) -> None:
         """One model call, for the cost report. `input_tokens` is the whole
         prompt; `cached_tokens` (read from the cache) and `cache_write_tokens`
         (written to it) are parts of it. `ok` is False for a call that failed.
         `web_searches` is how many web searches the server ran for the call.
         `attempts` is how many requests the call took, `seconds` how long it
-        took in all (None: not measured)."""
+        took in all (None: not measured). `at` is the time of the message
+        the call was made for; `called_at` the moment the call was made, on
+        the real clock, as UTC text (None: not recorded)."""
         self._run("INSERT INTO model_calls (business, message_id, role, model, input_tokens, output_tokens,"
-                  " cached_tokens, at, cache_write_tokens, ok, web_searches, attempts, seconds)"
-                  " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  " cached_tokens, at, cache_write_tokens, ok, web_searches, attempts, seconds, called_at)"
+                  " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (self._business, message_id, role, model, input_tokens, output_tokens, cached_tokens, at,
-                   cache_write_tokens, int(ok), web_searches, int(attempts or 1), seconds))
+                   cache_write_tokens, int(ok), web_searches, int(attempts or 1), seconds, called_at))
 
     def web_lookups_between(self, start: datetime, end: datetime) -> int:
         """How many web lookups this business made from `start` up to, not

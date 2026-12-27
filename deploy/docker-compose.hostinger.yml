@@ -33,6 +33,7 @@
 #   JARVIS_ALERT_EMAIL_TO, JARVIS_ALERT_EMAIL_FROM   alert mails; leave empty to keep them off
 #   JARVIS_BACKUP_KEY         seals the backups (empty: JARVIS_BUNDLE_KEY is used)
 #   JARVIS_BACKUP_EMAIL_TO    also mail each sealed backup there; empty = off
+#   JARVIS_BACKUP_MAX_DB_MB   largest database a backup is made of (default 60; raise guard mem_limit with it)
 x-start: &start
   image: python:3.13-slim
   restart: unless-stopped
@@ -97,7 +98,7 @@ services:
       - jarvis_data:/app/data
   guard:
     <<: *start
-    mem_limit: 150m
+    mem_limit: 400m   # a backup needs about 35 MB; mailing a 17 MB backup file about 140 MB
     environment:
       PYTHONUNBUFFERED: "1"
       JARVIS_RUN: jarvis.guard --db /app/data/jarvis.db --data /app/data --backups /app/backups --local /app/local
@@ -107,6 +108,7 @@ services:
       JARVIS_BACKUP_KEY: ${JARVIS_BACKUP_KEY:-}
       JARVIS_BUNDLE_KEY: ${JARVIS_BUNDLE_KEY:-}
       JARVIS_BACKUP_EMAIL_TO: ${JARVIS_BACKUP_EMAIL_TO:-}
+      JARVIS_BACKUP_MAX_DB_MB: ${JARVIS_BACKUP_MAX_DB_MB:-}
       JARVIS_SMTP_HOST: ${JARVIS_SMTP_HOST:-}
       JARVIS_SMTP_PORT: ${JARVIS_SMTP_PORT:-}
       JARVIS_SMTP_USER: ${JARVIS_SMTP_USER:-}

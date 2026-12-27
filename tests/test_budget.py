@@ -141,6 +141,28 @@ def test_a_web_search_that_timed_out_is_charged_a_generous_guess(tmp_path):
     assert budget.spent() == pytest.approx(before + 0.01)
 
 
+def test_every_web_search_request_that_timed_out_is_charged_a_guess_also_when_one_was_answered(tmp_path):
+    budget = budget_on(tmp_path / "j.db")
+    guess = charge(settings(), model="small", role="searcher", input_tokens=budgets.GUESSED_SEARCH_INPUT_TOKENS,
+                   output_tokens=budgets.GUESSED_OUTPUT_TOKENS)
+    # Two tries ran into the timeout, the third was answered: its tokens, two guesses, and the fee.
+    used = {"model": "small", "input_tokens": 1_000_000, "output_tokens": 0, "web_searches": 1,
+            "requests": [{"input_tokens": 1_000_000, "output_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0,
+                          "web_searches": 1, "ok": True, "attempts": 3, "timed_out_attempts": 2}]}
+    BudgetedSearcher(Search(used), budget).search("q")
+    assert budget.spent() == pytest.approx(0.01 + 1.0 + 2 * guess)
+    # A lookup of two requests: the first answered after a timeout, the second timed out for good.
+    before = budget.spent()
+    two = {"model": "small", "input_tokens": 1_000_000, "output_tokens": 0, "web_searches": 1,
+           "requests": [{"input_tokens": 1_000_000, "output_tokens": 0, "web_searches": 1, "ok": True,
+                         "timed_out_attempts": 1},
+                        {"input_tokens": 0, "output_tokens": 0, "web_searches": 0, "ok": False, "maybe_billed": True,
+                         "timed_out_attempts": 1}]}
+    with pytest.raises(ModelError):
+        BudgetedSearcher(Search(two, ModelError("the model did not answer within 240 seconds")), budget).search("q")
+    assert budget.spent() - before == pytest.approx(0.01 + 1.0 + 2 * guess)
+
+
 # --- calls that failed ------------------------------------------------------
 def guess_for(system, user):
     size = (len(system) + len(user)) // 2
@@ -179,6 +201,50 @@ def test_a_timed_out_call_is_charged_a_generous_guess_not_treated_as_never_run(t
         call(BudgetedClient(ScriptedClient([ModelError("the model did not answer within 90 seconds")]), budget,
                             {"assistant": "big"}))
     assert budget.spent() > 3 * guess_for("s" * 1000, "u" * 1000)
+
+
+def test_a_request_that_timed_out_is_charged_also_when_a_later_try_was_answered(tmp_path):
+    budget = budget_on(tmp_path / "j.db")
+    guess = guess_for("s" * 1000, "u" * 1000)
+    late = answer(attempts=3, timed_out_attempts=2)  # two tries ran into the timeout, the third was answered
+    client = BudgetedClient(ScriptedClient([late, answer()]), budget, {"assistant": "big"}).for_business(TOKO)
+    call(client, system="s" * 1000, user="u" * 1000)
+    assert budget.spent() == pytest.approx(0.25 + 2 * guess)
+    assert budget.spent(TOKO) == pytest.approx(0.25 + 2 * guess)  # on the business's own total as well
+    call(client, system="s" * 1000, user="u" * 1000)  # an ordinary answer: its own cost and nothing more
+    assert budget.spent() == pytest.approx(0.50 + 2 * guess)
+
+
+def test_a_failed_call_is_charged_one_guess_for_each_request_that_may_have_been_billed(tmp_path):
+    budget = budget_on(tmp_path / "j.db")
+    guess = guess_for("s" * 1000, "u" * 1000)
+
+    def failing(words, **said):
+        error = ModelError(words)
+        for name, value in said.items():
+            setattr(error, name, value)
+        before = budget.spent()
+        with pytest.raises(ModelError):
+            call(BudgetedClient(ScriptedClient([error]), budget, {"assistant": "big"}), system="s" * 1000, user="u" * 1000)
+        return (budget.spent() - before) / guess
+
+    timeout = "the model did not answer within 240 seconds"
+    assert failing(timeout, maybe_billed=True, timed_out_attempts=1) == pytest.approx(1)
+    assert failing(timeout, maybe_billed=True, timed_out_attempts=3) == pytest.approx(3)
+    # Timed out, tried again, and then refused: the request that timed out is still charged.
+    assert failing("API error 500: nope", maybe_billed=True, timed_out_attempts=1) == pytest.approx(1)
+    # Two timeouts and then an answer that could not be used (it was billed too): three.
+    assert failing("model reply is not valid JSON", maybe_billed=True, timed_out_attempts=2,
+                   usage=ModelReply(data={}, model="big", input_tokens=10)) == pytest.approx(3)
+    # An unusable answer alone: one, as before.
+    assert failing("model reply is not valid JSON", maybe_billed=True,
+                   usage=ModelReply(data={}, model="big", input_tokens=10)) == pytest.approx(1)
+    # A client that only says "may have been billed", with no count: one, as before.
+    assert failing(timeout, maybe_billed=True) == pytest.approx(1)
+    # Refused outright, nothing timed out: nothing.
+    assert failing("API error 500: nope", maybe_billed=False) == 0
+    # The spending limit itself is never charged for.
+    assert failing("the spending limit of $5.00 is reached ($5.00 spent)", timed_out_attempts=2) == 0
 
 
 def test_a_failure_that_never_reached_a_model_costs_nothing(tmp_path):
@@ -345,6 +411,30 @@ def test_a_call_in_the_log_without_a_price_is_seeded_like_the_dearest(tmp_path):
     assert budget_on(db, calls=store.all_model_calls).spent(TOKO) == pytest.approx(budgets.UNKNOWN_MODEL["input"])
 
 
+def test_the_start_names_the_models_in_the_call_log_that_have_no_price_and_what_they_were_counted_as(tmp_path, caplog):
+    """A recount takes the call log's word for it. Calls of a model without a
+    price are in that sum at the dearest price: the log says which and how much."""
+    db = tmp_path / "j.db"
+    store = logged(db)
+    for bs, model, tokens in ((TOKO, "retired-model", 1_000_000), (BAKERY, "retired-model", 200_000),
+                              (BAKERY, "", 100_000), (TOKO, "never-used-model", 0)):
+        store.for_business(bs).log_model_call(message_id="x", role="assistant", model=model, input_tokens=tokens,
+                                              output_tokens=0, cached_tokens=0, at=AT)
+    with caplog.at_level(logging.INFO):
+        budget = budget_on(db, calls=store.all_model_calls, businesses=[TOKO, BAKERY], recount="after-update")
+    lines = [r.getMessage() for r in caplog.records if "no price" in r.getMessage()]
+    assert len(lines) == 1 and lines[0].startswith("The call log holds calls of models that have no price in settings.json")
+    assert "(no model name) ($1.25), retired-model ($15.00)" in lines[0]  # 12.50 per million, the dearest
+    assert "never-used-model" not in lines[0]  # it cost nothing, so there is nothing to say
+    assert budget.spent() == pytest.approx(2.51 + 16.25)  # still counted on the safe side
+    # A log in which every model has a price says nothing about it.
+    caplog.clear()
+    other = tmp_path / "k.db"
+    with caplog.at_level(logging.INFO):
+        budget_on(other, calls=logged(other).all_model_calls)
+    assert "no price" not in caplog.text
+
+
 def test_the_recount_happens_only_when_asked_and_once_per_label(tmp_path, caplog):
     db = tmp_path / "j.db"
     store = logged(db)
@@ -414,7 +504,81 @@ def test_the_live_start_reads_both_limits_from_the_environment_and_wraps_jarvis(
     notes = State(db).status()
     assert set(notes["business_spend"]) == {TOKO, BAKERY} and notes["spend_recount_label"] == "first"
     assert spending_limits({}) == (5.0, {})
-    with pytest.raises(ConfigError, match="JARVIS_SPEND_LIMIT_USD must be a number"):
-        spending_limits({"JARVIS_SPEND_LIMIT_USD": "lots"})
+    for wrong in ("lots", "nan", "inf", "-inf", "-1", "NaN", "Infinity", "1e999"):
+        with pytest.raises(ConfigError, match="JARVIS_SPEND_LIMIT_USD must be a number"):
+            spending_limits({"JARVIS_SPEND_LIMIT_USD": wrong})
+    assert spending_limits({"JARVIS_SPEND_LIMIT_USD": " 0 "}) == (0.0, {})  # zero is a real choice: no model calls at all
+    assert spending_limits({"JARVIS_SPEND_LIMIT_USD": "2.5"}) == (2.5, {})
     with pytest.raises(ConfigError, match="does not exist"):
         put_under_budget(j, str(db), {"JARVIS_SPEND_LIMITS_USD": "no-such-shop=1"})
+
+
+# --- a price entry that is not complete --------------------------------------
+HALF = {**PRICES, "no-input": {"output": 4.0}, "no-output": {"input": 3.0, "cache_read": 0.3},
+        "empty": {}, "words": {"input": "cheap", "output": None}}
+
+
+@pytest.fixture
+def said_nothing_yet(monkeypatch):
+    monkeypatch.setattr(costs, "_SAID_INCOMPLETE", set())  # the line is said once per run of the program
+
+
+def test_a_price_entry_without_input_or_output_is_charged_at_the_dearest_rate_for_what_is_missing(said_nothing_yet, caplog):
+    s = Settings(prices=HALF)
+    top = budgets.dearest(s)
+    assert top["input"] == 12.50 and top["output"] == 50.0  # nothing in the file is dearer than the fixed guess
+    with caplog.at_level(logging.WARNING):
+        assert charge(s, model="no-input", input_tokens=1_000_000, output_tokens=1_000_000) == pytest.approx(12.50 + 4.0)
+        assert charge(s, model="no-output", input_tokens=1_000_000, output_tokens=1_000_000) == pytest.approx(3.0 + 50.0)
+        assert charge(s, model="no-output", input_tokens=1_000_000, cached_tokens=1_000_000) == pytest.approx(0.3)
+        assert charge(s, model="empty", input_tokens=1_000_000) == pytest.approx(12.50)
+        assert charge(s, model="words", input_tokens=1_000_000, output_tokens=1_000_000) == pytest.approx(62.50)
+        for _ in range(3):
+            charge(s, model="no-input-20270101", input_tokens=5)  # a dated id finds the same entry
+    said = [r.getMessage() for r in caplog.records if "settings.json" in r.getMessage()]
+    assert len(said) == 4 and len(set(said)) == 4  # once for each of the four entries, not once per call
+    assert any('"no-input"' in line and "no input price" in line for line in said)
+    assert any('"no-output"' in line and "no output price" in line for line in said)
+    # The report prices such a call with the same function, and does not fail either.
+    logged_call = {"model": "no-input", "role": "assistant", "input_tokens": 1_000_000, "output_tokens": 0,
+                   "cached_tokens": 0, "cache_write_tokens": 0, "ok": 1}
+    assert costs.cost_of(logged_call, s) == pytest.approx(12.50)
+    assert costs.price_for("big", s.prices) == PRICES["big"]  # a complete entry is used as it is written
+
+
+def test_the_cap_still_holds_for_a_model_whose_price_entry_is_not_complete(tmp_path, said_nothing_yet):
+    budget = budget_on(tmp_path / "j.db", limit=20.0, settings=Settings(prices=HALF))
+    reply_of = ModelReply(data=reply(), model="no-input", input_tokens=1_000_000, output_tokens=0)
+    client = BudgetedClient(ScriptedClient(lambda *a: reply_of), budget)
+    call(client), call(client)  # $12.50 each
+    assert budget.spent() == pytest.approx(25.0)
+    with pytest.raises(ModelError, match="spending limit"):
+        call(client)
+
+
+def test_the_start_works_with_such_a_model_in_the_call_log_and_in_the_settings_file(tmp_path, root, said_nothing_yet):
+    import json
+
+    from jarvis.settings import load_settings
+    from jarvis.whatsapp.__main__ import cost_report, put_under_budget
+
+    settings_file = root / "settings.json"
+    data = json.loads(settings_file.read_text())
+    data["prices"] = {"web_search_per_use": 0.01, "test-big-model": {"output": 10.0}, "test-small-model": {"input": 1.0},
+                      "odd": 7}
+    settings_file.write_text(json.dumps(data))
+    assert load_settings(root).prices["test-big-model"] == {"output": 10.0}  # read as written; filled in when used
+    db = tmp_path / "j.db"
+    scripted = ScriptedClient(lambda *a: ModelReply(data=reply([new_task("Pesanan")], "ack", "sip"),
+                                                    model="test-big-model", input_tokens=100_000))
+    j = Jarvis(root=root, db_path=db, model=scripted, businesses_dir=FIXTURES)
+    for model in ("test-big-model", "test-small-model", "odd"):
+        j.store.for_business(TOKO).log_model_call(message_id="m0", role="assistant", model=model,
+                                                  input_tokens=1_000_000, output_tokens=1_000_000, cached_tokens=0, at=AT)
+    budget = put_under_budget(j, str(db), {"JARVIS_SPEND_LIMIT_USD": "500", "JARVIS_SPEND_RECOUNT": "first"})
+    # big: dearest input + its own output; small: its own input + dearest output; odd: no usable entry, all dearest.
+    assert budget.spent(TOKO) == pytest.approx((12.50 + 10.0) + (1.0 + 50.0) + (12.50 + 50.0))
+    assert j.handle(toko()).status == "handled"  # the worker prices the new call without failing
+    assert budget.spent(TOKO) == pytest.approx(22.50 + 51.0 + 62.50 + 1.25)
+    text = cost_report(root, str(db))  # the daily cost log
+    assert "could not be made" not in text and "By business" in text

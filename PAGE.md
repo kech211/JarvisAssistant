@@ -251,8 +251,8 @@ when something is wrong. They come from one read-only look,
 | Row | Normal | In the red warning style |
 |---|---|---|
 | Jarvis | 🟢 terhubung | "🔴 TIDAK terhubung ke WhatsApp. Terputus sejak 26-12 14:21, sudah 3 jam. Pesan selama itu tidak terbaca" |
-| Biaya AI | "$0.91 dari $4.00" | from 80% of the limit: "$3.40 dari $4.00 (85%)"; at the limit: "(BATAS TERCAPAI)" |
-| (one row per business that has a limit of its own) | "Alpha: $0.40 dari $2.00" | the same, per business |
+| Biaya AI | "~$1.00 dari $4.00" (rounded, see below) | from 80% of the limit, to the cent: "$3.40 dari $4.00 (85%)"; at the limit: "(BATAS TERCAPAI)" |
+| (one row per business that has a limit of its own) | "Alpha: ~$0.40 dari $2.00" | the same, per business |
 | Cadangan | "terakhir berhasil 5 Jan 03:00" | "BELUM ADA", "TERLAMBAT: ..." (older than 36 hours), "GAGAL: ...", or "(salinan lewat email gagal)" |
 
 - "Halaman dicek" stays the fourth row; the new rows come after it, so the
@@ -262,9 +262,18 @@ when something is wrong. They come from one read-only look,
 - The duration moves in big steps (under an hour: ten-minute steps; then
   whole hours; from two days: whole days), so a long outage rewrites the
   Sheet about once an hour and not every round.
+- Spending moves in big steps too while all is well: the nearest 10
+  cents, or the nearest 5% of the limit when that is the bigger step
+  ($4.00 limit: 20-cent steps), marked with "~". Every model call moves
+  the real figure by a cent or so; shown to the cent, the row would
+  rewrite the Sheet all day. From the 80% warning on it is exact.
 - The rows hold times and numbers only. Nothing from a chat.
-- When the look fails, or a row cannot be drawn, the page is drawn exactly
-  as before these rows existed. The rows can never stop the page.
+- When a look fails (the data file is busy for a moment), the last good
+  look stays on the page for up to five minutes, so the rows do not vanish
+  and come back. After that, or when a row cannot be drawn, the page is
+  drawn exactly as before these rows existed. The rows can never stop the
+  page.
+- The look opens the data file read-only. It never changes it.
 - The words are in `WORDS` (`down_since`, `spending`, `backup` and the keys
   next to them), in both languages.
 

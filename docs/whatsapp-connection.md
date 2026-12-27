@@ -190,15 +190,50 @@ What it does:
   cannot be sent is kept and tried again every minute. The subject starts
   with `[Jarvis <label>]`. Mails hold fixed sentences, times in WIB and
   numbers: no chat text, no names, no ids.
+
+  A connection that keeps dropping does not cause a storm of mails, and is
+  not missed either. An incident only counts as over after three good
+  looks in a row (three minutes), so "down nine minutes, up one" for hours
+  is one incident and one mail. And the same kind of alarm is mailed at
+  most once in six hours: when it really ends and comes back sooner, the
+  log says so and the next mail waits until the six hours are over.
+
+  **The alarm by email only exists once the mail settings are in** (the
+  four SMTP and alert settings below). Until then the guard still watches,
+  but a problem is only a line in its log and a red row on the owner's
+  page. When the settings go in while a problem is running, that alarm is
+  mailed at the next round.
 - **A backup every 24 hours**, and one at start when the last good one is
   older than 20 hours (`jarvis/backup.py`): a consistent copy of the
   database plus `local/ids.json`, `local/whatsapp.json` and
   `local/learning.json`, sealed with a key and kept in a volume of its own
   (`jarvis_backups`), apart from the live database. The newest of each of
-  the last 14 days and 8 weeks are kept. A backup that failed is tried again
-  after an hour.
+  the last 14 days and 8 weeks are kept; one run deletes three old files at
+  most. A backup that failed is tried again after an hour, and the guard's
+  log says why it failed ("The backup did not work: ..."). A copy by email
+  that failed is tried again in the next three rounds, then with the next
+  backup.
+- **Limits of the backup step.** It works file to file in small pieces and
+  needs about 35 MB of memory whatever the size of the database (measured:
+  31 MB for a 20 MB and for a 60 MB database; the old way needed 105 MB
+  and 256 MB). Mailing the sealed file is the heavier part: about 140 MB
+  for a 17 MB file. The guard's memory limit is 400 MB. A database larger
+  than `JARVIS_BACKUP_MAX_DB_MB` (default 60), or a disk with less free
+  room than twice the database, is refused before anything is copied: the
+  guard reports "the backup failed" and goes on watching.
+- **The order in a round** is: look and mail first, backup second. A
+  backup that goes wrong can never keep an alarm from going out.
+- **The clock.** A "last good backup" dated in the future is not believed
+  and a backup is made at once; a next backup more than a day away is made
+  at once. A clock that jumps cannot stop the backups or empty the folder.
+- **Stopping.** Asked to stop (`docker stop`), the guard ends cleanly and a
+  backup in the middle removes its readable scratch copy first. If it is
+  killed outright, the next start removes what was left in its temp folder
+  (`jarvis-backup-*`, `jarvis-verify-*`) and half-written `.*.part` files
+  in the backups folder.
 - **It never** sends a WhatsApp message, calls a model, or changes the
-  Jarvis database. Its own notes are `alerts.json` and `backup.json` in the
+  Jarvis database (the look opens it read-only: no table is added, the
+  journal mode stays as it is). Its own notes are `alerts.json` and `backup.json` in the
   data folder. The owner's page shows the same facts (PAGE.md, "The alarm
   rows").
 
@@ -217,41 +252,143 @@ Settings (environment; all optional, empty = that part is off):
 | `JARVIS_SMTP_PORT` | 587 (default, STARTTLS) or 465 (SSL). |
 | `JARVIS_ALERT_EMAIL_FROM` | Sender shown. Default: the user. |
 | `JARVIS_BACKUP_KEY` | Seals the backups. Empty: `JARVIS_BUNDLE_KEY` is used. With neither, no backup is made and the guard reports "the backup failed". |
-| `JARVIS_BACKUP_EMAIL_TO` | Also mail each sealed backup file there, as a copy off the server. Files over 20 MB are not mailed (reported as a warning). Needs the mail settings. |
+| `JARVIS_BACKUP_EMAIL_TO` | Also mail each sealed backup file there, as a copy off the server. Files over 17 MB are not mailed (reported as a warning): mail makes a file a third larger and common mail hosts stop at 25 MB. Needs the mail settings. |
+| `JARVIS_BACKUP_MAX_DB_MB` | The largest database a backup is made of, in MB. Default 60. A larger database is refused with a plain sentence in the log and "the backup failed" as the alarm. Raise it together with the guard's `mem_limit` if the copy by email is on. |
 
 Keep a copy of the backup key somewhere off the server. Without the key no
 backup can be opened, by anyone.
 
 ### Restore a backup, step by step
 
-Nothing here touches the running Jarvis until step 4.
+**This needs someone with terminal access to the server**: the hosting
+panel's browser terminal, or SSH. The panel's buttons alone cannot do it,
+because the files live in Docker volumes that only a container can reach.
 
-1. Find the backup. In the guard container:
-   `python -m jarvis.backup list --dest /app/backups`. Or take the file
-   from the backup mail.
-2. Check it: `python -m jarvis.backup verify --file <the file>`. The key is
-   read from `JARVIS_BACKUP_KEY` (or `JARVIS_BUNDLE_KEY`) in the
-   environment, never typed into the command.
-3. Unpack it into a new, empty folder:
-   `python -m jarvis.backup restore --file <the file> --to /app/backups/restored`.
-   This writes `restored/jarvis.db` and `restored/local/` (ids.json and the
-   others). Look at it: `python -m jarvis.whatsapp status` with `--db`
-   pointing there, or open it with any SQLite tool.
-4. Stop the whole Jarvis project (all three programs), so nothing has the
-   database open.
-5. Swap the file: move the old `jarvis.db` aside under another name (do
-   not delete it yet), delete `jarvis.db-wal` and `jarvis.db-shm` next to
-   it if they exist, and move the restored `jarvis.db` into the data
-   volume. Put the files of `restored/local/` back only if they were lost
-   too.
-6. Start the project. The page should say connected within about two
-   minutes. Messages written between the backup and now are not in it.
+**These steps have NOT been tried on the real server.** They were written
+from the compose file and tried only against stand-in folders on a
+development machine. Read each command before running it. Nothing touches
+the live database before step 6.
+
+All commands are typed in the server's terminal. Each one starts a small
+throw-away container (`docker run --rm ... python:3.13-slim`) that sees the
+volumes as `/d` (data), `/b` (backups, read-only) and `/l` (local), fetches
+the Jarvis code, runs one command and is gone.
+
+1. **Set the names once** (they last for this terminal window):
+
+   ```
+   P=<project name>                # the Jarvis project's name in the panel
+   REPO=<owner>/<repository>       # as JARVIS_REPO; COMMIT as JARVIS_COMMIT (the full hash that is deployed)
+   COMMIT=<full commit hash>
+   docker volume ls | grep "${P}_jarvis"     # must list ${P}_jarvis_data, ${P}_jarvis_backups, ${P}_jarvis_local
+   read -rs -p "Backup key: " JARVIS_BACKUP_KEY; export JARVIS_BACKUP_KEY; echo
+   helper() { docker run --rm -e JARVIS_BACKUP_KEY -v "${P}_jarvis_data:/d" -v "${B:-${P}_jarvis_backups}:/b:ro" -v "${P}_jarvis_local:/l" python:3.13-slim sh -c "pip install -q --no-cache-dir --root-user-action=ignore cryptography && mkdir /src && python -c \"import io,tarfile,urllib.request as u; tarfile.open(fileobj=io.BytesIO(u.urlopen('https://codeload.github.com/$REPO/tar.gz/$COMMIT',timeout=60).read()),mode='r:gz').extractall('/src',filter='data')\" && cd /src/* && $1"; }
+   ```
+
+   The key is pasted at the prompt (`JARVIS_BACKUP_KEY`, or the value of
+   `JARVIS_BUNDLE_KEY` if no backup key of its own was set). It is not
+   shown, not written to the shell's history and never part of a command.
+
+   To restore a file from the backup mail instead of the backups volume:
+   upload it into an empty folder on the server and set `B=/that/folder`
+   before the next steps.
+
+2. **Find the backup** and note its name:
+
+   ```
+   helper 'python -m jarvis.backup list --dest /b'
+   F=jarvis-YYYYMMDD-HHMMSSZ.tar.gz.enc      # the one to restore
+   ```
+
+3. **Check it.** This opens the file with the key and prints how many rows
+   each table holds. Nothing is written to a volume.
+
+   ```
+   helper "python -m jarvis.backup verify --file /b/$F"
+   ```
+
+4. **Stop the whole Jarvis project** (all three programs), so nothing has
+   the database open. In the panel, or:
+
+   ```
+   docker compose -p "$P" stop
+   docker compose -p "$P" ps          # no container may be listed as running
+   ```
+
+5. **Restore into a scratch folder** inside the data volume, next to the
+   live database but not over it, and look at what arrived:
+
+   ```
+   helper "python -m jarvis.backup restore --file /b/$F --to /d/restore-scratch"
+   helper 'ls -l /d /d/restore-scratch /d/restore-scratch/local'
+   ```
+
+   The command says "the database passed its check". The scratch folder
+   holds `jarvis.db` and `local/` (ids.json and the others that were backed
+   up). It sits in the data volume on purpose: that volume already holds
+   the readable database, so no readable copy appears anywhere new, and
+   the next step is a plain rename.
+
+6. **Move the old database aside**, together with its `-wal` and `-shm`
+   files (left next to the new database, SQLite would apply them to it):
+
+   ```
+   helper 'cd /d && for s in "" -wal -shm; do if [ -e jarvis.db$s ]; then mv jarvis.db$s jarvis.db.before-restore$s; fi; done; ls -l /d'
+   ```
+
+   No `jarvis.db`, `jarvis.db-wal` or `jarvis.db-shm` may be listed now.
+
+7. **Move the restored database in.** Only if the files in `local/` were
+   lost too, run the second line as well:
+
+   ```
+   helper 'mv /d/restore-scratch/jarvis.db /d/jarvis.db && ls -l /d'
+   helper 'cp /d/restore-scratch/local/* /l/ && ls -l /l'
+   ```
+
+8. **Start the project and read the log:**
+
+   ```
+   docker compose -p "$P" start
+   docker compose -p "$P" logs --tail 40
+   ```
+
+   Jarvis should say it is listening, and the owner's page should say
+   connected within about two minutes. Messages written between the backup
+   and now are not in the database.
+
+9. **Clean up.** The scratch copy now; the old database once the restored
+   one has proven itself (a day or two); the key from this terminal:
+
+   ```
+   helper 'rm -rf /d/restore-scratch && ls -l /d'
+   helper 'rm -f /d/jarvis.db.before-restore /d/jarvis.db.before-restore-wal /d/jarvis.db.before-restore-shm'
+   unset JARVIS_BACKUP_KEY
+   ```
+
+To go back to the old database instead: stop the project, move the
+restored `jarvis.db` away, rename the three `jarvis.db.before-restore*`
+files back to `jarvis.db`, `jarvis.db-wal` and `jarvis.db-shm`, and start.
+
+`restore` refuses a folder that already holds a database. With `--force`
+it replaces it, but still refuses when that database shows a sign of life
+from the last five minutes ("Jarvis seems to be running on the database");
+`--force --even-if-running` overrides that. The steps above need neither.
 
 ### Rolling this change back
 
-The guard, the alarm rows and the backups add files (`alerts.json`,
-`backup.json`, the `jarvis_backups` volume) and change no table of the
-database. To go back: redeploy commit `1dfef99` with the compose file of
-that commit. The data stays compatible and the two extra files are simply
-ignored. The `jarvis_backups` volume can stay; it is not used by the old
-version.
+Redeploy commit `1dfef99` with the compose file of that commit. That is a
+full rollback.
+
+What the new code leaves behind, and why it does no harm:
+
+- The database: the new code adds three columns to the table
+  `model_calls` (`attempts`, `seconds`, `called_at`). The old code does
+  not know them and keeps working with them there. No table is removed or
+  changed otherwise, so no data has to be converted back.
+- The guard's two notes in the data folder (`alerts.json`, `backup.json`)
+  and the `jarvis_backups` volume with the sealed backups are simply left
+  unused by the old version. They can stay; the backups stay restorable
+  with the new code and the key.
+- The old compose file has no `guard` service: after the redeploy there is
+  no alarm and no backup again.

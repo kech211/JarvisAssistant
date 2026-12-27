@@ -194,10 +194,27 @@ class State:
 
     # --- status ------------------------------------------------------------
     def set_status(self, **notes: Any) -> None:
-        for key, value in notes.items():
-            self._conn.execute("INSERT INTO wa_status (key, value) VALUES (?,?)"
-                               " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                               (key, None if value is None else json.dumps(value)))
+        """Write the given notes. All of them are saved together or not at
+        all: notes that belong together (the overall spending and the
+        spending per business) can never be left half-written by a crash."""
+        # Turned into text first: a value that cannot be stored stops the call before anything is written.
+        rows = [(key, None if value is None else json.dumps(value)) for key, value in notes.items()]
+        if not rows:
+            return
+        conn = self._conn
+        own = not conn.in_transaction  # inside someone else's transaction the notes are saved with it
+        if own:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            for row in rows:
+                conn.execute("INSERT INTO wa_status (key, value) VALUES (?,?)"
+                             " ON CONFLICT(key) DO UPDATE SET value=excluded.value", row)
+            if own:
+                conn.execute("COMMIT")
+        except BaseException:
+            if own:
+                conn.execute("ROLLBACK")
+            raise
 
     def status(self) -> dict[str, Any]:
         return {r["key"]: (None if r["value"] is None else json.loads(r["value"]))

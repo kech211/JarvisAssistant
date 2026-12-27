@@ -81,12 +81,22 @@ def test_no_since_line_while_connected_or_just_started_or_when_the_start_is_unkn
 
 def test_the_spending_row(world):
     drawn = rows(world, health=health(spend=Spend(None, 0.91, 4.0)))
-    assert row_with(drawn, "AI cost")[1] == ("$0.91 of $4.00", "note")
+    # Below the warning: a rounded figure ("~"), in steps of 5% of the limit (here 20 cents).
+    assert row_with(drawn, "AI cost")[1] == ("~$1.00 of $4.00", "note")
+    assert row_with(rows(world, health=health(spend=Spend(None, 3.19, 4.0))), "AI cost")[1] == (
+        "~$3.20 of $4.00", "note")
+    # From the warning on: to the cent.
+    assert row_with(rows(world, health=health(spend=Spend(None, 3.21, 4.0))), "AI cost")[1] == (
+        "$3.21 of $4.00 (80%)", "warn")
     assert row_with(rows(world, health=health(spend=Spend(None, 3.2, 4.0))), "AI cost")[1] == (
         "$3.20 of $4.00 (80%)", "warn")
     assert row_with(rows(world, health=health(spend=Spend(None, 4.5, 4.0))), "AI cost")[1] == (
         "$4.50 of $4.00 (LIMIT REACHED)", "warn")
-    assert row_with(rows(world, health=health(spend=Spend(None, 1.5, None))), "AI cost")[1] == ("$1.50", "note")
+    assert row_with(rows(world, health=health(spend=Spend(None, 1.5, None))), "AI cost")[1] == ("~$1.50", "note")
+    assert row_with(rows(world, health=health(spend=Spend(None, 1.53, None))), "AI cost")[1] == ("~$1.50", "note")
+    # A small limit: 10-cent steps (5% of it would be finer).
+    assert row_with(rows(world, health=health(spend=Spend(None, 0.36, 1.0))), "AI cost")[1] == (
+        "~$0.40 of $1.00", "note")
     assert not any(r[0][0] == "AI cost" for r in rows(world, health=health()))  # nothing known: no row
 
 
@@ -94,7 +104,7 @@ def test_spending_per_business_when_limits_exist(world):
     drawn = rows(world, health=health(spend=Spend(None, 2.1, 10.0), businesses=(
         Spend("alpha", 0.4, 2.0), Spend("beta", 1.7, 2.0), Spend("gone", 9.0, None))))
     start = drawn.index(row_with(drawn, "AI cost"))
-    assert drawn[start + 1][:2] == [("", "note"), ("Alpha: $0.40 of $2.00", "note")]
+    assert drawn[start + 1][:2] == [("", "note"), ("Alpha: ~$0.40 of $2.00", "note")]
     assert drawn[start + 2][:2] == [("", "note"), ("Beta: $1.70 of $2.00 (85%)", "warn")]
     assert drawn[start + 3][0][0] == "Backup"  # a business without a limit gets no row
 
@@ -157,6 +167,39 @@ def test_the_page_program_reads_health_at_most_once_a_minute_and_survives_a_faul
     first = reader(NOW)
     assert first.at == NOW and calls == [(tmp_path / "data" / "jarvis.db", tmp_path / "data")]
     assert reader(NOW + timedelta(seconds=30)) is first and len(calls) == 1
-    assert reader(NOW + timedelta(seconds=61)) is None and len(calls) == 2  # a fault: the page draws without
+    # A fault: the last good look is shown a little longer, so the rows do not come and go.
+    assert reader(NOW + timedelta(seconds=61)) is first and len(calls) == 2
     assert reader(NOW + timedelta(seconds=125)).at == NOW + timedelta(seconds=125)
     assert cli.health_reader(":memory:")(NOW) is None and len(calls) == 3  # no data folder to look in
+
+
+def test_a_look_that_fails_now_and_then_keeps_the_last_good_one_for_five_minutes(tmp_path, monkeypatch):
+    failing = Health(at=NOW, state="unknown", backup=Backup("unreadable"), unknown=frozenset({"database"}),
+                     problems=(Problem("unreadable", "problem"),))
+    answers = []
+
+    def pretend(db_path, data_dir, now):
+        answer = answers.pop(0)
+        if answer is RuntimeError:
+            raise RuntimeError("the look itself broke")
+        return answer
+    monkeypatch.setattr(cli, "read_health", pretend)
+    reader = cli.health_reader(tmp_path / "jarvis.db")
+    good = health()
+    answers[:] = [good, failing, RuntimeError, failing, failing, failing, failing, good]
+    seen = [reader(NOW + timedelta(minutes=m)) for m in range(8)]
+    # minute 0 good; minutes 1 to 5 the good one is kept; minute 6 it is too old; minute 7 good again
+    assert [look is good for look in seen] == [True] * 6 + [False, True]
+    assert seen[6] is failing
+
+
+def test_ten_rounds_of_one_cent_rewrite_the_sheet_at_most_once(world):
+    for start, limit in ((0.91, 4.0), (0.31, 1.0), (2.47, None)):
+        writes = []
+        for cents in range(11):
+            world.now += timedelta(minutes=1)
+            report = sync_once(world.registry, world.store, world.sheet, world.now, world.config,
+                               new_id=world._draw_id,
+                               health=health(world.now, spend=Spend(None, round(start + cents / 100, 2), limit)))
+            writes.append(bool(report.wrote))
+        assert sum(writes[1:]) <= 1, (start, limit, writes)  # the first round draws the new figures

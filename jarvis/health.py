@@ -3,16 +3,20 @@
 `read_health(db_path, data_dir, now)` looks at four things and returns a
 `Health` with a list of problems:
 
-- the connection to WhatsApp (from `jarvis.whatsapp.status.read_status`),
-  and since when it is down;
+- the connection to WhatsApp, and since when it is down. The state is
+  worked out here from the notes in the data file, by the same five rules
+  as `jarvis.whatsapp.status.read_status` (a test holds the two together).
+  That call is not used: it opens the data file for writing;
 - model spending against its limits, overall and per business;
 - the backups, from the small note `<data_dir>/backup.json` that the backup
   step leaves behind;
 - messages that were received but have been waiting too long to be decided.
 
 The owner's page draws its alarm rows from it and the guard
-(`jarvis/guard.py`) decides from it when to send a mail. It only reads: it
-never changes the data file, never calls a model, never sends anything.
+(`jarvis/guard.py`) decides from it when to send a mail. It only reads: the
+data file is opened read-only, so a look can never change it, add a table
+to it or switch its journal mode (it is also used on restored files). It
+never calls a model and never sends anything.
 
 It never raises. A data file or a note that cannot be read is itself a
 problem in the list. A Health holds only fixed words, times and numbers,
@@ -29,7 +33,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-from jarvis.whatsapp.status import read_status
+from jarvis.whatsapp.config import DEFAULT_LIMITS as CONNECTION_LIMITS
 
 WIB = timezone(timedelta(hours=7), "WIB")  # Jakarta has no summer time, so a fixed offset is exact
 
@@ -39,6 +43,8 @@ DEFAULT_LIMITS: dict[str, float] = {
     "backup_missing_hours": 26,  # the guard has run this long and there is still no backup at all
     "backup_overdue_hours": 36,  # the last good backup is older than this
 }
+# A "last good backup" stamped later than now plus this: the clock jumped, the stamp is not believed.
+CLOCK_SLACK = timedelta(minutes=5)
 
 WARNING, PROBLEM = "warning", "problem"
 # What read_status calls it -> what a problem of that kind is called here.
@@ -120,19 +126,43 @@ def read_notes(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _look_inside(db_path: Path) -> tuple[dict[str, Any], int, float | None]:
+def connection_state(notes: Mapping[str, Any], now_ts: float,
+                     stale_after: float = CONNECTION_LIMITS["heartbeat_stale_seconds"]) -> str:
+    """One of the six states of `jarvis.whatsapp.status.read_status`, by the
+    same five rules in the same order."""
+    beat = notes.get("heartbeat_at")
+    if beat is None:
+        return "never_started"
+    if now_ts - beat > stale_after:
+        return "not_running"
+    if notes.get("listener") != "connected":
+        return "no_connection"
+    if notes.get("session_status") != "WORKING":
+        return "whatsapp_offline"
+    if notes.get("dry_run"):
+        return "listening_only"
+    return "connected"
+
+
+def _look_inside(db_path: Path) -> tuple[dict[str, Any], int, float | None] | None:
     """The status notes, how many messages wait, and since when the oldest waits.
-    Opened read-only, so this look can never change the data file."""
+    Opened read-only, so this look can never change the data file. None: a
+    data file without the notes table (the WhatsApp side never used it)."""
     conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=5)
     try:
+        tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "wa_status" not in tables:
+            return None
         notes = {}
         for key, value in conn.execute("SELECT key, value FROM wa_status").fetchall():
             try:
                 notes[key] = None if value is None else json.loads(value)
             except ValueError:
                 pass  # one note that cannot be read does not spoil the others
-        waiting, oldest = conn.execute(
-            "SELECT COUNT(*), MIN(received_at) FROM wa_inbox WHERE state='new'").fetchone()
+        waiting, oldest = 0, None
+        if "wa_inbox" in tables:  # a file that lacks it has nothing waiting; the table is not added
+            waiting, oldest = conn.execute(
+                "SELECT COUNT(*), MIN(received_at) FROM wa_inbox WHERE state='new'").fetchone()
         return notes, int(waiting or 0), oldest
     finally:
         conn.close()
@@ -186,7 +216,12 @@ def read_backup(data_dir: Path, now: datetime, watching_since: datetime | None,
     problems = []
     state = "ok"
     hours = None if last_ok is None else (now - last_ok) / timedelta(hours=1)
-    if hours is not None and hours > limits["backup_overdue_hours"]:
+    if last_ok is not None and last_ok > now + CLOCK_SLACK:
+        # Stamped in the future: the clock jumped. When the last good backup
+        # really was is not known, so it counts as overdue until the next good one.
+        state, last_ok = "overdue", None
+        problems.append(Problem("backup_overdue", PROBLEM))
+    elif hours is not None and hours > limits["backup_overdue_hours"]:
         state = "overdue"
         problems.append(Problem("backup_overdue", PROBLEM, since=last_ok, numbers={"hours": int(hours)}))
     if not ok:
@@ -205,15 +240,10 @@ def _read(db_path: Path, data_dir: Path, now: datetime, limits: Mapping[str, flo
     try:
         name, notes, waiting, oldest = "never_started", {}, 0, None
         if Path(db_path).exists():
-            try:
-                notes, waiting, oldest = _look_inside(db_path)
-            except sqlite3.OperationalError as problem:
-                if "no such table" not in str(problem):
-                    raise
-                # A data file the WhatsApp side never used. Not asked further:
-                # read_status would add its empty tables, and this look changes nothing.
-            else:
-                name = read_status(db_path, now.timestamp())["state"]
+            inside = _look_inside(db_path)
+            if inside is not None:
+                notes, waiting, oldest = inside
+                name = connection_state(notes, now.timestamp())
     except Exception:  # locked, damaged, half written: said as a problem, never raised
         return Health(at=now, state="unknown", backup=backup, unknown=frozenset(unknown | {"database"}),
                       problems=(Problem("unreadable", PROBLEM), *backup_problems))

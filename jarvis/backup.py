@@ -5,7 +5,7 @@ the key, and proven restorable before they count.
                                [--extras local/ids.json ...] [--status-file FILE]
   python -m jarvis.backup list --dest /backups
   python -m jarvis.backup verify --file /backups/jarvis-20261227-030000Z.tar.gz.enc
-  python -m jarvis.backup restore --file THAT_FILE --to SOME_EMPTY_FOLDER [--force]
+  python -m jarvis.backup restore --file THAT_FILE --to SOME_EMPTY_FOLDER [--force [--even-if-running]]
 
 How one backup is made:
 1. Snapshot. SQLite itself copies the live database into a scratch file (its
@@ -25,16 +25,26 @@ The key is JARVIS_BACKUP_KEY, or else JARVIS_BUNDLE_KEY. Without a usable
 key nothing is written at all: an unencrypted backup never exists. Readable
 data lives only in a private scratch folder (the system's temp folder; set
 TMPDIR to move it) that is removed before the function returns, also when a
-step fails.
+step fails or the program is asked to stop. Should the program be killed
+outright, the next start and the next backup remove what it left
+(`clear_leftovers`).
+
+Everything is done in small pieces, file to file: the archive is never held
+in memory, so a large database costs time and disk space, not memory. Two
+checks come first (`check_room`): a database larger than
+JARVIS_BACKUP_MAX_DB_MB (default 60) is refused with a plain sentence, and
+so is a disk with less free room than twice the database.
 
 Old backups are thinned out by `prune`: the newest of each of the last 14
 days and of each of the last 8 weeks stay, and the newest backup always
-stays.
+stays. One run deletes three files at most, so a clock that is wrong for a
+moment cannot empty the folder.
 
 A restore never has a default place to write to, and refuses a folder that
-already holds a database unless told to (--force). To put a backup back on
-the server: stop Jarvis first, restore into an empty folder, look at it,
-then move it into place.
+already holds a database unless told to (--force). Even then it refuses
+when that database shows a sign of life from the last five minutes: Jarvis
+is running on it. To put a backup back on the server: stop Jarvis first,
+restore into an empty folder, look at it, then move it into place.
 
 Nothing here prints or keeps a path, a key, or anything out of the
 database: errors are fixed sentences with at most an exception's class name.
@@ -43,9 +53,10 @@ database: errors are fixed sentences with at most an exception's class name.
 from __future__ import annotations
 
 import argparse
+import base64
 import binascii
-import io
 import json
+import math
 import os
 import re
 import shutil
@@ -53,6 +64,7 @@ import sqlite3
 import sys
 import tarfile
 import tempfile
+import time
 import zlib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -66,6 +78,14 @@ EXTRA_PATTERN = re.compile(r"^local/[^/\\]+$")
 # database would be applied to it, so a restore treats them as part of the database.
 SIDE_FILES = ("-wal", "-shm", "-journal")
 SOURCE_WAIT_SECONDS = 30  # how long the snapshot waits when the live file is locked
+ARCHIVE_NAME = "archive.tar.gz"  # the readable archive, only ever inside a scratch folder
+SCRATCH_PREFIXES = ("jarvis-backup-", "jarvis-verify-")  # the scratch folders made here, in the temp folder
+PIECE = 3 * 16 * 4096  # bytes handled at a time (about 200 KB); a multiple of 3 and of 16, see _encrypt
+SIZE_SETTING, DEFAULT_MAX_DB_MB = "JARVIS_BACKUP_MAX_DB_MB", 60.0
+ROOM_FACTOR = 2  # free disk space needed, in database sizes: the copy and its archive lie side by side for a moment
+MAX_DELETIONS = 3  # per prune run
+LEFTOVER_AGE_SECONDS = 600  # before a backup: only scratch this old is cleared (another run may be at work)
+RUNNING_SECONDS = 300  # a sign of life this fresh in a database: Jarvis is running on it
 
 
 class BackupError(Exception):
@@ -148,17 +168,110 @@ def key_from_env(env: Mapping[str, str]) -> str:
                       " a backup is never made unencrypted.")
 
 
-def _encrypt(data: bytes, key: str) -> bytes:
-    return _fernet(key).encrypt(data)
+def _key_halves(key: str) -> tuple[bytes, bytes]:
+    """The two halves of a Fernet key: the one that signs, the one that encrypts."""
+    _fernet(key)  # the same check and the same sentence as everywhere else
+    raw = base64.urlsafe_b64decode((key or "").strip().encode())
+    return raw[:16], raw[16:]
 
 
-def _decrypt(sealed: bytes, key: str) -> bytes:
-    from cryptography.fernet import InvalidToken
-    fernet = _fernet(key)
+def _private_file(path: Path):
+    return os.fdopen(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb")
+
+
+def _encrypt(plain_file: Path, sealed_file: Path, key: str) -> None:
+    """Seal `plain_file` into `sealed_file`, a piece at a time.
+
+    The result is exactly what `Fernet(key).encrypt(...)` gives: base64 of
+    0x80, the time, a random start value, the AES-128-CBC ciphertext, and an
+    HMAC-SHA256 signature over all of that. The library call needs the whole
+    file in memory several times over; this needs one piece. Pieces are
+    multiples of 3 bytes so the base64 text of each can be written as it comes."""
+    from cryptography.hazmat.primitives import hashes, hmac, padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    signing, secret = _key_halves(key)
+    start = os.urandom(16)
+    cipher = Cipher(algorithms.AES(secret), modes.CBC(start)).encryptor()
+    padder = padding.PKCS7(128).padder()
+    signer = hmac.HMAC(signing, hashes.SHA256())
+    with Path(plain_file).open("rb") as source, _private_file(sealed_file) as out:
+        waiting = b""  # bytes that do not yet fill a group of three
+
+        def put(data: bytes, last: bool = False) -> None:
+            nonlocal waiting
+            data = waiting + data
+            cut = len(data) if last else len(data) // 3 * 3
+            out.write(base64.urlsafe_b64encode(data[:cut]))
+            waiting = data[cut:]
+
+        def sign_and_put(data: bytes) -> None:
+            signer.update(data)
+            put(data)
+
+        sign_and_put(b"\x80" + int(time.time()).to_bytes(8, "big") + start)
+        while piece := source.read(PIECE):
+            sign_and_put(cipher.update(padder.update(piece)))
+        sign_and_put(cipher.update(padder.finalize()) + cipher.finalize())
+        put(signer.finalize(), last=True)
+        out.flush()
+        os.fsync(out.fileno())
+    os.chmod(sealed_file, 0o600)  # the file may have existed with wider rights
+
+
+def _decrypt(sealed_file: Path, plain_file: Path, key: str) -> None:
+    """Open a sealed backup into `plain_file`, a piece at a time. The
+    signature covers the whole file and is checked before this returns: when
+    it does not fit (wrong key, one changed byte) the output is removed and
+    nothing of it was looked at. `plain_file` holds readable data: the
+    caller puts it in a private folder and removes it."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes, hmac, padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    signing, secret = _key_halves(key)
     try:
-        return fernet.decrypt(sealed.strip())
-    except (InvalidToken, ValueError, TypeError, binascii.Error):
+        source = Path(sealed_file).open("rb")
+    except OSError as err:
+        raise BackupError(f"The backup file could not be read ({type(err).__name__}).") from None
+    signer = hmac.HMAC(signing, hashes.SHA256())
+    unpadder = padding.PKCS7(128).unpadder()
+    try:
+        with source, _private_file(plain_file) as out:
+            cipher = None
+            text, held, head = b"", b"", b""
+            while True:
+                piece = source.read(PIECE * 4 // 3)
+                text += piece.translate(None, b" \t\r\n")  # a line end from a mail program or an editor
+                cut = len(text) if not piece else len(text) // 4 * 4
+                held += base64.b64decode(text[:cut], altchars=b"-_", validate=True)
+                text = text[cut:]
+                # The last 32 bytes of the file are the signature: always held back.
+                ready, held = held[:-32], held[-32:]
+                signer.update(ready)
+                if cipher is None:
+                    head += ready
+                    ready = b""
+                    if len(head) >= 25:
+                        if head[0] != 0x80:
+                            raise ValueError("not a Fernet token")
+                        cipher = Cipher(algorithms.AES(secret), modes.CBC(head[9:25])).decryptor()
+                        ready = head[25:]
+                if ready:
+                    out.write(unpadder.update(cipher.update(ready)))
+                if not piece:
+                    break
+            if cipher is None or len(held) != 32:
+                raise ValueError("too short")
+            signer.verify(held)
+            out.write(unpadder.update(cipher.finalize()) + unpadder.finalize())
+    except (InvalidSignature, ValueError, TypeError, binascii.Error):
+        _remove(Path(plain_file))
         raise BackupError("The backup file could not be opened: wrong key, or the file is damaged.") from None
+    except OSError as err:
+        _remove(Path(plain_file))
+        raise BackupError(f"The backup file could not be read ({type(err).__name__}).") from None
+    except BaseException:
+        _remove(Path(plain_file))
+        raise
 
 
 # --- looking into a database file ----------------------------------------------
@@ -228,8 +341,9 @@ def snapshot(db_path: Path, target: Path) -> dict[str, int]:
 
 # --- the archive ---------------------------------------------------------------
 
-def _pack(snapshot_file: Path, extras: Iterable[Path]) -> bytes:
-    """One gzipped tar: the snapshot as jarvis.db, each extra file that exists as local/<name>."""
+def _pack(snapshot_file: Path, extras: Iterable[Path], archive_file: Path) -> None:
+    """One gzipped tar, written to `archive_file`: the snapshot as jarvis.db,
+    each extra file that exists as local/<name>."""
     members, seen = [(DB_NAME, Path(snapshot_file))], set()
     for extra in extras:
         extra = Path(extra)
@@ -240,23 +354,22 @@ def _pack(snapshot_file: Path, extras: Iterable[Path]) -> bytes:
                               " Nothing was written.")
         seen.add(extra.name)
         members.append((f"local/{extra.name}", extra))
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz", compresslevel=6) as tar:
-        for name, path in members:
-            info = tarfile.TarInfo(name)  # a bare entry: no owner names, no folder of this machine
-            info.size, info.mtime, info.mode = path.stat().st_size, int(path.stat().st_mtime), 0o600
-            with path.open("rb") as source:
-                tar.addfile(info, source)
-    return buffer.getvalue()
+    with _private_file(archive_file) as out:
+        with tarfile.open(fileobj=out, mode="w:gz", compresslevel=6) as tar:
+            for name, path in members:
+                info = tarfile.TarInfo(name)  # a bare entry: no owner names, no folder of this machine
+                info.size, info.mtime, info.mode = path.stat().st_size, int(path.stat().st_mtime), 0o600
+                with path.open("rb") as source:
+                    tar.addfile(info, source)
 
 
-def _unpack(data: bytes, folder: Path) -> list[str]:
+def _unpack(archive_file: Path, folder: Path) -> list[str]:
     """Write the files of an archive into `folder`. Only jarvis.db and
     local/<name> are accepted, so a file made by someone else cannot write
     anywhere else. Returns the names written."""
     broken = BackupError("The backup file could be opened, but what is inside is not a usable backup.")
     try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        with tarfile.open(str(archive_file), mode="r:gz") as tar:
             members = tar.getmembers()
             names = [member.name for member in members]
             for member in members:
@@ -276,21 +389,15 @@ def _unpack(data: bytes, folder: Path) -> list[str]:
         raise broken from None
 
 
-def _read_sealed(backup_file: Path) -> bytes:
-    try:
-        return Path(backup_file).read_bytes()
-    except OSError as err:
-        raise BackupError(f"The backup file could not be read ({type(err).__name__}).") from None
-
-
 def verify(backup_file: Path, key: str) -> dict[str, int]:
     """Open a backup in a scratch folder, let SQLite check its database, and
     return how many rows each table holds. Nothing readable is left behind."""
-    data = _decrypt(_read_sealed(backup_file), key)
+    _fernet(key)  # an unusable key is said before anything is made
     scratch = Path(tempfile.mkdtemp(prefix="jarvis-verify-"))
     try:
-        _unpack(data, scratch)
-        del data
+        _decrypt(backup_file, scratch / ARCHIVE_NAME, key)
+        _unpack(scratch / ARCHIVE_NAME, scratch)
+        _remove(scratch / ARCHIVE_NAME)  # no longer needed: its room on the disk is given back
         if integrity_problems(scratch / DB_NAME):
             raise BackupError("The database inside the backup failed SQLite's integrity check.")
         try:
@@ -311,11 +418,11 @@ def make_backup(db_path: Path, dest: Path, key: str, now: datetime, extras: Iter
     scratch = Path(tempfile.mkdtemp(prefix="jarvis-backup-"))  # private (mode 700) by definition
     try:
         rows = snapshot(db_path, scratch / DB_NAME)
-        sealed = _encrypt(_pack(scratch / DB_NAME, extras), key)
-        shutil.rmtree(scratch, ignore_errors=True)  # the readable copy is gone before anything reaches `dest`
+        _pack(scratch / DB_NAME, extras, scratch / ARCHIVE_NAME)
+        _remove(scratch / DB_NAME)  # packed: the copy's room on the disk is given back
         dest.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _write_private(part, sealed)
-        del sealed
+        _encrypt(scratch / ARCHIVE_NAME, part, key)  # only sealed bytes ever reach `dest`
+        shutil.rmtree(scratch, ignore_errors=True)  # nothing readable is left while the proof runs
         # The proof: what was just written opens with the key and holds the same rows.
         if verify(part, key) != rows:
             raise BackupError("The backup did not hold the same rows as the database copy. It was thrown away.")
@@ -337,14 +444,19 @@ def list_backups(dest: Path) -> list[Path]:
     return sorted(found, key=lambda path: path.name)  # the name starts with the time, so name order is time order
 
 
-def prune(dest: Path, now: datetime, daily: int = 14, weekly: int = 8) -> list[str]:
+def prune(dest: Path, now: datetime, daily: int = 14, weekly: int = 8,
+          at_most: int = MAX_DELETIONS) -> list[str]:
     """Delete the backups that are no longer needed and return their names.
 
     Kept: the newest backup of each of the last `daily` calendar days (UTC,
     today included) that has one; the newest backup of each of the last
     `weekly` ISO weeks (this week included); and always the newest backup of
     all. A backup dated after `now` (a clock that was wrong) is kept too.
-    Files whose name is not a backup's are never touched."""
+    Files whose name is not a backup's are never touched.
+
+    One run deletes `at_most` files, the oldest first. A daily backup never
+    needs more than one or two; a clock that jumped far ahead would otherwise
+    make every older backup look expired and delete them all in one go."""
     backups = list_backups(dest)
     if not backups:
         return []
@@ -363,7 +475,9 @@ def prune(dest: Path, now: datetime, daily: int = 14, weekly: int = 8) -> list[s
     keep.update(path for day, path in newest_of_day.items() if day in days)
     keep.update(path for week, path in newest_of_week.items() if week in weeks)
     deleted = []
-    for path in backups:
+    for path in backups:  # oldest first
+        if len(deleted) >= at_most:
+            break
         if path not in keep:
             path.unlink()
             deleted.append(path.name)
@@ -378,14 +492,40 @@ def _week(day: date) -> tuple[int, int]:
 
 # --- restore -------------------------------------------------------------------
 
-def restore(backup_file: Path, key: str, target_dir: Path, force: bool = False) -> list[Path]:
+def _beat_age(db_file: Path, now: datetime) -> float | None:
+    """Seconds since the database's last sign of life (the heartbeat Jarvis
+    writes every few seconds while it runs). None: there is none to read."""
+    try:
+        conn = sqlite3.connect(Path(db_file).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            row = conn.execute("SELECT value FROM wa_status WHERE key='heartbeat_at'").fetchone()
+        finally:
+            conn.close()
+        beat = json.loads(row[0])
+        if isinstance(beat, bool) or not isinstance(beat, (int, float)):
+            return None
+        return _utc(now).timestamp() - beat
+    except Exception:  # not a database, no such table, no heartbeat: then nothing says it is running
+        return None
+
+
+def restore(backup_file: Path, key: str, target_dir: Path, force: bool = False, *,
+            even_if_running: bool = False, now: datetime | None = None) -> list[Path]:
     """Write the backup's database to target_dir/jarvis.db and its extra
     files to target_dir/local/. Refuses when one of those files is already
     there, unless `force`. Returns the files written.
 
-    Never point this at the folder of a running Jarvis: stop it first."""
+    Never point this at the folder of a running Jarvis: stop it first. With
+    `force`, a database that shows a sign of life from the last five minutes
+    is still refused, unless `even_if_running` says the caller is sure."""
     target_dir = Path(target_dir)
-    data = _decrypt(_read_sealed(backup_file), key)
+    _fernet(key)
+    if force and not even_if_running and (target_dir / DB_NAME).is_file():
+        age = _beat_age(target_dir / DB_NAME, now or datetime.now(timezone.utc))
+        if age is not None and age < RUNNING_SECONDS:  # a sign of life "in the future" counts as fresh too
+            raise BackupError("Jarvis seems to be running on the database in that folder: it wrote a sign of life"
+                              " less than 5 minutes ago. Nothing was changed. Stop Jarvis first. If you are sure it"
+                              " is stopped, add --even-if-running.")
     staging: Path | None = None
     try:
         try:
@@ -394,8 +534,9 @@ def restore(backup_file: Path, key: str, target_dir: Path, force: bool = False) 
             staging = Path(tempfile.mkdtemp(prefix=".restore-", dir=str(target_dir)))
         except OSError as err:
             raise BackupError(f"The folder to restore into could not be used ({type(err).__name__}).") from None
-        names = _unpack(data, staging)
-        del data
+        _decrypt(backup_file, staging / ARCHIVE_NAME, key)
+        names = _unpack(staging / ARCHIVE_NAME, staging)
+        _remove(staging / ARCHIVE_NAME)
         if integrity_problems(staging / DB_NAME):
             raise BackupError("The restored database failed SQLite's integrity check. Nothing was put in place.")
         old_side_files = [Path(str(target_dir / DB_NAME) + side) for side in SIDE_FILES]
@@ -449,18 +590,119 @@ def _write_status(status_file: Path, status: dict) -> None:
         _remove(fresh)
 
 
+def record_offsite(status_file: Path, ok: bool, at: datetime, error: str | None = None) -> None:
+    """Write down how a later try of the copy to the second place went. Only
+    the "offsite" part of the status changes. No status file: nothing is done."""
+    try:
+        status = json.loads(Path(status_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(status, dict):
+        return
+    status["offsite"] = {"ok": bool(ok), "at": _iso(at), "error": None if ok else error}
+    _write_status(status_file, status)
+
+
+def clear_leftovers(dest: Path, min_age_seconds: float = 0, now_ts: float | None = None) -> int:
+    """Remove what a backup that was killed half-way left behind: its scratch
+    folders in the temp folder (`jarvis-backup-*`, `jarvis-verify-*`, they hold
+    a readable copy) and half-written `.*.part` files in the backups folder.
+    Nothing else is touched. With `min_age_seconds`, only what was not
+    changed for that long goes, so a backup another program is making right
+    now is left alone. Returns how many were removed. Never raises."""
+    now_ts = time.time() if now_ts is None else now_ts
+    removed = 0
+
+    def old_enough(path: Path) -> bool:
+        return min_age_seconds <= 0 or now_ts - path.lstat().st_mtime >= min_age_seconds
+
+    for folder, wanted in ((Path(tempfile.gettempdir()), "folders"), (Path(dest), "parts")):
+        try:
+            entries = list(folder.iterdir())
+        except OSError:
+            continue
+        for path in entries:
+            try:
+                if path.is_symlink() or not old_enough(path):
+                    continue
+                if wanted == "folders" and path.name.startswith(SCRATCH_PREFIXES) and path.is_dir():
+                    shutil.rmtree(path)
+                    removed += 1
+                elif wanted == "parts" and path.name.startswith(".") and path.name.endswith(".part") \
+                        and path.is_file():
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                pass  # gone already, or not ours to remove: the next run tries again
+    return removed
+
+
+def _free_bytes(folder: Path) -> int:
+    """Free room on the disk that holds `folder` (or its nearest folder that exists)."""
+    folder = Path(folder).absolute()
+    while not folder.exists() and folder != folder.parent:
+        folder = folder.parent
+    return shutil.disk_usage(folder).free
+
+
+def max_db_bytes(env: Mapping[str, str]) -> tuple[float, float]:
+    """(megabytes, bytes): the largest database a backup is made of."""
+    text = (env.get(SIZE_SETTING) or "").strip()
+    try:
+        megabytes = float(text) if text else DEFAULT_MAX_DB_MB
+    except ValueError:
+        megabytes = math.nan
+    if not (megabytes > 0 and math.isfinite(megabytes)):
+        raise BackupError(f"{SIZE_SETTING} is not a number above zero. No backup was made.")
+    return megabytes, megabytes * 1024 * 1024
+
+
+def check_room(db_path: Path, dest: Path, env: Mapping[str, str]) -> None:
+    """Refuse, with a plain sentence, a backup that would not fit: a database
+    over the size limit, or a disk without room for the copy and its archive.
+    Said before anything is copied, so it ends as an ordinary "the backup
+    failed" alarm and never as a program that is killed half-way."""
+    megabytes, limit = max_db_bytes(env)
+    size = 0
+    for path in (Path(db_path), Path(str(db_path) + "-wal")):  # rows not yet moved into the main file count too
+        try:
+            size += path.stat().st_size
+        except OSError:
+            pass  # a missing database is said by the snapshot step
+    if size > limit:
+        raise BackupError(f"The database is {size / 1024 / 1024:.0f} MB, larger than {megabytes:g} MB, the most the"
+                          f" backup step is set to handle ({SIZE_SETTING}). No backup was made. Raise that setting"
+                          " together with the guard's memory limit.")
+    for folder in (Path(tempfile.gettempdir()), Path(dest)):
+        try:
+            free = _free_bytes(folder)
+        except OSError:
+            continue  # cannot be asked: the backup itself will say what is wrong
+        if free < ROOM_FACTOR * size:
+            raise BackupError("There is not enough free disk space for a backup: twice the size of the database is"
+                              " needed, in the temp folder and in the backups folder. No backup was made.")
+
+
 def run_once(db_path: Path, dest: Path, env: Mapping[str, str], now: datetime, *, extras: Iterable[Path] = (),
              offsite: Callable[[Path], None] | None = None, status_file: Path | None = None,
              daily: int = 14, weekly: int = 8) -> dict:
-    """Key, backup (checked), prune, then the copy to a second place. Never
-    raises: what went wrong is in the returned dict, which is also written
-    to `status_file`. Other code reads this dict; its keys do not change."""
+    """Clear leftovers, key, room, backup (checked), prune, then the copy to a
+    second place. Never raises an error: what went wrong is in the returned
+    dict, which is also written to `status_file`. Other code reads this
+    dict; its keys do not change. (A request to stop the program is not an
+    error: it passes through, after the scratch copy is removed.)"""
     at = _iso(now)
     status = {"ok": False, "at": at, "last_ok_at": _last_ok_at(status_file) if status_file else None,
               "file": None, "bytes": None, "kept": 0, "error": None, "offsite": None}
     made: Path | None = None
     try:
-        made = make_backup(db_path, dest, key_from_env(env), now, extras)
+        clear_leftovers(dest, LEFTOVER_AGE_SECONDS)
+    except Exception:
+        pass  # tidying up must never stand in the way of a backup
+    try:
+        key = key_from_env(env)
+        check_room(db_path, dest, env)
+        made = make_backup(db_path, dest, key, now, extras)
         status.update(ok=True, last_ok_at=at, file=made.name, bytes=made.stat().st_size)
     except BackupError as err:
         status["error"] = str(err)  # a fixed sentence: see BackupError
@@ -513,6 +755,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None, no
     # No default on purpose: a restore can never land on the live database by accident.
     back.add_argument("--to", required=True, type=Path, help="the folder to write into (best: an empty one)")
     back.add_argument("--force", action="store_true", help="replace files that are already there")
+    back.add_argument("--even-if-running", action="store_true",
+                      help="with --force: also replace a database that shows a sign of life from the last 5 minutes")
     args = parser.parse_args(argv)
     env = os.environ if env is None else env
 
@@ -544,7 +788,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None, no
             for table, count in rows.items():
                 print(f"  {table}: {count:,}", flush=True)
             return 0
-        written = restore(args.file, key, args.to, force=args.force)
+        written = restore(args.file, key, args.to, force=args.force, even_if_running=args.even_if_running,
+                          now=now)
         print(f"Restored {len(written)} files into the folder you named; the database passed its check.",
               flush=True)
         return 0
