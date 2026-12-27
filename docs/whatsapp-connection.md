@@ -138,3 +138,27 @@ reads, and works when Jarvis is not running. Also returned:
 See `deploy/`. One container, no published port, state in `data/`, private
 files in `local/`. Phone numbers, group ids, server addresses and real
 business material never go into this repository.
+
+### Reaching WAHA on the same server
+
+When WAHA runs as a Docker project on the same server, Jarvis joins that
+project's network (`WAHA_NETWORK`, see `deploy/docker-compose.hostinger.yml`)
+and talks to it directly: `WAHA_URL=http://waha:3000`, WAHA's service name
+and container port. The listener then uses `ws://`, without TLS, which is
+fine because the traffic never leaves the server. Nothing in between (a
+reverse proxy, a certificate, a published port) can then cut Jarvis off, as
+happened on 26 December 2026 when the server's proxy was replaced.
+
+Two things to know. The network must exist when the Jarvis project starts,
+or the project does not start at all. And when WAHA's project is taken down
+and created again, restart the Jarvis project too, so it joins the new
+network.
+
+### What is lost while Jarvis is cut off
+
+WAHA pushes each message once, to whoever listens at that moment. Messages
+written while Jarvis could not listen are not sent again, and Jarvis does
+not fetch them afterwards. It stores nothing of them, saves no task from
+them and never answers them later. What it does: shortly after it listens
+again it writes a note for the owner's page with the start and end of the
+gap, one note per gap.

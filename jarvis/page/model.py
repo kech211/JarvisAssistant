@@ -21,6 +21,7 @@ Value = str | bool  # what a cell holds once read back: text ("" when empty) or 
 # Cell kinds. The sheet backends decide how each one looks.
 TEXT, TITLE, HEADER, SECTION, NOTE, WARN = "text", "title", "header", "section", "note", "warn"
 CHECKBOX, CHOICE, DATE = "checkbox", "choice", "date"
+TYPED = "typed"  # a cell the owner types free text into: kept as typed, never turned into a number or a date
 
 TAG_COL = 0
 BUSINESS_COL, TASK_COL = 1, 2  # where a task row shows its business and its task
@@ -42,6 +43,7 @@ class Tab:
     name: str
     rows: list[list[Cell]] = field(default_factory=list)
     widths: tuple[int, ...] = ()  # column widths in pixels, hidden column included
+    tag_column: bool = True  # False: the first column is an ordinary one and stays visible (the knowledge box)
 
     def values(self) -> list[list[Value]]:
         return [[cell.value for cell in row] for row in self.rows]

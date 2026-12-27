@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -77,10 +78,38 @@ def documents_shown(knowledge: Knowledge, max_chars: int, prompt: str = "sop_exp
 def documents_text(kept: list[tuple[str, str]], left_out: list[str]) -> str:
     """The documents as the prompt shows them. Documents left out for size
     are named, so the model knows there is more than it can see."""
-    parts = [f'<document name="{name}">\n{text}\n</document>' for name, text in kept]
+    parts = [f'<document name="{_no_blocks(name)}">\n{_no_blocks(text)}\n</document>' for name, text in kept]
     if left_out:
-        parts.append("(not shown: " + ", ".join(left_out) + ")")
+        parts.append("(not shown: " + ", ".join(_no_blocks(name) for name in left_out) + ")")
     return "\n\n".join(parts) or "(no documents yet)"
+
+
+_BLOCK_MARKS = re.compile(r"</document>|<document|</?chat>|</?open_tasks>|</?calendar>|</?owner_notes>|</note>|<note",
+                          re.IGNORECASE)
+
+
+def _no_blocks(text: str) -> str:
+    """A document must not be able to close its own block or open another:
+    those sequences, and only those, are escaped the way chat text is."""
+    return _BLOCK_MARKS.sub(lambda found: _safe(found.group()), text)
+
+
+def box_text(root: Path, box: list[tuple[str, str]] | None) -> str:
+    """The owner's notes from the knowledge box of the page, as a section of
+    the prompt. No notes: nothing at all, so the prompt is exactly what it
+    is without a box. It starts with the blank line that sets it apart,
+    because the template has `{{box}}` right behind `{{knowledge}}`."""
+    if not box:
+        return ""
+    notes = "\n".join(f'<note topic="{_no_blocks(_one_line(topic))}">{_no_blocks(_one_line(text, " / "))}</note>'
+                      for topic, text in box)
+    return "\n\n" + _part(root, "box") + "\n\n<owner_notes>\n" + notes + "\n</owner_notes>"
+
+
+def _one_line(text: str, between: str = " ") -> str:
+    """A cell of the page can hold several lines. In the prompt a note is
+    one line, so a line of it can never look like a heading of the prompt."""
+    return between.join(" ".join(line.split()) for line in text.replace('"', "'").splitlines() if line.strip())
 
 
 def _part(root: Path, name: str) -> str:
@@ -88,9 +117,11 @@ def _part(root: Path, name: str) -> str:
 
 
 def system_prompt(root: Path, prompt: str, business: Business, knowledge: Knowledge,
-                  settings: Settings | None = None, routes: str = "") -> str:
+                  settings: Settings | None = None, routes: str = "",
+                  box: list[tuple[str, str]] | None = None) -> str:
     """`prompt` is the file name in prompts/ without ".md". Only what the
-    file asks for with a {{placeholder}} is loaded."""
+    file asks for with a {{placeholder}} is loaded. `box` is the owner's
+    notes from the page, shown where the file has `{{box}}`."""
     template = (Path(root) / "prompts" / f"{prompt}.md").read_text(encoding="utf-8")
     fill = {
         "jarvis_name": lambda: business.jarvis_names[0] if business.jarvis_names else "Jarvis",
@@ -99,16 +130,19 @@ def system_prompt(root: Path, prompt: str, business: Business, knowledge: Knowle
         "people": lambda: people_block(business),
         "knowledge": lambda: documents_text(
             *documents_shown(knowledge, (settings or Settings()).caps["max_knowledge_chars"], prompt)),
+        "box": lambda: box_text(root, box),
         "routes": lambda: routes,
         # Texts shared by every specialist, so they all save tasks the same way.
         "task_actions": lambda: _part(root, "task_actions"),
         "shared_rules": lambda: _part(root, "shared_rules"),
     }
-    for key in ("task_actions", "shared_rules", *(k for k in fill if k not in ("task_actions", "shared_rules"))):
+    for key in ("task_actions", "shared_rules"):
         mark = "{{" + key + "}}"
         if mark in template:  # shared parts go in first: they may hold placeholders themselves
             template = template.replace(mark, fill[key]())
-    return template.strip()
+    # The rest in ONE pass, so that text filled in (a document, an owner's
+    # note) is never itself searched for placeholders.
+    return re.sub(r"\{\{(\w+)\}\}", lambda m: fill[m.group(1)]() if m.group(1) in fill else m.group(), template).strip()
 
 
 def people_block(business: Business) -> str:

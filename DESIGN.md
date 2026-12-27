@@ -57,6 +57,10 @@ IncomingMessage
        unknown sender -> stored, attention row, stop (no model call)
   -> spoken to?                                fixed code: this message, or an
                                                earlier bubble of its burst
+  -> free route (no model call)                fixed code: a clear question about
+                                               the task list is answered from the
+                                               store and the message stops here
+                                               (see "The free route")
   -> router (model call 1)                     quiet, or exactly one specialist
        skipped (no call) when the business has one specialist enabled AND
        Jarvis was mentioned / replied to: goes straight to that specialist
@@ -71,6 +75,44 @@ IncomingMessage
   -> reply_policy.apply(...)                   fixed code decides what may be said
   -> outbox                                    reply text and/or reaction
 ```
+
+### The free route
+
+Before the router, fixed code (`jarvis/free_route.py`) answers CLEAR questions
+about the task list straight from the store, with no model call at all:
+
+- all open tasks: "apa (aja) yang belum beres", "list tugas", "daftar tugas",
+  "ada tugas apa aja", "tugas apa aja yang belum selesai";
+- one person's open tasks: "tugas <name> apa aja", "<name> ada tugas apa",
+  where the name resolves to exactly one member of this business
+  (`Business.find_member`), and the asker's own: "tugasku apa", "tugasku tinggal apa".
+
+It runs only when the trigger is a text message that itself mentions or
+replies to Jarvis, is the only undecided bubble of its burst, is at most 60
+characters without the mention, and matches one rule WHOLE after
+normalising (lower case, no punctuation, "yg"/"blm"/"apa saja"/... folded,
+a trailing "ya"/"dong"/"nih"/"ko"/"kak" dropped). Extra words (a date,
+"kemarin", "yang telat", a second question), an unknown or ambiguous name:
+no match, and the message goes to the router exactly as before. When in
+doubt it falls through.
+
+**The free route never writes a task.** Whether chat creates, changes or
+closes a task is always the model's decision. The free route only reads the
+tasks of the business the group belongs to and writes the same things a
+specialist reply does, in one transaction: an outbox row, the handled note
+`free_route:<rule name>`, and the message marked decided. The `Result` has
+`route == "free_route"`, `status == "handled"` and `model_calls == 0`.
+
+The reply is one opening line and one line per task (name, owner as the
+people list addresses them, day, "(telat)" when past its date, "(belum
+pasti)" for a "maybe" task), cut to whole lines within `max_reply_chars`
+and ended with "+N lagi" when lines were left out.
+
+To add a rule, append one entry to `RULES` in `jarvis/free_route.py`:
+`Rule(name, matcher, answer)`, where `matcher(text, business)` gets the
+normalised text and returns a match or None, and
+`answer(business, store, sender, now, match)` returns the reply text.
+Switch the whole route off with the cap `"free_route": false` in settings.json.
 
 ### One message is decided together or not at all
 The decide step (applying actions, the `attention` notes of the specialist,
@@ -143,12 +185,14 @@ jarvis/
   reply_policy.py   what Jarvis may say, decided in code
   pipeline.py       Jarvis.handle(msg) -> Result
   sim.py            command-line chat simulator
+  routines.py       routine duties: a repeating duty becomes a task on its day (no model call)
   costs.py          command-line cost report, read from the `model_calls` table
   evals/            adapter, grader, runner, report
 businesses/
   example-toko/     an invented template business: copy it to add a real one
     business.json
     persona.md
+    routines.json   optional: the routine duties
     knowledge/01-people.md ... 05-facts-that-change.md
 prompts/
   router.md                 the first look at chat nobody addressed to Jarvis (may say quiet)
@@ -260,7 +304,8 @@ Another program (the WhatsApp connection) writes to the same file, so:
   at, kind (`unknown_sender` | `model_error` | `rejected_action` |
   `budget_exceeded` | `internal_error` | `knowledge_gap` |
   `knowledge_too_large` | `knowledge_unreadable` | `search_blocked` |
-  `search_not_configured` | `search_limit_reached`), detail, message_id.
+  `search_not_configured` | `search_limit_reached` | `routine_missed` |
+  `routines_unreadable`), detail, message_id.
   `knowledge_too_large` and `knowledge_unreadable` describe the business's
   files, not one message: each distinct detail is written once per
   business, not on every message. `search_limit_reached` has the date in
@@ -275,6 +320,90 @@ Another program (the WhatsApp connection) writes to the same file, so:
   how many web searches the server ran for that call (only `searcher` rows
   have any). `BusinessStore.web_lookups_between(start, end) -> int` counts
   the business's `searcher` rows from `start` up to, not including, `end`.
+- `routine_runs`: business, routine_key, due_date (YYYY-MM-DD), task_id,
+  created_at. Primary key (business, routine_key, due_date): one task per
+  duty per day. See "Routine duties".
+- `box_notes`: business, position, topic, text, updated_at. What the owner
+  typed into the knowledge box of the page (PAGE.md), replaced whole per
+  business by the page sync. Only the SOP expert reads it, through the
+  `{{box}}` placeholder of its prompt; an empty box adds nothing to it.
+
+## Routine duties
+
+A business has work that repeats: closing the till on some weekdays, a
+check on fixed days of the month. Fixed code in `jarvis/routines.py` turns
+such a duty into an ordinary task on the day it is due. There is no model
+call and no prompt change. Jarvis never sends a message about it. Staff
+close the task by chatting, like any task, and the owner's page shows it.
+
+The file is `<business folder>/routines.json`. It is optional. No file
+means no routines.
+
+```json
+{"routines": [
+  {"key": "tutup-kasir", "name": "Tutup kasir", "owner": "Wulan",
+   "notes": ["Hitung uang laci"], "when": {"weekdays": ["tue", "thu", "sat"]}},
+  {"key": "cek-stok", "name": "Cek stok gudang", "when": {"month_days": [10, 20, "last"]}}
+]}
+```
+
+- `key`: unique in the business, made of a-z, 0-9 and `-`.
+- `owner`: optional. It must be the name of a member of that business.
+- `notes`: optional list of texts, copied to the task.
+- `when`: exactly one of `weekdays` (`mon` to `sun`) or `month_days`
+  (numbers 1 to 31, and `"last"` for the last day of that month). A number
+  the month does not have, like 31 in April, is not due that month.
+
+`ensure_routines(bs, business, now) -> list[Task]` does the work and
+returns the tasks it made. "Today" is `now` in the business's time zone.
+
+- It is called by `Jarvis.handle` for a stored message of a known member,
+  before the model is asked, so the Assistant sees today's duty among the
+  open tasks. A fault inside it is logged and never breaks the message.
+- `handle` calls it only when the message's own time is within 6 hours of
+  the real clock (`_wall_clock()` in pipeline.py), and then passes the
+  message's time. A message delivered late, or one with a wrong date, is
+  skipped silently. Otherwise a backlog would make duties for past days
+  and call them missed. So the simulator and the evals, which use made-up
+  dates, never make routine tasks.
+- The owner's page service is the main maker. It calls `ensure_routines`
+  on the real clock every 30 seconds.
+- For each duty due today with no `routine_runs` row for today, it makes
+  one task: name, owner and notes from the file, deadline today, status
+  `open`, group the first group of the business. The history line has
+  `by` = `ROUTINE_ACTOR` ("Jarvis (rutin)") and `source_message_id` =
+  `routine:<key>:<date>`.
+- The row in `routine_runs` is what says "made". So a second call the same
+  day makes nothing, and a task a person closed is not made again that day.
+- Earlier days are never made up for.
+- The missed rule is a separate step, run on every call. It looks at each
+  duty that has a run for today, and only from 06:00 local time
+  (`MISSED_AFTER_HOUR = 6`). Every task of an earlier run of that duty
+  that is still `open` is set to `cancelled` with the extra note
+  `MISSED_NOTE` ("terlewat, tidak ditandai selesai"), and an `attention`
+  row of kind `routine_missed` is written: "<name> (<old date>) tidak
+  ditandai selesai". So staff who close last night's duty after midnight
+  and before 06:00 are not called late.
+- The note on the task says "already called missed". A missed task that a
+  person opened again is never cancelled again, and each missed task gets
+  one `attention` row however often the function is called. A task that
+  is done, cancelled or `maybe` is left alone.
+- Making one duty's task is one transaction, and closing one duty's
+  missed tasks is one transaction. Two programs may call the function at
+  the same moment. The check for the row is made again inside the
+  transaction, and a primary key clash counts as "already made".
+- A `routines.json` that cannot be read or is filled in wrongly makes no
+  task. It writes an `attention` row of kind `routines_unreadable` with
+  the plain reason, once per distinct reason. The reason names the file
+  as "routines.json" and never holds a folder path. `load_routines(business)`
+  raises `RoutinesError` with that reason; `is_due(routine, day)` is pure.
+
+Store methods: `routine_runs(routine_key=None) -> list[dict]` (oldest due
+date first), `add_routine_run(routine_key=..., due_date=..., task_id=...,
+at=...)`, `routine_task_ids() -> set[str]`.
+
+The business bundle packs each business folder whole, so `routines.json`
+travels with it.
 
 ## Cost
 
@@ -331,6 +460,9 @@ the model's minimum cacheable size is silently not cached: the sign is
 `cache_write_tokens` staying 0.
 
 Measured on the live group (24 Dec 2026): Indonesian chat and these prompts come to about 2 characters per token, so the Assistant's prompt is about 9,000 tokens and one uncached call costs about 2 cents. Writing the cache costs a quarter more than plain input and pays when more than about 1 call in 5 comes within five minutes of the previous one. The first live day showed 5 of 9 Assistant calls reading the cache (chat comes in clusters), so the cache stays on (`"5m"`, the default). An estimate from the test cases had said 1 in 11; it was wrong, and the cache was off for a few hours on that basis. Check the cost table before changing this again.
+
+Tried on 24 Dec 2026 and not kept: letting the router pick one or two documents for a rule question. In the test it picked a single document 21 times out of 22 and four answers lost a needed detail.
+If retried: require descriptions ('About:' lines) in each document and score it before shipping.
 
 ## The model contract
 
@@ -844,7 +976,11 @@ another. What it uses:
 
 - read: `tasks(status=None)`, `get_task(id)`, `task_history(id=None)`,
   `attention()`, `recent_messages(group_id, until, hours, limit)`,
-  `latest_message_at()`;
+  `latest_message_at()`, `routine_task_ids()` (which tasks came from a
+  routine duty);
+- routine duties: the page service calls `ensure_routines(bs, business, now)`
+  from `jarvis/routines.py` on the real clock every 30 seconds, so today's
+  duties are there even when nobody has written yet (see "Routine duties");
 - write: `change_task(before, after, action=..., by=..., at=...,
   source_message_id=None)` (keeps before/after in `task_history`, so the
   page's edits can be undone like Jarvis's own), `add_attention(kind=...,

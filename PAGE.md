@@ -11,14 +11,48 @@ message.
 
 | Tab | What is on it |
 |---|---|
-| Hari ini (Today) | Jarvis status, a short summary per business, page problems of the last day, then open tasks that are late, due today, pushed today or silent, then "maybe a task?" |
-| Semua tugas (All tasks) | Every open task |
+| Hari ini (Today) | Jarvis status, a short summary per business, page problems of the last day, then open tasks that are late, due today, pushed today or silent, then routine duties ("🔁 Rutin"), then "maybe a task?" |
+| Semua tugas (All tasks) | Every open task, routine duties last |
 | Selesai (Done) | Tasks closed in the last 7 days, with a "reopen" box |
 | Catatan Jarvis (Jarvis notes) | Everything Jarvis could not do in the last 14 days |
 
 The blue cells are the owner's: **done**, **push today**, **PIC** (owner of
 the task), **deadline**, **task or not** for a "maybe", and **reopen**.
 Everything else is drawn by Jarvis and is redrawn if changed.
+
+## Routine duties
+
+A business can have a list of routine duties in `routines.json` in its
+folder (see DESIGN.md). Every sync round the page asks
+`jarvis.routines.ensure_routines` to make today's duties, for each business,
+after the owner's edits are saved and before the page is drawn. So a duty is
+on the page on its day even when nobody chats. This is fixed code. It calls
+no model and sends nothing to WhatsApp. A problem with one business is
+logged and does not stop the page or the other businesses.
+
+A routine duty is an ordinary open task. The page only shows it in a
+different place:
+
+- On the first tab, open routine duties have their own section "🔁 Rutin",
+  after late, due today, pushed and silent, and before "maybe a task?".
+  They are left out of late, due today and silent, so daily duties never
+  bury real tasks. The "Keterangan" column still says "hari ini" or
+  "telat 2 hari".
+- A routine duty the owner pushed shows under "pushed today" only, not
+  twice.
+- "Nothing urgent today" shows only when no section shows at all. A page
+  with only routine duties does not say it.
+- On "Semua tugas" routine duties come after the other open tasks.
+- The rows are the same blue rows as any task. Done, push, PIC and deadline
+  work the same way, with the same history. A closed duty is on "Selesai"
+  and can be reopened.
+- In the summary line a routine duty counts as "still open", but not as
+  late or silent.
+
+A duty that was still open when its next turn came is cancelled and noted
+as "rutin terlewat" on "Catatan Jarvis". A `routines.json` that cannot be
+read is noted as "daftar rutin tidak terbaca". A business without the file
+gets the same page as before.
 
 Words are in `jarvis/page/config.py` (`WORDS`), Indonesian by default. The
 numbers (silent after 3 days and so on) are in `PageConfig` and can be set
@@ -77,6 +111,58 @@ in an optional `"page"` block of `settings.json`:
 
 Page problems are written to the store's `attention` list with the kinds
 `page_conflict` and `page_rejected_edit`.
+
+## The knowledge box
+
+A fifth tab, "Pengetahuan" ("Knowledge" in English), is where the owner
+types what Jarvis should know: one row = one thing (a price that changed,
+today's stock, a new rule). The SOP expert sees the rows next to the
+business's documents within about a minute. No commit and no restart.
+
+| A: Topik | B: Yang perlu Jarvis tahu | C: Status (diisi Jarvis) | D: Bisnis |
+|---|---|---|---|
+
+- **The owner's text is the original.** Unlike the task tabs, this tab is
+  never redrawn, cleared or written over. Jarvis makes it once, when it does
+  not exist (title, three lines of how-to, the header row, one example row,
+  empty rows up to 200), or fills it when it exists without a single filled
+  cell. The call used for that cannot write over a filled tab. After that
+  Jarvis only sets status cells in column C, all of a round in one request,
+  and only where a cell does not already say the right thing.
+- The tab is found under either language's name, so changing the page
+  language never makes a second box.
+- The cells of the tab Jarvis makes are plain text, and the tab is read as
+  it is shown, so "08123" or "Rp50.000" arrive as typed. In a tab or in rows
+  the owner made himself, a cell Google treats as a number arrives the way
+  Google shows it ("8123"): format such cells as plain text.
+- Before sending statuses Jarvis looks at the tab once more and sends none
+  if anything moved. A row or column inserted in the second between that
+  look and the request can still get a status in the wrong cell; the next
+  round corrects the statuses.
+- Requests to Google per round (every 30 seconds): 2 reads for the task
+  tabs and 2 for the box when nothing changed; a round with edits and new
+  statuses stays under about 17 reads and 3 writes. Google allows 60 of
+  each per minute.
+- Rows are the ones below the header row ("Topik" in column A, looked for in
+  the first 10 rows, so the lines above it may be deleted). With no header
+  row Jarvis reads nothing, writes nothing and keeps what it knew.
+- Status says what happened to the row: "Terbaca ✓" (used), "Kosong: isi
+  kolom B", "Terlalu panjang: maksimal 600 huruf", "Kotak penuh: belum
+  terbaca", "Isi kolom Bisnis: ..." or "Contoh, tidak dipakai" (a topic that
+  starts with "Contoh" or "Example" is never used).
+- Column D is only needed with more than one business: the business key or
+  name. A row goes to that business and to no other.
+- Emptying or deleting a row makes Jarvis forget it at the next round.
+- Sizes are the caps `max_box_row_chars` (600, topic and text of one row)
+  and `max_box_chars` (4000, all used rows of one business) in
+  `settings.json`. A row is used whole or not at all. The page program
+  reads the caps when it starts.
+- Anything in the box can be repeated to anyone in the group, so no private
+  figures or secrets. Where a row and an older document disagree, Jarvis
+  answers from the row and says that the document differs.
+- Rows are stored in the `box_notes` table; only the SOP expert's prompt
+  gets them (`{{box}}` in `prompts/sop_expert.md`, rules in
+  `prompts/parts/box.md`). With an empty box that prompt is unchanged.
 
 ## Try it without Google
 

@@ -24,8 +24,9 @@ from jarvis.page import demo
 from jarvis.page.config import load_page_config
 from jarvis.page.preview import to_html
 from jarvis.page.sheet import SheetError
-from jarvis.page.sync import run_forever, sync_once
+from jarvis.page.sync import box_round, run_forever, sync_once
 from jarvis.page.view import Connection, draw, when
+from jarvis.settings import load_settings
 from jarvis.store import Store
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -79,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(args.root)
     registry = Registry.load(root, args.businesses or businesses_dir(root))
     config = load_page_config(root)
+    settings = load_settings(root)  # the knowledge box takes its size limits from the caps
     now = datetime.now(timezone.utc)
     status_file = Path(args.connection_file) if args.connection_file else None
 
@@ -111,11 +113,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"saved {len(report.applied)} edits, {len(report.conflicts)} clashes, {len(report.rejected)} "
                   f"refused, page {'redrawn' if report.wrote else 'left as it was'}"
                   + (f", sheet problem: {report.error}" if report.error else ""))
+            if not report.error:
+                box_round(registry, store, sheet, now, config, settings)
             return 1 if report.error else 0
     except SheetError as problem:
         print(f"Sheet problem: {problem}")
         return 1
-    run_forever(registry, store, sheet, config, every_seconds=args.every,
+    run_forever(registry, store, sheet, config, every_seconds=args.every, settings=settings,
                 connection=lambda: read_connection(status_file, datetime.now(timezone.utc), started=now))
     return 0
 

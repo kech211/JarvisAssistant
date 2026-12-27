@@ -254,3 +254,42 @@ def test_group_members_are_read_for_listed_groups_only_and_errors_never_name_the
     with pytest.raises(WahaError) as err:  # WAHA is gone
         Waha(server.url, KEY, "Jarvis", [GROUP]).group_participants(GROUP)
     assert GROUP not in str(err.value)
+
+
+def test_a_plain_http_address_with_a_name_and_a_port_works_for_listening_sending_and_members(server):
+    """WAHA reached inside Docker is "http://waha:3000": no TLS, a host name, a port."""
+    from jarvis.whatsapp.connection import open_events
+    seen = {}
+
+    def fake_connect(url, **more):
+        seen["url"] = url
+        return "socket"
+
+    inside = make_config(waha_url="http://waha:3000", api_key=KEY, session="Jarvis", listen_groups=[GROUP])
+    assert open_events(inside, ["message.any"], connect=fake_connect) == "socket"
+    assert seen["url"].startswith("ws://waha:3000/ws?session=Jarvis&")
+
+    url = server.url.replace("127.0.0.1", "localhost")  # a name and a port, as inside Docker
+    cfg = make_config(waha_url=url + "/", api_key=KEY, session="Jarvis", listen_groups=[GROUP])
+    sock = open_events(cfg, ["message.any"], timeout=2)
+    server.events.put({"n": 1})
+    assert sock.recv() == '{"n": 1}'
+    sock.close()
+    assert "Host: localhost:" in server.ws_heads[-1], "WAHA behind a port needs the port in the Host line"
+    path = f"/api/Jarvis/groups/{GROUP}/participants/v2"
+    server.answers[path] = (200, [{"id": "1@lid", "role": "admin"}])
+    waha = Waha(cfg.waha_url, KEY, "Jarvis", [GROUP])
+    waha.send_text(GROUP, "halo")
+    assert waha.group_participants(GROUP) == [{"id": "1@lid", "role": "admin"}]
+    assert ("POST", "/api/sendText") in server.paths() and ("GET", path) in server.paths()
+
+
+def test_the_server_file_puts_jarvis_on_wahas_network_and_keeps_its_own():
+    yaml = pytest.importorskip("yaml")
+    from pathlib import Path
+    compose = yaml.safe_load((Path(__file__).parents[2] / "deploy" / "docker-compose.hostinger.yml").read_text())
+    jarvis, page = compose["services"]["jarvis"], compose["services"]["page"]
+    assert set(jarvis["networks"]) == {"default", "waha"}, "default = the way out to Claude and GitHub"
+    assert "networks" not in page, "the page never talks to WAHA"
+    assert compose["networks"] == {"waha": {"external": True, "name": "${WAHA_NETWORK:-waha-ylww_default}"}}
+    assert not any("ports" in s for s in compose["services"].values()), "nothing is published"

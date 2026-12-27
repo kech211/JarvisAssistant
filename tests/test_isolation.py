@@ -44,7 +44,8 @@ def test_prompt_never_contains_other_business(root):
     j, client = make(root, [reply()])
     j.store.for_business("beta").seed_task(id="T1", name="Beta secret job", owner="Bima")
     j.store_only(msg("rahasia beta", sender="sim:bima", group="sim:beta-group", mid="b1"))
-    j.handle(msg("@Jarvis apa yang belum beres?", mentions_jarvis=True))
+    # ("minggu ini" keeps the question off the free route, so a prompt is built)
+    j.handle(msg("@Jarvis apa yang belum beres minggu ini?", mentions_jarvis=True))
     sent = client.calls[0]["system"] + client.calls[0]["user"]
     assert "ALPHA-SECRET-RULE" in sent and "Ana" in sent
     for leak in ("BETA-SECRET-RULE", "Beta secret job", "rahasia beta", "Bima", "Bela", "Voice of Beta"):

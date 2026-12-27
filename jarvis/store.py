@@ -49,6 +49,12 @@ CREATE TABLE IF NOT EXISTS model_calls (
   input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, at TEXT,
   cache_write_tokens INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 1,
   web_searches INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS routine_runs (
+  business TEXT NOT NULL, routine_key TEXT NOT NULL, due_date TEXT NOT NULL, task_id TEXT NOT NULL,
+  created_at TEXT, PRIMARY KEY (business, routine_key, due_date));
+CREATE TABLE IF NOT EXISTS box_notes (
+  business TEXT NOT NULL, position INTEGER NOT NULL, topic TEXT, text TEXT, updated_at TEXT,
+  PRIMARY KEY (business, position));
 """
 
 # Columns added after the first databases were made: an older file gets them on opening.
@@ -302,6 +308,46 @@ class BusinessStore:
             r["before"] = json.loads(r["before"]) if r["before"] else None
             r["after"] = json.loads(r["after"]) if r["after"] else None
         return [r for r in rows if task_id is None or r["task_id"] == task_id]
+
+    # --- routine duties (jarvis/routines.py) ----------------------------
+    def routine_runs(self, routine_key: str | None = None) -> list[dict[str, Any]]:
+        """Which duty was turned into which task on which day, oldest due date first."""
+        sql, args = "SELECT * FROM routine_runs WHERE business=?", [self._business]
+        if routine_key is not None:
+            sql, args = sql + " AND routine_key=?", args + [routine_key]
+        return self._rows(sql + " ORDER BY due_date, routine_key", args)
+
+    def add_routine_run(self, *, routine_key: str, due_date: str, task_id: str, at: str) -> None:
+        """One row per duty per day. A second row for the same duty and day
+        fails (sqlite3.IntegrityError): the task was already made."""
+        self._run("INSERT INTO routine_runs (business, routine_key, due_date, task_id, created_at)"
+                  " VALUES (?,?,?,?,?)", (self._business, routine_key, due_date, task_id, at))
+
+    def routine_task_ids(self) -> set[str]:
+        """The ids of the tasks that were made from a routine duty."""
+        return {r["task_id"] for r in self._rows("SELECT task_id FROM routine_runs WHERE business=?",
+                                                 (self._business,))}
+
+    # --- the knowledge box ----------------------------------------------
+    def box_notes(self) -> list[tuple[str, str]]:
+        """What the owner typed into the knowledge box of the page, as
+        (topic, text), in the order of the page."""
+        return [(r["topic"] or "", r["text"] or "") for r in self._rows(
+            "SELECT topic, text FROM box_notes WHERE business=? ORDER BY position", (self._business,))]
+
+    def replace_box_notes(self, notes: list[tuple[str, str]], now: datetime | str) -> bool:
+        """This business's box becomes exactly `notes`. Nothing is written
+        when it already is. True when something changed."""
+        wanted = [(clean(str(topic)), clean(str(text))) for topic, text in notes]
+        if wanted == self.box_notes():
+            return False
+        at = _utc(now) if isinstance(now, datetime) else now
+        with self.transaction():
+            self._run("DELETE FROM box_notes WHERE business=?", (self._business,))
+            for position, (topic, text) in enumerate(wanted):
+                self._run("INSERT INTO box_notes (business, position, topic, text, updated_at) VALUES (?,?,?,?,?)",
+                          (self._business, position, topic, text, at))
+        return True
 
     # --- outbox, attention, model calls --------------------------------
     def add_outbox(self, *, group_id: str, kind: str, text: str, in_reply_to: str | None, at: str) -> None:
