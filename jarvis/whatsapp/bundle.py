@@ -49,6 +49,23 @@ def seal(folder: Path, key: str | None = None) -> tuple[bytes, str]:
     return Fernet(key.encode()).encrypt(buffer.getvalue()), key
 
 
+def seal_file(path: Path, key: str | None = None) -> tuple[bytes, str]:
+    """Encrypt ONE file (for example a private test file). Returns (sealed bytes, key)."""
+    from cryptography.fernet import Fernet
+
+    key = key or Fernet.generate_key().decode()
+    return Fernet(key.encode()).encrypt(lzma.compress(Path(path).read_bytes())), key
+
+
+def open_file(sealed: Path, key: str) -> bytes:
+    """The content of a file sealed with seal_file."""
+    from cryptography.fernet import Fernet, InvalidToken
+    try:
+        return lzma.decompress(Fernet(key.strip().encode()).decrypt(Path(sealed).read_bytes().strip()))
+    except (InvalidToken, ValueError, binascii.Error, lzma.LZMAError, OSError):
+        raise ConfigError(f"{Path(sealed).name} could not be opened: wrong key, or the file is damaged") from None
+
+
 def _archive(root: Path, env: Mapping[str, str]) -> bytes | None:
     """The tar archive to use, or None when no bundle was handed over."""
     key, sealed = env.get("JARVIS_BUNDLE_KEY", "").strip(), root / SEALED_FILE

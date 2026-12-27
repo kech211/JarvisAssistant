@@ -96,6 +96,15 @@ bundle that cannot be opened or unpacked changes nothing and shows as
 At start and once a day the log also prints the model costs per role
 (numbers only), the same table as `python -m jarvis.costs`.
 
+## A one-off model comparison on the server
+
+`jarvis/whatsapp/compare.py` runs the understanding test once per model and
+prints scores, cost and case ids to the log (never chat text). It is
+switched on by settings, runs beside Jarvis, and one label runs once: a
+restart neither runs nor spends again. The settings and the rule for real
+cases are at the top of that file. Its spending is outside Jarvis's own
+cap; `JARVIS_COMPARE_MAX_USD` is its limit, for each model.
+
 ## The spending cap
 
 `jarvis/whatsapp/budget.py` adds up the cost of every model call from its
