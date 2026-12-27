@@ -9,6 +9,10 @@ text: the full report stays in the data folder on the server.
                              label runs again.
   JARVIS_COMPARE_MODELS      what to compare, as `--model` values, comma
                              separated: anthropic,gemini:gemini-3.5-flash
+                             Or, alone, window:8x3:W03+W08 = the test of
+                             showing the Assistant only the newest 8 earlier
+                             messages, 3 rounds, on those cases
+                             (jarvis/evals/window_test.py; cap at most 1)
   JARVIS_COMPARE_MAX_USD     cap for EACH model's run, in dollars (default 1)
   JARVIS_COMPARE_PAUSE       seconds to wait between two cases (default 0);
                              5 helps a key that allows few requests a minute
@@ -80,6 +84,10 @@ CHILD_ENV = ("PATH", "HOME", "LANG", "PYTHONUNBUFFERED", "ANTHROPIC_API_KEY", "G
              "JARVIS_GEMINI_PAID_KEY", "SSL_CERT_FILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
              "REQUESTS_CA_BUNDLE")
 MAX_CAP_USD = 20.0
+# window:<keep>x<rounds>:<case id>+<case id>+...
+WINDOW = re.compile(r"window:([0-9]{1,3})x([1-5]):([A-Za-z0-9_-]{1,30}(?:\+[A-Za-z0-9_-]{1,30})*)")
+WINDOW_FOLDER = "window"
+WINDOW_MAX_USD = 1.0
 
 
 def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Callable[[str], Any] = print,
@@ -103,9 +111,15 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
         if mark.exists():
             out(f"MODEL COMPARISON '{label}' already ran (started {_safe(_read(mark).get('at', 'earlier'))}): not run"
                 " again, nothing spent. Set a new JARVIS_COMPARE_RUN to run another one. Its result:")
-            shown = [_show(folder / _safe(model), model, out) for model in models]
+            shown = [_show_window(folder / WINDOW_FOLDER, out) if _is_window(model)
+                     else _show(folder / _safe(model), model, out) for model in models]
             if not any(shown):
                 out("  no result is on record (the run was cut off or did not get that far).")
+            return
+        window = WINDOW.fullmatch(models[0]) if len(models) == 1 else None
+        if window is None and any(_is_window(m) for m in models):
+            out("MODEL COMPARISON not started: a window test in JARVIS_COMPARE_MODELS stands alone and is written as"
+                " window:<messages kept>x<rounds, 1 to 5>:<case id>+<case id>, for example window:8x3:W03+W08.")
             return
         if len({_safe(m) for m in models}) != len(models):
             out("MODEL COMPARISON not started: JARVIS_COMPARE_MODELS names the same model twice.")
@@ -117,6 +131,10 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
         if not (math.isfinite(cap) and 0 < cap <= MAX_CAP_USD):
             out(f"MODEL COMPARISON not started: JARVIS_COMPARE_MAX_USD must be a number above 0 and at most"
                 f" {MAX_CAP_USD:g}.")
+            return
+        if window and cap > WINDOW_MAX_USD:
+            out(f"MODEL COMPARISON not started: for a window test JARVIS_COMPARE_MAX_USD must be at most"
+                f" {WINDOW_MAX_USD:g}.")
             return
         try:
             wait = float(env.get("JARVIS_COMPARE_PAUSE") or 0)
@@ -161,13 +179,18 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
             cases_file = cases
         else:
             cases_file, businesses = code / EXAMPLE_CASES, code / "businesses"
+        if window and not set(window[3].split("+")) <= _case_ids(cases_file):
+            out("MODEL COMPARISON not started: the window test names a case id that is not in the cases file.")
+            return
         # The mark comes BEFORE the first paid call: whatever happens next, a restart never pays twice.
         folder.mkdir(parents=True, exist_ok=True)
         mark.write_text(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "models": models}))
         out(f"MODEL COMPARISON '{label}' starts: {', '.join(models)}; "
             + ("REAL cases and the real business folders" if real else "the invented example cases")
             + f"; cap ${cap:.2f} for each model. Jarvis keeps running meanwhile.")
-        for model in models:
+        if window:
+            _one_window(code, folder / WINDOW_FOLDER, window, cases_file, businesses, cap, out, runner)
+        for model in models if not window else ():
             _one(code, folder / _safe(model), model, cases_file, businesses, cap, out, runner, pause, wait)
         out(f"MODEL COMPARISON '{label}' is finished.")
     except Exception as err:  # the comparison must never stop Jarvis
@@ -179,14 +202,45 @@ def run(root: Path | str, data_dir: Path | str, env: Mapping[str, str], out: Cal
             shutil.rmtree(workdir, ignore_errors=True)
 
 
+def _is_window(model: str) -> bool:
+    return model.lower().startswith("window")
+
+
+def _case_ids(cases_file: Path) -> set[str]:
+    return {str(case.get("id")) for case in _read(cases_file).get("cases") or [] if isinstance(case, dict)}
+
+
+def _child(code: Path) -> dict[str, Any]:
+    """How a child program is started: it gets the model keys and nothing else
+    of Jarvis's settings, and gives way to Jarvis on the CPU."""
+    return {"env": {k: v for k, v in os.environ.items() if k in CHILD_ENV}, "cwd": str(code),
+            "capture_output": True, "text": True, "preexec_fn": _give_way}
+
+
+def _one_window(code: Path, folder: Path, window: re.Match[str], cases: Path, businesses: Path, cap: float,
+                out: Callable[[str], Any], runner: Callable[..., Any]) -> None:
+    shutil.rmtree(folder, ignore_errors=True)
+    child = _child(code)
+    child["env"] = {k: v for k, v in child["env"].items() if "GEMINI" not in k}  # this test only uses Claude
+    keep, rounds, ids = window.groups()
+    try:
+        done = runner([sys.executable, "-m", "jarvis.evals.window_test", "--cases", str(cases), "--businesses",
+                       str(businesses), "--keep", keep, "--rounds", rounds, "--only", ids.replace("+", ","),
+                       "--max-cost", f"{cap:g}", "--out", str(folder)], timeout=6 * HOURS, **child)
+        ended = f"exit {_safe(done.returncode)}"
+    except subprocess.TimeoutExpired:
+        ended = "too slow"
+        out(f"  [{WINDOW_FOLDER}] was stopped after {6 * HOURS // 3600} hours without finishing.")
+    if not _show_window(folder, out):
+        out(f"  [{WINDOW_FOLDER}] did not run ({ended}); its error output is kept out of the log.")
+
+
 def _one(code: Path, folder: Path, model: str, cases: Path, businesses: Path, cap: float,
          out: Callable[[str], Any], runner: Callable[..., Any], pause: Callable[[float], Any] = time.sleep,
          wait: float = 0) -> None:
     shutil.rmtree(folder, ignore_errors=True)
     python = [sys.executable, "-m"]
-    # The child gets the model keys and nothing else of Jarvis's settings, and gives way to Jarvis on the CPU.
-    child = {"env": {k: v for k, v in os.environ.items() if k in CHILD_ENV}, "cwd": str(code),
-             "capture_output": True, "text": True, "preexec_fn": _give_way}
+    child = _child(code)
     if model.startswith("gemini:"):
         # One tiny request first: a wrong key or model shows as one clear line instead of a row of
         # broken cases. A first request can be slow, so it is tried again before giving up.
@@ -382,6 +436,63 @@ def _give_way() -> None:
 
 def _ids(values: Any) -> str:
     return " ".join(_safe(v) for v in values) if isinstance(values, list) and values else "none"
+
+
+def _dict(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _show_window(folder: Path, out: Callable[[str], Any]) -> bool:
+    result = _read(folder / "results.json")
+    if not _dict(result.get("summary")):
+        return False
+    for line in window_lines(result):
+        out(f"  [{WINDOW_FOLDER}] {line}")
+    return True
+
+
+def window_lines(result: dict) -> list[str]:
+    """The result of a window test in a few lines: numbers, case ids and
+    fixed words only, whatever is in the file."""
+    s, plan = _dict(result.get("summary")), _dict(result.get("plan"))
+    keep = f"newest {_num(plan.get('keep')):g}"
+    lines = [f"RESULT: {_num(s.get('finished_runs')):g} of {_num(s.get('planned_runs')):g} runs done"
+             f" ({_num(plan.get('rounds')):g} rounds; today's prompt against the {keep} earlier messages)"]
+    stopped = {"cap": "STOPPED AT THE COST CAP", "uncountable": "STOPPED: the cost of a reply could not be counted",
+               "errors": "STOPPED: three calls in a row failed"}.get(str(s.get("stopped")))
+    lines += [stopped] if stopped else []
+
+    def counts(arm: Any) -> str:
+        arm = _dict(arm)
+        return (f"{_num(arm.get('correct')):g} of {_num(arm.get('runs')):g} correct, missed {_num(arm.get('missed')):g},"
+                f" extra {_num(arm.get('extra')):g}")
+
+    for group, title in (("arms", ""), ("undecided", "undecided cases, ")):
+        for name, words in (("base", "today"), ("keep", keep)):
+            arm = _dict(_dict(s.get(group)).get(name))
+            if group == "undecided" and not _num(arm.get("runs")):
+                continue
+            lines.append(f"{title}{words}: {counts(arm)}, broken {_num(arm.get('errors')):g}, without a model call"
+                         f" {_num(arm.get('no_call')):g}; per call {_num(arm.get('avg_uncached_input')):.1f} uncached tokens"
+                         f" in, {_num(arm.get('avg_output')):.1f} out; ${_num(arm.get('usd')):.4f}")
+    for case in s.get("cases") if isinstance(s.get("cases"), list) else []:
+        case = _dict(case)
+        lines.append(f"{_safe(case.get('case'))}{'' if case.get('decided') else ' (undecided)'}:"
+                     f" today {counts(case.get('base'))} | {keep}: {counts(case.get('keep'))}")
+    errors: dict[str, int] = {}
+    for run_ in result.get("runs") if isinstance(result.get("runs"), list) else []:
+        if _dict(run_).get("error"):
+            errors[_safe(run_["error"])] = errors.get(_safe(run_["error"]), 0) + 1
+    if errors:
+        lines.append("Broken runs by kind: " + ", ".join(f"{kind} {n}" for kind, n in sorted(errors.items())))
+    verdict = lambda name: next((v for v in ("PASS", "FAIL") if _dict(s.get("criteria")).get(name) == v), "NOT KNOWN")
+    lines += [f"1. No action that today's prompt catches is missed: {verdict('nothing_lost')}"
+              f" (cases: {_ids(s.get('lost_cases'))})",
+              f"2. No more extra actions than today: {verdict('no_more_extras')}",
+              f"3. At least 15% fewer uncached input tokens: {verdict('input_down')}",
+              f"4. Every planned run finished: {'PASS' if s.get('complete') is True else 'FAIL'}",
+              f"Cost of this run: ${_num(s.get('total_usd')):.4f} (estimate from the prices in settings.json)"]
+    return lines
 
 
 def _show(folder: Path, model: str, out: Callable[[str], Any], fresh: bool = False, key: str = "") -> bool:

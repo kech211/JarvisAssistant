@@ -483,3 +483,84 @@ def test_a_note_in_its_first_form_still_blocks_and_can_be_cleared(tmp_path, monk
     monkeypatch.setenv("JARVIS_GEMINI_BILLING_ON", "yes")
     out = clean_run(tmp_path, "clean", JARVIS_COMPARE_MODELS="gemini:gemini-3.8-flash")
     assert "taken off" in out and not compare.known_free_tier(where, "free-key")
+
+
+# --- the trial of showing a specialist fewer earlier messages (window:...) --------
+WINDOW = "window:8x3:E03+E04"
+
+
+def window_result(**summary):
+    arm = {"runs": 6, "correct": 5, "missed": 1, "extra": 0, "no_call": 0, "errors": 0, "avg_uncached_input": 1500.5,
+           "avg_output": 80, "usd": 0.2}
+    return {"plan": {"keep": 8, "rounds": 3}, "runs": [{"note": "RAHASIA"}], "summary": {
+        "arms": {"base": arm, "keep": {**arm, "avg_uncached_input": 1000}}, "undecided": {}, "complete": True,
+        "cases": [{"case": "E03 RAHASIA\nx", "decided": True, "base": {"runs": 3, "correct": 3, "missed": 0, "extra": 0},
+                   "keep": {"runs": 3, "correct": 2, "missed": 1, "extra": 0}}],
+        "criteria": {"nothing_lost": "FAIL", "no_more_extras": "PASS", "input_down": "RAHASIA kata"},
+        "lost_cases": ["E03"], "planned_runs": 12, "finished_runs": 12, "stopped": None, "total_usd": 0.41, **summary}}
+
+
+def window_child(seen, result=None, code=0):
+    def fake(command, **kw):
+        seen.append((command, kw))
+        if result is not None:
+            folder = Path(command[command.index("--out") + 1])
+            folder.mkdir(parents=True)
+            (folder / "results.json").write_text(json.dumps(result))
+        return type("Done", (), {"returncode": code, "stdout": "RAHASIA keluar", "stderr": "RAHASIA salah"})()
+    return fake
+
+
+def test_a_window_value_runs_the_window_test_once_and_shows_its_numbers(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "claude-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
+    seen, settings = [], env(JARVIS_COMPARE_MODELS=WINDOW, JARVIS_COMPARE_MAX_USD="0.9")
+    out = run(tmp_path, settings, runner=window_child(seen, window_result()))
+    (command, kw), = seen
+    value = lambda name: command[command.index(name) + 1]
+    assert "jarvis.evals.window_test" in command and "jarvis.evals" not in command
+    assert [value(n) for n in ("--keep", "--rounds", "--only", "--max-cost")] == ["8", "3", "E03,E04", "0.9"]
+    assert value("--cases").endswith("example-cases.json") and Path(value("--out")).name == "window"
+    assert kw["env"].get("ANTHROPIC_API_KEY") == "claude-key" and not [k for k in kw["env"] if "GEMINI" in k]
+    assert kw["timeout"] and kw["preexec_fn"] is compare._give_way and kw["cwd"].endswith("app")
+    assert "$0.41" in out and "FAIL" in out and "1500" in out and "E03" in out and "is finished" in out
+    assert "RAHASIA k" not in out and "RAHASIA s" not in out and "\nx" not in out
+    again = run(tmp_path, settings, runner=window_child(seen))
+    assert len(seen) == 1 and "already ran" in again and "$0.41" in again
+
+
+@pytest.mark.parametrize("value", [
+    "window:", "window:8", "window:8x3", "window:8x3:", "window:x3:E03", "window:-1x3:E03", "window:8x0:E03",
+    "window:8x6:E03", "window:8x3:E03+", "window:8x3:E03 E04", "window:8x3:../x", "window:8x3:E03+E99", "Window:8x3:E03",
+    "window:8x3:E03,anthropic", "window:8x3:E03,window:4x3:E03", "window=8x3:E03"])
+def test_a_window_value_that_is_not_right_starts_nothing_and_does_not_use_up_the_label(tmp_path, value):
+    seen = []
+    out = run(tmp_path, env(JARVIS_COMPARE_MODELS=value), runner=window_child(seen))
+    assert seen == [] and out.count("not started") == 1 and len(out.splitlines()) == 1
+    assert "already ran" not in run(tmp_path, env(JARVIS_COMPARE_MODELS=WINDOW), runner=window_child(seen)) and seen
+
+
+def test_a_window_run_may_not_have_more_than_one_dollar(tmp_path):
+    seen = []
+    out = run(tmp_path, env(JARVIS_COMPARE_MODELS=WINDOW, JARVIS_COMPARE_MAX_USD="1.5"), runner=window_child(seen))
+    assert seen == [] and "JARVIS_COMPARE_MAX_USD" in out and "starts" not in out
+
+
+def test_a_window_run_that_gave_no_result_or_was_cut_off_says_so_without_its_output(tmp_path):
+    import subprocess
+    out = run(tmp_path, env(JARVIS_COMPARE_MODELS=WINDOW), runner=window_child([], code=2))
+    assert "did not run (exit 2)" in out and "RAHASIA" not in out
+
+    def hangs(command, **kw):
+        window_child([], window_result(complete=False, stopped="cap", finished_runs=5))(command, **kw)
+        raise subprocess.TimeoutExpired(command, 1)
+
+    out = run(tmp_path, env(JARVIS_COMPARE_RUN="b", JARVIS_COMPARE_MODELS=WINDOW), runner=hangs)
+    assert "was stopped after" in out and "5 of 12" in out and "COST CAP" in out
+
+
+def test_the_real_child_program_starts_and_writes_its_result(tmp_path, monkeypatch):
+    # a limit below the worst case of one call: the real program runs, and pays for nothing
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    out = run(tmp_path, env(JARVIS_COMPARE_MODELS=WINDOW, JARVIS_COMPARE_MAX_USD="0.01"))
+    assert "COST CAP" in out and "0 of 12" in out and "$0.00" in out and "NOT KNOWN" in out

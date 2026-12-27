@@ -105,6 +105,13 @@ restart neither runs nor spends again. The settings and the rule for real
 cases are at the top of that file. Its spending is outside Jarvis's own
 cap; `JARVIS_COMPARE_MAX_USD` is its limit, for each model.
 
+`JARVIS_COMPARE_MODELS=window:8x3:W03+W08` runs another paid test instead:
+the Assistant sees the listed cases with today's prompt and with only the
+newest 8 already-read messages, 3 rounds (`jarvis/evals/window_test.py`). It
+stands alone in that setting, uses Claude only, and its limit is at most $1.
+A call starts only when its worst case still fits under the limit, so a run
+can stop some cents before it. `JARVIS_COMPARE_PAUSE` is not used.
+
 ## The spending cap
 
 `jarvis/whatsapp/budget.py` adds up the cost of every model call from its
