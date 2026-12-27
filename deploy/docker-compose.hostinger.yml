@@ -1,7 +1,15 @@
 # For a server where compose projects are created through a panel or an API
 # and images cannot be built: a plain Python image fetches one pinned commit
 # of this repository at start. Use a project name of its own (jarvis-lab).
-# It publishes no port and touches no other project.
+# It publishes no port and changes no other project.
+#
+# WAHA is reached inside Docker, on the network of WAHA's own project, so
+# no reverse proxy, certificate or published port sits in between:
+# WAHA_URL=http://waha:3000 (WAHA's service name and container port). That
+# network must exist before this project starts; if WAHA's project has
+# another name, set WAHA_NETWORK to "<its project name>_default". Jarvis
+# only joins it; WAHA's project is not changed. Jarvis keeps its own
+# network as well, for the way out to Claude and GitHub.
 #
 # Two programs share the data: "jarvis" (WhatsApp) and "page" (the owner's
 # Google Sheet). The page waits quietly until its two settings are there.
@@ -9,6 +17,7 @@
 # Environment to set in the panel (never in this file):
 #   JARVIS_COMMIT             the commit to run (full hash)
 #   ANTHROPIC_API_KEY, WAHA_URL, WAHA_API_KEY, WAHA_SESSION
+#   WAHA_NETWORK              the Docker network WAHA is on (default waha-ylww_default)
 #   JARVIS_SETUP_BUSINESS, JARVIS_SETUP_GROUP_NAME, JARVIS_SETUP_NAMES   first start only
 #   JARVIS_BUSINESS_BUNDLE    base64 tar of the private business folders (small ones)
 #   JARVIS_BUNDLE_KEY         opens deploy/business-bundle.sealed, which then replaces the line above
@@ -58,6 +67,7 @@ services:
       JARVIS_BUNDLE_KEY: ${JARVIS_BUNDLE_KEY:-}
       JARVIS_DRY_RUN: ${JARVIS_DRY_RUN:-true}
       JARVIS_SPEND_LIMIT_USD: ${JARVIS_SPEND_LIMIT_USD:-5}
+    networks: [default, waha]
     volumes:
       - jarvis_local:/app/local   # ids, whatsapp.json, private business folders
       - jarvis_data:/app/data     # the SQLite file: tasks, messages, what was sent
@@ -74,6 +84,10 @@ services:
     volumes:
       - jarvis_local:/app/local:ro
       - jarvis_data:/app/data
+networks:
+  waha:
+    external: true
+    name: ${WAHA_NETWORK:-waha-ylww_default}
 volumes:
   jarvis_local:
   jarvis_data:

@@ -34,6 +34,7 @@ class PretendWaha:
         self.session = {"name": "Jarvis", "status": "WORKING", "me": {"id": "6200000001@c.us"}}
         self.events = queue.Queue()  # dicts (sent as JSON), bytes (sent raw) or None (close)
         self.ws_queries = []
+        self.ws_heads = []  # the Host line of each socket request
         self.pings = 0
         self.ws_close_at_once = False  # True: accept every socket, then close it at once
         outer = self
@@ -79,6 +80,7 @@ class PretendWaha:
 
             def _ws(self):
                 outer.ws_queries.append(self.path)
+                outer.ws_heads.append(f"Host: {self.headers.get('Host')}")
                 keyed = "x-api-key=" + KEY in self.path
                 if not keyed and self.headers.get("X-Api-Key") != KEY:
                     return self._send(401, {"error": "no key"})
