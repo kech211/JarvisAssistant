@@ -7,6 +7,7 @@ dependencies = ["anthropic"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
+page = ["google-auth", "requests"]  # only for the real Google Sheet (see PAGE.md)
 
 [tool.setuptools.packages.find]
 include = ["jarvis*"]
