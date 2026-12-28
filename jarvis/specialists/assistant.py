@@ -19,7 +19,7 @@ class Assistant:
         system = prompt_parts.system_prompt(turn.root, self.name, turn.business, turn.knowledge, turn.settings)
         base.note_knowledge_problems(turn, self.name)  # before the model call, so a failing call keeps the note
         user = prompt_parts.user_prompt(turn.business, turn.store, turn.trigger, turn.mentioned, turn.settings)
-        answer = turn.model.complete(role=self.name, system=system, user=user, schema=base.SPECIALIST_SCHEMA)
+        answer = turn.model.complete(role=self.name, system=system, user=user, schema=base.schema_for(turn.business))
         return base.check_output(answer.data)
 
 

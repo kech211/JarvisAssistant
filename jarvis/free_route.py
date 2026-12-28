@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime
+import calendar
+from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
 from jarvis.context import Business, Member
-from jarvis.prompt_parts import DAYS
+from jarvis.money import rupiah
+from jarvis.prompt_parts import DAYS, MONTHS
 from jarvis.store import BusinessStore
 from jarvis.types import IncomingMessage, Task
 
@@ -142,10 +144,91 @@ def _answer_person(business: Business, store: BusinessStore, sender: Member, now
                       *_lines(business, tasks, now.astimezone(business.tz).date(), with_owner=False)])
 
 
+# --- expenses (only for a business with the "expenses" feature) --------------
+# The periods a question may name. Anything else ("tahun ini", "minggu lalu",
+# one category, one person) is not matched and goes to the model.
+PERIODS = ("hari ini", "kemarin", "minggu ini", "bulan ini", "bulan lalu", "bulan kemarin")
+_PERIOD = "(" + "|".join(PERIODS) + ")"
+_HOW_MUCH = "(berapa|brp)"
+_EXPENSE_TOTAL = re.compile(
+    rf"total pengeluaran {_PERIOD}( {_HOW_MUCH})?|{_HOW_MUCH} (total )?pengeluaran {_PERIOD}"
+    rf"|pengeluaran {_PERIOD} (total )?{_HOW_MUCH}|{_PERIOD} pengeluaran {_HOW_MUCH}"
+    rf"|rekap pengeluaran( {_PERIOD})?")
+_EXPENSE_LIST = re.compile(rf"(list|daftar|rincian) pengeluaran {_PERIOD}|pengeluaran {_PERIOD} apa( aja)?")
+MAX_EXPENSE_LINES = 15  # lines of one answer; the rest is summed up as "+N lagi"
+
+
+def _match_period(pattern: re.Pattern, text: str, business: Business) -> str | None:
+    """The period the question names, or None. "rekap pengeluaran" with no
+    period means this month. Never matches for a business without the feature."""
+    if "expenses" not in business.features:
+        return None
+    found = pattern.fullmatch(text)
+    if not found:
+        return None
+    named = next((value for value in found.groups() if value in PERIODS), "bulan ini")
+    return "bulan lalu" if named == "bulan kemarin" else named
+
+
+def _match_expense_total(text: str, business: Business) -> str | None:
+    return _match_period(_EXPENSE_TOTAL, text, business)
+
+
+def _match_expense_list(text: str, business: Business) -> str | None:
+    return _match_period(_EXPENSE_LIST, text, business)
+
+
+def period_days(period: str, today: date) -> tuple[date, date]:
+    """First and last day of a named period, both included. A week starts on Monday."""
+    if period == "hari ini":
+        return today, today
+    if period == "kemarin":
+        return today - timedelta(days=1), today - timedelta(days=1)
+    if period == "minggu ini":
+        monday = today - timedelta(days=today.weekday())
+        return monday, monday + timedelta(days=6)
+    first = today.replace(day=1)
+    if period == "bulan lalu":
+        first = (first - timedelta(days=1)).replace(day=1)
+    return first, first.replace(day=calendar.monthrange(first.year, first.month)[1])
+
+
+def _answer_expenses(business: Business, store: BusinessStore, now: datetime, period: str, lines: bool) -> str:
+    today = now.astimezone(business.tz).date()
+    start, end = period_days(period, today)
+    found = store.expenses(status="ok", start=start.isoformat(), end=end.isoformat())
+    label = f"bulan lalu ({MONTHS[start.month - 1]})" if period == "bulan lalu" else period
+    if not found:
+        return f"belum ada pengeluaran yang tercatat {period}"
+    head = f"pengeluaran {label}: {rupiah(sum(e.amount for e in found))} ({len(found)} catatan)"
+    if not lines:  # a month is too long to list: a subtotal per category, largest first
+        sums: dict[str, int] = {}
+        for e in found:
+            sums[e.category or "lainnya"] = sums.get(e.category or "lainnya", 0) + e.amount
+        return "\n".join([head, *(f"- {name}: {rupiah(total)}"
+                                  for name, total in sorted(sums.items(), key=lambda kv: (-kv[1], kv[0])))])
+    one_day = start == end
+    shown = [("- " if one_day else f"- {date.fromisoformat(e.spent_on).day}/{date.fromisoformat(e.spent_on).month} ")
+             + f"{rupiah(e.amount)} {e.what}" + (f" ({_label(business, e.paid_by)})" if e.paid_by else "")
+             for e in found[:MAX_EXPENSE_LINES]]
+    left = [f"+{len(found) - len(shown)} lagi"] if len(found) > len(shown) else []
+    return "\n".join([head, *shown, *left])
+
+
+def _answer_expense_total(business: Business, store: BusinessStore, sender: Member, now: datetime, match: Any) -> str:
+    return _answer_expenses(business, store, now, match, lines=not match.startswith("bulan"))
+
+
+def _answer_expense_list(business: Business, store: BusinessStore, sender: Member, now: datetime, match: Any) -> str:
+    return _answer_expenses(business, store, now, match, lines=True)
+
+
 RULES: list[Rule] = [
     Rule("all_open_tasks", _match_all, _answer_all),
     Rule("my_open_tasks", _match_mine, _answer_person),
     Rule("person_open_tasks", _match_person, _answer_person),
+    Rule("expenses_total", _match_expense_total, _answer_expense_total),
+    Rule("expenses_list", _match_expense_list, _answer_expense_list),
 ]
 
 
@@ -156,8 +239,12 @@ def fit(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
     lines = text.split("\n")
+    # An answer that was already capped ends with its own "+N lagi": those N are counted on.
+    already = re.fullmatch(r"\+(\d+) lagi", lines[-1])
+    more = int(already.group(1)) if already else 0
+    lines = lines[:-1] if already else lines
     for keep in range(len(lines) - 1, 0, -1):
-        short = "\n".join([*lines[:keep], f"+{len(lines) - keep} lagi"])
+        short = "\n".join([*lines[:keep], f"+{len(lines) - keep + more} lagi"])
         if len(short) <= max_chars:
             return short
     return text[:max_chars]
@@ -176,7 +263,7 @@ def try_answer(business: Business, store: BusinessStore, msg: IncomingMessage, s
     if re.search(r"@[^\W_]", plain):
         return None  # someone else is mentioned: who it is about is the model's to read
     text = normalise(msg.text or "", business)
-    if msg.reply_to and "tugas" not in text.split():
+    if msg.reply_to and not {"tugas", "pengeluaran"} & set(text.split()):
         return None  # a bare question under a quoted bubble: the quote has to be read
     for rule in RULES:
         match = rule.matcher(text, business)

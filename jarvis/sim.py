@@ -33,6 +33,7 @@ from typing import Any
 from jarvis import locations
 from jarvis.context import RegistryError
 from jarvis.models import ReplayClient, ScriptedClient
+from jarvis.money import rupiah
 from jarvis.pipeline import Jarvis
 from jarvis.settings import load_settings
 from jarvis.types import IncomingMessage, Result
@@ -141,6 +142,11 @@ def play(j: Jarvis, msg: IncomingMessage) -> Result:
     print(f"   -> {how} · model calls: {result.model_calls} · tokens in/out: "
           f"{result.input_tokens}/{result.output_tokens}")
     for a in result.actions:
+        if a.expense is not None:  # an expense action has no task
+            e = a.expense
+            print(f"      + {a.type} {e.id} \"{e.what}\" {rupiah(e.amount)} on {e.spent_on}"
+                  f" paid_by={e.paid_by} status={e.status}")
+            continue
         t = a.task
         items = ", ".join(f"{i['name']} {i.get('qty') or ''} {i.get('unit') or ''}".strip() for i in t.items)
         print(f"      + {a.type} {t.id} \"{t.name}\" owner={t.owner} due={t.deadline}"

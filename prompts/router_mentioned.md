@@ -26,6 +26,6 @@ A few examples (invented people from another company, a small print shop):
 - "@{{jarvis_name}} pabrik kertas di Gresik itu karyawannya brp ya?" → the internet-search specialist (outside world, found or not)
 - "@{{jarvis_name}} tulis ya, agus ambil kertas lusa" → the task-list specialist
 - "@{{jarvis_name}} tugasku tinggal apa?" → the task-list specialist
-- "@{{jarvis_name}} cariin di internet harga deterjen buat laundry" (another business of the owner) → the task-list specialist
+- "@{{jarvis_name}} cariin di internet harga deterjen buat laundry" (another business of the owner) → the task-list specialist{{expense_router_mentioned}}
 
 Return JSON: `route` is a specialist name from the list above, and `reason` is a few words.

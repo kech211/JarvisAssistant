@@ -12,7 +12,7 @@ from typing import Any
 
 from jarvis.gemini_client import error_kind
 
-OUTCOME_ORDER = ["new_task", "update", "done", "ask", "answer", "quiet"]
+OUTCOME_ORDER = ["new_task", "update", "done", "expense", "ask", "answer", "quiet"]
 # States of a case that was run and graded. "unjudged": the fixed checks
 # passed but nobody judged what the reply means, so it is not a pass yet.
 GRADED = ("passed", "failed", "unjudged")
