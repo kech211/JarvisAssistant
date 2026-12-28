@@ -17,6 +17,11 @@ class RegistryError(Exception):
     """The businesses/ folder is set up wrongly. Loading stops."""
 
 
+# Extras a business switches on with "features" in business.json. A business
+# that names none is sent exactly the prompts it was sent before they existed.
+KNOWN_FEATURES = ("expenses",)
+
+
 @dataclass(frozen=True)
 class Member:
     name: str
@@ -42,6 +47,7 @@ class Business:
     specialists: tuple[str, ...]
     folder: Path
     private_terms: tuple[str, ...] = ()  # words that must never leave in a web search (see privacy.py)
+    features: tuple[str, ...] = ()  # opt-in extras, each one of KNOWN_FEATURES ("expenses")
 
     @property
     def tz(self) -> ZoneInfo:
@@ -201,6 +207,13 @@ def _read_overlay(root: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
+def _features(wanted: object, key: str) -> tuple[str, ...]:
+    """A misspelt feature would silently stay off, so an unknown name stops loading."""
+    if not isinstance(wanted, list) or any(name not in KNOWN_FEATURES for name in wanted):
+        raise RegistryError(f"business {key}: \"features\" must be a list of {list(KNOWN_FEATURES)}, not {wanted!r}")
+    return tuple(dict.fromkeys(wanted))
+
+
 def _build(data: dict, folder: Path, extra: dict) -> Business:
     try:
         key = data["key"]
@@ -228,6 +241,7 @@ def _build(data: dict, folder: Path, extra: dict) -> Business:
             jarvis_names=tuple(jarvis.get("names", ["Jarvis"])),
             members=tuple(members), specialists=tuple(data.get("specialists", ["assistant"])),
             folder=folder, private_terms=tuple(data.get("private_terms", [])),
+            features=_features(data.get("features", []), key),
         )
     except KeyError as missing:
         raise RegistryError(f"{folder / 'business.json'} is missing {missing}") from None

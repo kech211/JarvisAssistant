@@ -138,3 +138,23 @@ def example_msg(text="halo", sender="sim:santi", mid="m1", minute=0, **more):
 def ask(text, **more):
     """A message that mentions Jarvis in the example business's group."""
     return example_msg(text, mentions_jarvis=True, **more)
+
+
+# A third pretend business, the only one with the "expenses" feature on. It
+# has its own folder so that the two businesses above stay exactly as they were.
+TEKNIK = REPO / "tests" / "fixtures" / "expense_businesses"  # demo-teknik, invented
+TEKNIK_GROUP = "sim:demo-teknik"
+
+
+def make_teknik(root, replies, **kw):
+    """A Jarvis for demo-teknik (Assistant only, expenses on, time zone +08:00)."""
+    return make(root, replies, businesses_dir=TEKNIK, **kw)
+
+
+def teknik_msg(text="halo", sender="sim:rini", mid="m1", minute=0, **more):
+    return msg(text, sender=sender, group=TEKNIK_GROUP, mid=mid, minute=minute, **more)
+
+
+def new_expense(amount=250000, what="kabel", **more):
+    """A new_expense action as the model writes it: unused text fields are "" and are dropped."""
+    return {"type": "new_expense", "amount": amount, "what": what, **more}

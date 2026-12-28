@@ -25,6 +25,7 @@ DEFAULT_CAPS = {
     "max_message_chars": 1500,  # one chat message; longer ones are shown cut
     "max_items_shown_per_task": 30,
     "max_notes_shown_per_task": 3,  # the latest ones
+    "max_expenses_shown": 12,  # the latest recorded expenses the model is shown (only with the "expenses" feature)
     "max_user_prompt_chars": 24000,  # over this, the oldest chat lines are left out
     "max_knowledge_chars": 60000,  # knowledge documents in a prompt; over this, later documents are left out whole
     "max_box_row_chars": 600,  # one row of the knowledge box on the page; a longer row is not used

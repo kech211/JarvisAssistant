@@ -9,15 +9,24 @@ The model proposes a reply; this file applies the table in DESIGN.md:
   not mentioned, anything else        -> silence
   an action was rejected              -> the model's text is not trusted, except
                                          an answer of the SOP expert / Researcher
+
+Expenses (only a business with that feature ever has such actions) follow
+the same table. Recording, correcting or voiding one is like saving a task:
+  not mentioned, only expense actions -> no text, a 🧾 reaction
+  not mentioned, tasks saved as well  -> no text, the 📝 reaction (one message, one reaction)
+  mentioned                           -> a short text, as for tasks
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from jarvis.money import rupiah
 from jarvis.types import AppliedAction, Reply
 
 SAVED_REACTION = "📝"
+EXPENSE_REACTION = "🧾"  # put on a message when all Jarvis did with it was keep the expense book
+EXPENSE_ACTIONS = {"new_expense", "update_expense", "void_expense"}
 CLOSING = {"done_task", "cancel_task", "reopen_task"}
 
 # Short lines used when the model gave no usable text. Kept plain on purpose.
@@ -27,6 +36,9 @@ PHRASE = {
     "done_task": "aku tandai selesai: {names}",
     "cancel_task": "aku batalkan: {names}",
     "reopen_task": "aku buka lagi: {names}",
+    "new_expense": "aku catat pengeluaran: {names}",
+    "update_expense": "aku ubah pengeluaran: {names}",
+    "void_expense": "aku batalkan pengeluaran: {names}",
 }
 NOTHING_UNDERSTOOD = "Maaf, aku belum nangkep maksudnya 🙏 Bisa diulang?"
 SOMETHING_FAILED = "Maaf, ada yang belum berhasil aku simpan 🙏 Coba diulang ya."
@@ -47,7 +59,9 @@ def apply(*, mentioned: bool, applied: list[AppliedAction], rejected: list[dict]
     if kind == "none":
         text = ""
     closed_something = any(a.type in CLOSING for a in applied)
-    reaction = SAVED_REACTION if applied and not mentioned and not closed_something else None
+    reaction = None
+    if applied and not mentioned and not closed_something:
+        reaction = EXPENSE_REACTION if all(a.type in EXPENSE_ACTIONS for a in applied) else SAVED_REACTION
 
     if rejected:
         # The model wrote its line believing everything worked. Part of it did
@@ -83,11 +97,18 @@ def apply(*, mentioned: bool, applied: list[AppliedAction], rejected: list[dict]
 def _ack_line(applied: list[AppliedAction]) -> str:
     parts = []
     for kind, phrase in PHRASE.items():
-        names = [a.task.name for a in applied if a.type == kind]
+        names = [_name(a) for a in applied if a.type == kind]
         if names:
             parts.append(phrase.format(names=", ".join(names)))
     line = "; ".join(parts)
     return ("Oke, " + line) if line else ""
+
+
+def _name(action: AppliedAction) -> str:
+    """How an applied action is named in a fallback line: the task's name, or the expense as "Rp45.000 lakban"."""
+    if action.expense is not None:
+        return f"{rupiah(action.expense.amount)} {action.expense.what}"
+    return action.task.name if action.task is not None else ""
 
 
 def _cut(reply: Reply, max_chars: int) -> Reply:

@@ -188,6 +188,7 @@ jarvis/
   reply_policy.py   what Jarvis may say, decided in code
   pipeline.py       Jarvis.handle(msg) -> Result
   sim.py            command-line chat simulator
+  money.py          how an amount is written for people ("Rp1.250.000")
   routines.py       routine duties: a repeating duty becomes a task on its day (no model call)
   costs.py          command-line cost report, read from the `model_calls` table
   evals/            adapter, grader, runner, report
@@ -202,6 +203,7 @@ prompts/
   router_mentioned.md       the first look when someone is waiting (quiet does not exist)
   assistant.md, sop_expert.md, researcher_query.md, researcher_answer.md
   parts/task_actions.md     how to write task actions; shared by every specialist
+  parts/expense_*.md        only for a business with the expenses feature (see "Expenses")
   parts/shared_rules.md     rules for anyone who saves a task or speaks: handled notes, dates,
                             customer details stay in the chat, admitting to be an AI
 settings.json
@@ -257,7 +259,8 @@ stops loading with "business folder not found" and the path.
 }
 ```
 
-`private_terms` is optional: words that must never appear in a web search
+`features` is optional too: `"features": ["expenses"]` switches the expense
+book on (see "Expenses"). `private_terms` is optional: words that must never appear in a web search
 (a supplier, a project name). Loading fails loudly if two businesses claim
 the same group id. Real WhatsApp ids come from a git-ignored `local/ids.json`
 overlay keyed by business and member name (optional file). The live program
@@ -327,6 +330,8 @@ Another program (the WhatsApp connection) writes to the same file, so:
 - `routine_runs`: business, routine_key, due_date (YYYY-MM-DD), task_id,
   created_at. Primary key (business, routine_key, due_date): one task per
   duty per day. See "Routine duties".
+- `expenses`, `expense_history`: only written for a business with the
+  expenses feature. See "Expenses".
 - `box_notes`: business, position, topic, text, updated_at. What the owner
   typed into the knowledge box of the page (PAGE.md), replaced whole per
   business by the page sync. Only the SOP expert reads it, through the
@@ -1004,6 +1009,127 @@ team:
 The persona and people sections of the prompt come from the business folder,
 so a second business gets its own voice and names without code changes.
 
+## Expenses (an opt-in feature)
+
+A business can have Jarvis keep an expense book next to the task list:
+money that left (bought, paid, transferred), written down from the chat
+and later from receipt photos. It is off unless the business asks for it.
+
+**The switch.** `"features": ["expenses"]` in business.json
+(`Business.features`, a tuple; `KNOWN_FEATURES` in context.py). An unknown
+name stops loading. A business WITHOUT the feature is sent byte for byte
+what it was sent before the feature existed: system prompt, user prompt,
+router prompt and JSON schema. `tests/test_no_feature_identity.py` holds
+that against a snapshot written from the commit before the feature
+(`tests/fixtures/snapshots/`), for every kind of call of the example
+business. So the feature costs such a business nothing and changes
+nothing for it.
+
+**Data** (`Expense` in types.py; tables `expenses` and `expense_history`,
+per business like tasks):
+
+- `id` "E1", "E2", ... per business; `spent_on` "YYYY-MM-DD", the day in
+  the business's own time zone; `amount` whole Rupiah (integer);
+  `what` short text; `category` (free word or null; the prompt suggests
+  bahan, alat, transport, upah, makan, operasional, lainnya); `paid_by` (a
+  member name or null); `paid_to`; `method` (tunai, transfer, ...); `ref`
+  (a bank reference from a receipt); `note`; `status` `ok` | `void`;
+  `group_id`; `source_message_ids`; `created_at`; `updated_at`;
+  `recorded_by` (whose message made Jarvis write it).
+- Nothing is ever deleted. A cancelled expense is `void`, and every change
+  is a row in `expense_history` (expense_id, at, by, action, before, after,
+  source_message_id), like `task_history`.
+- `BusinessStore`: `create_expense(expense, by=, at=, source_message_id=)`,
+  `change_expense(before, after, action=, by=, at=, source_message_id=)`,
+  `get_expense(id)`, `expenses(status=None, start=None, end=None)` (oldest
+  day first, then by id; `start` and `end` are days and both count),
+  `expense_total(start=None, end=None)` (status `ok` only),
+  `expense_with_ref(ref)`, `expense_history(expense_id=None)`,
+  `next_expense_id()`.
+- The two tables are made with CREATE TABLE IF NOT EXISTS when a file is
+  opened, and no older table got a new column, so an older file gains
+  them on opening and an older version of the code still opens a newer file.
+
+**Actions.** Three more action types, only accepted for a business with
+the feature (for any other they are rejected with an `attention` row):
+`new_expense`, `update_expense` (with `expense_id`), `void_expense` (with
+`expense_id`). The Assistant's schema for such a business is
+`base.schema_for(business)`: the flat task action plus `expense_id`,
+`amount`, `what`, `spent_on`, `category`, `paid_by`, `paid_to`, `method`,
+`ref` and the three type names; `note` and `source_message_ids` are shared
+with tasks. The new fields are plain text or a plain integer, never "this
+or null": unused is `""` or `0`, which `check_output` drops. (A strict
+schema allows only so many two-kind fields, and the task fields use most.)
+Only the Assistant gets this schema; the SOP expert and the Researcher
+cannot write expenses.
+
+**What fixed code decides** (actions.py). The model reads the chat and
+proposes; it never does the bookkeeping.
+
+| Check | Outcome |
+|---|---|
+| `amount` is not an integer (or a float with no fraction), is text, true/false, 0 or less, or above 10,000,000,000 | rejected |
+| `what` missing | rejected |
+| `spent_on` not a real date, more than 1 day ahead, or more than 366 days back | rejected, with the reason |
+| `spent_on` left out | the local date of the trigger message |
+| `paid_by` given and not a member | rejected |
+| `paid_by` left out | the sender of the first source message (as `asked_by` for tasks) |
+| `source_message_ids` | only messages that exist in the group count; none left: the trigger |
+| `ref` equals the `ref` of an expense that counts (any letter case) | ignored: the same receipt sent twice |
+| same source message, same amount, same `what` as an expense that counts | ignored (several different expenses from one message are fine) |
+| a long number in `what`, `paid_to`, `note`, `category`, `method` (8+ digits, or three groups of 3 to 4 digits) | replaced by "…": account, card and phone numbers are never stored. `ref` keeps its digits |
+| `update_expense` / `void_expense` on an id that does not exist | rejected |
+| `update_expense` on a void expense | rejected |
+| `update_expense` that changes nothing; `void_expense` on a void expense | ignored |
+| `update_expense` field `""` or 0 | unchanged; `"none"` empties category, paid_by, paid_to, method, ref, note |
+| any expense action, business without the feature | rejected |
+
+Amounts in words ("1,5jt") are never worked out in code: text in `amount`
+is rejected. Each source message of a new expense gets the handled note
+`saved as E<n>`; the trigger of a change gets `updated E<n>` / `voided E<n>`.
+
+**Prompts.** Three parts in prompts/parts/, each filled in only with the
+feature on, through a placeholder set right behind the text before it (so
+it fills to nothing otherwise): `expense_actions.md` in assistant.md (what
+is and is not an expense, Indonesian amount forms, lists, receipt
+descriptions, corrections and cancels, tasks next to expenses, how to
+speak, the fields); `expense_router.md` in router.md (chat with a spent
+amount or a receipt description is handed over, also unaddressed);
+`expense_router_mentioned.md` in router_mentioned.md. The user prompt of a
+specialist (not the router's short one) gains an `<expenses>` block: this
+month's total and count, and the `max_expenses_shown` (12) entries written
+last with id, day, amount, what, payer and reference, so the model can
+correct or cancel one and can see what is already there. Voided entries
+are not shown. A photo's `image_shows` was always part of its chat line,
+for the trigger and the recent lines, cut at `max_message_chars`; a
+receipt photo with no caption needs nothing more.
+
+**Speaking** (reply_policy.py). Expense actions follow the task table:
+not mentioned and only expense actions applied: no text, a 🧾 reaction
+(`EXPENSE_REACTION`); a task saved in the same answer: the 📝 as before
+(one message, one reaction); a task closed in the same answer: the
+one-line ack as before; mentioned: a short text, and when the model gave
+none, "Oke, aku catat pengeluaran: Rp45.000 lakban".
+
+**The free route** answers clear questions with no model call, only for a
+business with the feature (rules `expenses_total`, `expenses_list`):
+"total pengeluaran <period>", "pengeluaran <period> berapa", "rekap
+pengeluaran" (this month), "list / daftar / rincian pengeluaran <period>",
+for the periods hari ini, kemarin, minggu ini (Monday to Sunday), bulan
+ini, bulan lalu. The answer is the total as Rp1.250.000 with the count,
+then one line per expense (a day or a week; at most 15, then "+N lagi"),
+or a subtotal per category, largest first, for a month total. A category,
+a person, another period or any extra word: no match, the model answers.
+
+**Elsewhere.** The detailed cost report counts a call that wrote an
+expense under "task change" (a written expense is an outcome); the
+numbers of a business without expenses do not move. `AppliedAction` has
+`expense_id` and `expense` next to `task_id` and `task`, which are None for
+an expense action. The evals know the outcome word `expense` and check
+expense fields; invented cases are in `evals/cases/example-expense-cases.json`,
+written for the fixture business `tests/fixtures/expense_businesses/demo-teknik`.
+The owner's page does not show expenses yet.
+
 ## Prompt-size caps
 
 `settings.json` bounds what the model is shown. Stored data is never cut;
@@ -1015,6 +1141,8 @@ only the prompt is.
 - `max_open_tasks`: over it, the tasks with the nearest dates are shown.
 - `max_user_prompt_chars`: when the user part is still too long, the oldest
   chat lines are left out first (never the trigger), then fewer tasks.
+- `max_expenses_shown`: the latest recorded expenses in the `<expenses>` block
+  (only a business with the expenses feature has that block).
 - `max_knowledge_chars`: knowledge documents, left out whole (see SOP expert).
 - `max_search_results`, `max_search_result_chars`: web results shown to
   the answer step.

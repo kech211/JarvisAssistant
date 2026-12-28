@@ -15,12 +15,12 @@ import copy
 import logging
 import math
 import re
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from jarvis.context import Business
 from jarvis.store import BusinessStore, clean
-from jarvis.types import AppliedAction, Task
+from jarvis.types import AppliedAction, Expense, Task
 
 log = logging.getLogger("jarvis")
 
@@ -29,6 +29,18 @@ CLEAR_WORDS = {"none", "null", "-", "clear"}  # in an update, these mean "remove
 NOTE_FOR = {"new_task": "saved as", "update_task": "updated", "done_task": "closed",
             "cancel_task": "cancelled", "reopen_task": "reopened"}
 STATUS_AFTER = {"done_task": "done", "cancel_task": "cancelled"}
+
+# Expenses: only for a business that has "expenses" in its features.
+EXPENSE_NOTE_FOR = {"new_expense": "saved as", "update_expense": "updated", "void_expense": "voided"}
+EXPENSE_FIELDS = ("amount", "what", "spent_on", "category", "paid_by", "paid_to", "method", "ref", "note")
+MAX_AMOUNT = 10_000_000_000  # Rupiah. Above this it is a typing slip or a misread receipt, not a purchase.
+MAX_DAYS_AHEAD, MAX_DAYS_BACK = 1, 366  # how far from today the day of an expense may lie
+# How long a stored text may get. Longer is cut: these are labels, not stories.
+EXPENSE_TEXT_CAPS = {"what": 120, "category": 30, "paid_to": 80, "method": 30, "ref": 64, "note": 300}
+# A bank account, card or phone number: 8 or more digits in a row, or three or more groups of 3 to 4
+# digits. Never stored in a field people read, whatever the model proposes. (Amounts are written
+# with dots and dates with two-digit groups, so neither is caught.)
+_LONG_NUMBER = re.compile(r"\d{8,}|\b\d{3,4}(?:[ -]\d{3,4}){2,}\b")
 # What a field of the wrong kind raises if a check below misses it. Caught per
 # action, so the worst case is one rejected action, never a crash.
 MALFORMED = (TypeError, ValueError, AttributeError, KeyError, IndexError, OverflowError)
@@ -70,6 +82,10 @@ def validate_and_apply(store: BusinessStore, business: Business, proposed: list[
 def _apply_one(store: BusinessStore, business: Business, action: dict, *, trigger_id: str, by: str | None,
                group_id: str, now: datetime, at: str) -> AppliedAction:
     kind = action.get("type")
+    if isinstance(kind, str) and kind in EXPENSE_NOTE_FOR:
+        if "expenses" not in business.features:
+            raise Rejected("expenses are not switched on for this business")
+        return _expense_action(store, business, action, kind, trigger_id, by, group_id, now, at)
     if not isinstance(kind, str) or kind not in NOTE_FOR:
         raise Rejected(f"unknown action type {kind!r}")
     if kind == "new_task":
@@ -133,7 +149,144 @@ def _new_task(store, business, action, trigger_id, by, group_id, now, at) -> App
     return AppliedAction(type="new_task", task_id=task.id, task=task)
 
 
-def _changes_of(action: dict) -> dict:
+# --- expenses ---------------------------------------------------------------
+def _expense_action(store, business, action, kind, trigger_id, by, group_id, now, at) -> AppliedAction:
+    today = now.astimezone(business.tz).date()  # the business's own day, not the server's
+    if kind == "new_expense":
+        return _new_expense(store, business, action, trigger_id, by, group_id, today, at)
+
+    expense_id = action.get("expense_id")
+    before = store.get_expense(expense_id) if isinstance(expense_id, str) else None
+    if before is None:
+        raise Rejected(f"no expense {expense_id!r} in this business")
+    after = copy.deepcopy(before)
+    changes: dict[str, Any] = {}
+    if kind == "void_expense":
+        if before.status == "void":
+            raise Ignored(f"{expense_id} is already void")
+        after.status = "void"
+    else:
+        if before.status == "void":
+            raise Rejected(f"{expense_id} is void; a cancelled expense cannot be changed")
+        changes = _update_expense(store, business, after, _changes_of(action, EXPENSE_FIELDS), today)
+        if after == before:
+            raise Ignored(f"update of {expense_id} changes nothing")
+    store.change_expense(before, after, action=kind, by=by, at=at, source_message_id=trigger_id)
+    store.set_handled_note(group_id, trigger_id, f"{EXPENSE_NOTE_FOR[kind]} {expense_id}")
+    return AppliedAction(type=kind, expense_id=after.id, expense=after, changes=changes)
+
+
+def _new_expense(store, business, action, trigger_id, by, group_id, today: date, at) -> AppliedAction:
+    amount = _amount(action.get("amount"))
+    what = _label(action, "what")
+    if not what:
+        raise Rejected("a new expense needs `what`: a few words saying what was paid for")
+    spent_on = _spent_on(action.get("spent_on"), today) or today.isoformat()
+
+    # Only messages that really exist in this group count as sources.
+    cited = [m for m in _list(action, "source_message_ids") if isinstance(m, str) and store.message(group_id, m)]
+    sources = list(dict.fromkeys(cited)) or [trigger_id]
+    first = store.message(group_id, sources[0])
+    sender = (first or {}).get("sender") if (first or {}).get("sender") not in (None, "Jarvis") else by
+    named = _str(action, "paid_by")
+    paid_by = _payer(business, named) if named and named.strip() else sender
+
+    ref = _label(action, "ref")
+    known = store.expense_with_ref(ref)
+    if known is not None:  # the same receipt forwarded a second time
+        raise Ignored(f"an expense with reference {ref!r} is already recorded as {known.id}")
+    for other in store.expenses(status="ok"):
+        if (other.amount == amount and _loose(other.what) == _loose(what)
+                and set(other.source_message_ids) & set(sources)):
+            raise Ignored(f"the same expense from the same message is already recorded as {other.id}")
+
+    expense = Expense(id="", spent_on=spent_on, amount=amount, what=what,
+                      category=(_label(action, "category") or "").lower() or None, paid_by=paid_by,
+                      paid_to=_label(action, "paid_to"), method=(_label(action, "method") or "").lower() or None,
+                      ref=ref, note=_label(action, "note"), group_id=group_id, source_message_ids=sources)
+    store.create_expense(expense, by=by, at=at, source_message_id=trigger_id)
+    for message_id in sources:
+        store.set_handled_note(group_id, message_id, f"saved as {expense.id}")
+    return AppliedAction(type="new_expense", expense_id=expense.id, expense=expense)
+
+
+def _update_expense(store: BusinessStore, business: Business, expense: Expense, changes: dict,
+                    today: date) -> dict[str, Any]:
+    """Change `expense` in place. Returns what really changed. A field left
+    out (or null, "" or 0) stays as it is; "none" empties an optional one."""
+    was = {key: getattr(expense, key) for key in EXPENSE_FIELDS}
+    if changes.get("amount") not in (None, 0, ""):
+        expense.amount = _amount(changes["amount"])
+    if _label(changes, "what"):
+        expense.what = _label(changes, "what")
+    if changes.get("spent_on") not in (None, ""):
+        expense.spent_on = _spent_on(changes["spent_on"], today)
+    payer = _str(changes, "paid_by")
+    if payer is not None and payer.strip():
+        expense.paid_by = None if _is_clear(payer) else _payer(business, payer)
+    for key in ("category", "paid_to", "method", "ref", "note"):
+        value = _str(changes, key)
+        if value is None or not value.strip():
+            continue
+        new = None if _is_clear(value) else _label(changes, key)
+        if new and key in ("category", "method"):
+            new = new.lower()
+        if new and key == "ref":
+            other = store.expense_with_ref(new)
+            if other is not None and other.id != expense.id:
+                raise Rejected(f"reference {new!r} is already on {other.id}")
+        setattr(expense, key, new)
+    return {key: getattr(expense, key) for key in EXPENSE_FIELDS if getattr(expense, key) != was[key]}
+
+
+def _amount(value: Any) -> int:
+    """Whole Rupiah. Text ("250rb") is never worked out here: reading the
+    chat is the model's job, and a wrong guess would be a wrong number in
+    the books. True and False are numbers to Python, so they are named."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise Rejected(f"amount must be a whole number of Rupiah, not {value!r}")
+    if isinstance(value, float) and not (math.isfinite(value) and value.is_integer()):
+        raise Rejected(f"amount must be a whole number of Rupiah, not {value!r}")
+    amount = int(value)
+    if amount <= 0 or amount > MAX_AMOUNT:
+        raise Rejected(f"amount {amount} is not between 1 and {MAX_AMOUNT} Rupiah")
+    return amount
+
+
+def _spent_on(value: Any, today: date) -> str | None:
+    """A real day, close enough to today to be believed. None: not given."""
+    if value is None or value == "":
+        return None
+    try:
+        if not isinstance(value, str) or len(value) != 10:
+            raise ValueError
+        day = date.fromisoformat(value)
+    except ValueError:
+        raise Rejected(f"spent_on {value!r} is not a real date (YYYY-MM-DD)") from None
+    if day > today + timedelta(days=MAX_DAYS_AHEAD):
+        raise Rejected(f"spent_on {value} is in the future (today is {today.isoformat()})")
+    if day < today - timedelta(days=MAX_DAYS_BACK):
+        raise Rejected(f"spent_on {value} is more than {MAX_DAYS_BACK} days ago (today is {today.isoformat()})")
+    return day.isoformat()
+
+
+def _payer(business: Business, value: str) -> str:
+    member = business.find_member(value)
+    if member is None:
+        raise Rejected(f"paid_by {value!r} is not a member of this business")
+    return member.name
+
+
+def _label(holder: dict, key: str) -> str | None:
+    """A short text field of an expense: one line, long numbers taken out
+    (see _LONG_NUMBER; the reference keeps its digits), cut to its cap. None when empty."""
+    text = _text(_str(holder, key))
+    if key != "ref":
+        text = " ".join(_LONG_NUMBER.sub("…", text).split())
+    return text[:EXPENSE_TEXT_CAPS[key]] or None
+
+
+def _changes_of(action: dict, fields: tuple[str, ...] = CHANGE_FIELDS) -> dict:
     """Accept both the documented shape ({"changes": {...}}) and the flat
     shape the model's JSON schema uses (all fields side by side)."""
     nested = action.get("changes")
@@ -141,7 +294,7 @@ def _changes_of(action: dict) -> dict:
         return nested
     if nested is not None:
         raise Rejected("changes must be an object")
-    return {k: action.get(k) for k in CHANGE_FIELDS}
+    return {k: action.get(k) for k in fields}
 
 
 def _update(business: Business, task: Task, changes: dict, now: datetime) -> dict[str, Any]:
