@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
+from jarvis.context import Business, phone_digits
 from jarvis.types import IncomingMessage
 
 MESSAGE_EVENTS = ("message", "message.any")
@@ -135,11 +136,58 @@ def is_mention(msg: WaMessage, jarvis_ids: Iterable[str], jarvis_names: Iterable
     return False
 
 
-def to_incoming(msg: WaMessage, *, sender_id: str, mentions_jarvis: bool) -> IncomingMessage:
+_TAG = re.compile(r"(?<!\w)@(\d{5,})(?!\w)")  # a tag as WhatsApp writes it into the text: "@" and a number
+
+
+def name_tags(text: str, business: Business) -> str:
+    """The text with every tagged person written by name.
+
+    When somebody is tagged, WhatsApp does not write their name into the
+    text: it writes "@" and their phone number, or "@" and the number of
+    their "lid" id. No prompt ever holds a member's number, so the model
+    could not tell who was meant, and a long number may be taken for an
+    amount. So a number that belongs to exactly one member (it is the first
+    part of one of their ids, or one of their phone numbers in
+    business.json) becomes "@<their name>", and a number of Jarvis becomes
+    "@<Jarvis's first name>".
+
+    A number nobody has, or one that two people have, stays as it was: a
+    wrong name would be worse than none. Text without such a tag is given
+    back unchanged. Nothing here is logged.
+    """
+    if "@" not in text:
+        return text
+    who: dict[str, set[str]] = {}
+    for member in business.members:
+        numbers = {local_part(i) for i in member.ids if i} | {phone_digits(p) for p in member.phones}
+        for number in numbers:
+            if number:
+                who.setdefault(number, set()).add("member:" + member.name)
+    if business.jarvis_names:
+        for wa_id in business.jarvis_ids:
+            if wa_id:
+                who.setdefault(local_part(wa_id), set()).add("jarvis")
+
+    def named(tag: re.Match) -> str:
+        found = who.get(tag.group(1), ())
+        if len(found) != 1:
+            return tag.group(0)
+        one = next(iter(found))
+        return "@" + (business.jarvis_names[0] if one == "jarvis" else one.split(":", 1)[1])
+    return _TAG.sub(named, text)
+
+
+def to_incoming(msg: WaMessage, *, sender_id: str, mentions_jarvis: bool,
+                business: Business | None = None) -> IncomingMessage:
+    """What the brain is given, and what is stored as history. With a
+    `business`, tagged people are written by name (see name_tags); the
+    WaMessage itself keeps the text as WhatsApp sent it, and whether Jarvis
+    was spoken to is decided from that, before this is called."""
     return IncomingMessage(
         group_id=msg.group_id, sender_id=sender_id, sender_name=msg.sender_name,
         sent_at=datetime.fromtimestamp(msg.sent_at, tz=timezone.utc), message_id=msg.short_id,
-        kind=msg.kind, text=msg.text, image_shows=msg.image_shows or None, reply_to=msg.reply_to,
+        kind=msg.kind, text=name_tags(msg.text, business) if business else msg.text,
+        image_shows=msg.image_shows or None, reply_to=msg.reply_to,
         mentions_jarvis=mentions_jarvis, forwarded=msg.forwarded)
 
 

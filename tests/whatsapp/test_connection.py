@@ -514,3 +514,22 @@ def test_the_pause_grows_while_failing_and_is_short_again_after_a_line_that_held
     assert stop.pauses == [2, 4, 8, 16, 32, 60, 2, 4, 8]
     gaps = [(g["started"] - T0, g["ended"] - T0) for g in l.state.gaps()]
     assert gaps == [(0, 0), (3600, 3600)], "one note per real loss and recovery; the failed tries add none"
+
+
+# --- a tagged member reaches the brain by name -------------------------------
+def test_a_tagged_member_reaches_the_brain_and_the_history_by_name(lab, root):
+    """WhatsApp writes a tag as "@" and the person's number. No prompt holds a
+    number, so the brain is given the name instead."""
+    import json
+    from tests.conftest import ALPHA
+    people = [dict(m, phones=["0812-0000-0001"]) if m["name"] == "Adi" else m for m in ALPHA["members"]]
+    (root / "businesses" / "alpha" / "business.json").write_text(json.dumps({**ALPHA, "members": people}))
+    l = lab(SAVE)
+    l.hear("A0", "tiket pesawat 2 juta")
+    l.hear("A1", "Tiket ke kota, dibayar oleh @6281200000001", _data={"mentionedIdList": ["6281200000001@c.us"]})
+    l.run(40)
+    assert [c["role"] for c in l.model.calls] == ["router", "assistant"]
+    for call in l.model.calls:
+        assert "dibayar oleh @Adi" in call["user"] and "6281200000001" not in call["system"] + call["user"]
+    assert l.alpha.message(GROUP, "A1")["text"] == "Tiket ke kota, dibayar oleh @Adi"
+    assert l.alpha.message(GROUP, "A1")["mentions_jarvis"] == 0, "tagging a member is not speaking to Jarvis"

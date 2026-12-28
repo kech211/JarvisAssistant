@@ -151,3 +151,75 @@ def test_what_a_photo_shows_reaches_the_brain():
     incoming = events.to_incoming(read, sender_id="x", mentions_jarvis=False)
     assert (incoming.kind, incoming.image_shows, incoming.text) == ("photo", "struk toko, Rp45.000", "")
     assert not hasattr(incoming, "media_url"), "the address never reaches the brain"
+
+
+# --- a tagged person: WhatsApp writes "@" and digits, the brain is given the name ---------------
+def tag_business(*extra_members, jarvis_ids=("6200000001@c.us", "77700077@lid")):
+    from pathlib import Path
+    from jarvis.context import Business, Member
+    members = (
+        Member("Adi", "staff", "Kak", ("sim:adi", "555000111222333@lid"), ("Adi",), ("di",), phones=("0812-0000-0001",)),
+        Member("Ana", "owner", "Bu", ("6281200000002@c.us", "6281200000003:7@s.whatsapp.net"), ("Ana",), ("an",)),
+        *extra_members)
+    return Business(key="alpha", name="Alpha", timezone="Asia/Jakarta", groups=((GROUP, "Alpha"),),
+                    jarvis_ids=tuple(jarvis_ids), jarvis_names=("Jarvis", "Jar"), members=members,
+                    specialists=("assistant",), folder=Path("."))
+
+
+@pytest.mark.parametrize("written, read", [
+    ("Tiket ke kota, dibayar oleh @6281200000001", "Tiket ke kota, dibayar oleh @Adi"),  # the number in business.json
+    ("dibayar oleh @6281200000002 ya", "dibayar oleh @Ana ya"),  # the number inside an id
+    ("@6281200000003, tolong", "@Ana, tolong"),  # an id with a device part
+    ("dibayar oleh @555000111222333", "dibayar oleh @Adi"),  # the "lid" number
+    ("@77700077 catat ya", "@Jarvis catat ya"),  # Jarvis itself, under its first name
+    ("@6200000001 catat ya", "@Jarvis catat ya"),
+    ("@6281200000001 dan @6281200000002 patungan", "@Adi dan @Ana patungan"),  # two people in one message
+    ("(@6281200000001)\n@6281200000001.", "(@Adi)\n@Adi."),
+])
+def test_a_tag_is_given_to_the_brain_as_the_name(written, read):
+    assert events.name_tags(written, tag_business()) == read
+
+
+@pytest.mark.parametrize("text", [
+    "halo semua", "", "dibayar oleh @Adi",
+    "dibayar oleh @6289999999999",  # nobody we know
+    "harga @ 250000 per unit", "total 250000", "harga @250000",  # amounts
+    "kirim ke a@12345678 ya", "a@6281200000001", "x_@6281200000001",  # the look of a mail address
+    "@62812000000019", "@1234",  # a longer number that only starts like a member's; too short for a tag
+    "@81200000001", "@081200000001",  # WhatsApp never writes a tag without the country code
+])
+def test_text_without_a_known_tag_comes_out_exactly_as_it_was(text):
+    assert events.name_tags(text, tag_business()) == text
+
+
+def test_a_tag_that_could_be_two_people_is_left_alone():
+    from jarvis.context import Member
+    twin = Member("Bela", "staff", "Kak", ("6281200000001@c.us",), ("Bela",), ())  # Adi's number, as her id
+    both = tag_business(twin)
+    assert events.name_tags("oleh @6281200000001 dan @6281200000002", both) == "oleh @6281200000001 dan @Ana"
+    # A number that is Jarvis's and a member's at once names nobody either.
+    mixed = tag_business(jarvis_ids=("6281200000002@c.us",))
+    assert events.name_tags("@6281200000002 tolong", mixed) == "@6281200000002 tolong"
+
+
+def test_the_brain_and_the_history_get_the_name_and_speaking_to_jarvis_is_decided_as_before():
+    business = tag_business()
+    plain = parse(message_event("A1", "halo, dibayar oleh @6281200000001"))
+    assert events.to_incoming(plain, sender_id="x", mentions_jarvis=False) \
+        == events.to_incoming(plain, sender_id="x", mentions_jarvis=False, business=None)
+    named = events.to_incoming(plain, sender_id="x", mentions_jarvis=False, business=business)
+    assert named.text == "halo, dibayar oleh @Adi" and plain.text.endswith("@6281200000001"), "the kept message is not changed"
+    assert not events.is_mention(plain, business.jarvis_ids, business.jarvis_names), "a tagged member is not Jarvis"
+    to_jarvis = parse(message_event("A2", "tolong @77700077 catat"))
+    assert events.is_mention(to_jarvis, business.jarvis_ids, business.jarvis_names)
+    told = events.to_incoming(to_jarvis, sender_id="x", mentions_jarvis=True, business=business)
+    assert told.text == "tolong @Jarvis catat" and told.mentions_jarvis
+    from dataclasses import replace
+    assert events.is_mention(replace(to_jarvis, text=told.text), business.jarvis_ids, business.jarvis_names), \
+        "the name put in place of the number still counts as speaking to Jarvis"
+
+
+def test_a_tag_in_the_caption_of_a_photo_is_named_too():
+    photo = parse(photo_event({"url": URL, "mimetype": "image/jpeg"}, text="struk, dibayar @555000111222333"))
+    incoming = events.to_incoming(photo, sender_id="x", mentions_jarvis=False, business=tag_business())
+    assert (incoming.kind, incoming.text) == ("photo", "struk, dibayar @Adi")

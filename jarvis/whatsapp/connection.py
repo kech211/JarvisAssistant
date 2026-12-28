@@ -462,16 +462,19 @@ class Connection:
                     # Jarvis's own message, echoed by WAHA. Stored so that a quoted
                     # reply to it counts as speaking to Jarvis; never decided.
                     sender = business.jarvis_ids[0] if business.jarvis_ids else msg.sender_id
-                    incoming, call = events.to_incoming(msg, sender_id=sender, mentions_jarvis=False), self.jarvis.handle
+                    incoming = events.to_incoming(msg, sender_id=sender, mentions_jarvis=False, business=business)
+                    call = self.jarvis.handle
                 elif row["id"] == trigger and not self.state.answered(msg.group_id, msg.short_id):
                     # Spoken to anywhere in the burst = the burst is spoken to.
-                    incoming = events.to_incoming(msg, sender_id=msg.sender_id, mentions_jarvis=spoken_to)
+                    incoming = events.to_incoming(msg, sender_id=msg.sender_id, mentions_jarvis=spoken_to,
+                                                  business=business)
                     call = self.jarvis.handle
                 else:
                     # Earlier bubbles, photos or voice notes without words, and a
                     # trigger that already got its answer before a restart: history only.
                     mentioned = events.is_mention(msg, business.jarvis_ids, business.jarvis_names)
-                    incoming = events.to_incoming(msg, sender_id=msg.sender_id, mentions_jarvis=mentioned)
+                    incoming = events.to_incoming(msg, sender_id=msg.sender_id, mentions_jarvis=mentioned,
+                                                  business=business)
                     call = self.jarvis.store_only
                 result = call(incoming)
                 stored = not (result.status == "error" and result.business is None)
