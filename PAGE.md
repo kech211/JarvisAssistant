@@ -15,6 +15,7 @@ message.
 | Semua tugas (All tasks) | Every open task, routine duties last |
 | Selesai (Done) | Tasks closed in the last 7 days, with a "reopen" box |
 | Catatan Jarvis (Jarvis notes) | Everything Jarvis could not do in the last 14 days |
+| Pengeluaran (Expenses) | Only when a business has the "expenses" feature: totals, then the expenses of this month and last month. See "The expenses tab" |
 
 The blue cells are the owner's: **done**, **push today**, **PIC** (owner of
 the task), **deadline**, **task or not** for a "maybe", and **reopen**.
@@ -59,7 +60,7 @@ numbers (silent after 3 days and so on) are in `PageConfig` and can be set
 in an optional `"page"` block of `settings.json`:
 
 ```json
-{"page": {"language": "id", "silent_after_days": 3, "recent_done_days": 7}}
+{"page": {"language": "id", "silent_after_days": 3, "recent_done_days": 7, "max_expense_rows": 300}}
 ```
 
 ## The rules of the sync
@@ -163,6 +164,97 @@ business's documents within about a minute. No commit and no restart.
 - Rows are stored in the `box_notes` table; only the SOP expert's prompt
   gets them (`{{box}}` in `prompts/sop_expert.md`, rules in
   `prompts/parts/box.md`). With an empty box that prompt is unchanged.
+
+## The expenses tab
+
+A sixth tab, "Pengeluaran" ("Expenses" in English), shows the expense book
+of every business that switched the "expenses" feature on (DESIGN.md,
+"Expenses"). Code: `jarvis/page/expenses.py`.
+
+**With no such business the page is exactly what it was before this tab
+existed**: the same tabs, the same cells, the same requests to Google, one
+for one. `tests/page/test_no_expense_identity.py` holds that against a
+snapshot written from the commit before the tab
+(`tests/fixtures/snapshots/page_without_expenses.json`).
+
+Jarvis owns this tab: it is redrawn from the store like the four task
+tabs, in the same single write. Top to bottom:
+
+```
+Pengeluaran
+Diisi Jarvis dari chat. Centang "Batal" kalau sebuah catatan salah: ...
+
+Demo Teknik Pendingin
+            Hari ini                 Rp475.000    2 catatan
+            Minggu ini               Rp571.000    3 catatan
+            Bulan ini (Jan)          Rp916.000    5 catatan
+            Bulan lalu (Des)         Rp1.600.000  3 catatan
+            Bulan ini per kategori
+            bahan                    Rp470.000    2 catatan
+            upah                     Rp300.000    1 catatan
+            Bulan ini per pembayar
+            Rini                     Rp725.000    2 catatan
+            Bayu                     Rp95.000     2 catatan
+
+Daftar bulan ini dan bulan lalu
+Tanggal | Keterangan     | Jumlah    | Kategori | Dibayar oleh | Dibayar ke        | Cara     | Catatan | ID | Batal | Bisnis
+5 Jan   | Kabel 50 meter | Rp425.000 | bahan    | Rini         | Toko Listrik Maju | transfer |         | E2 | [ ]   |
+27 Des  | Sewa tangga    | Rp150.000 | alat     | Joko         |                   | transfer |         | E6 | [ ]   |
+```
+
+- One block per business with the feature: today, this week (Monday to
+  Sunday), this month, last month, each with the total and the number of
+  entries; then this month per category and per payer, largest first. An
+  entry without a category counts under "lainnya", one without a payer
+  under "(tidak dicatat)". The totals are text, so they read
+  "Rp1.250.000" whatever the Sheet's region is.
+- "Today" and the months are the business's own: a business in Makassar is
+  in the new month an hour before one in Jakarta.
+- The list holds this month and last month, newest day first, and within a
+  day the entry written last first. At most `max_expense_rows` rows (300,
+  in the `"page"` block of settings.json); when more exist, a line says
+  how many are not shown. The totals always count every entry.
+- "Jumlah" is a real number with the format `"Rp"#,##0`, so the owner can
+  sum or filter it. It shows as Rp1.250.000 when the Sheet's region is
+  Indonesia (File, Settings), and as Rp1,250,000 with a US region.
+- "Bisnis" is filled only when the page shows more than one business.
+- Void expenses are not listed and not counted.
+- The first tab gets one line under the summary of each such business:
+  "Pengeluaran hari ini: Rp…, bulan ini: Rp…".
+- The tab is 12 columns wide (the others are 9). `python -m jarvis.page`
+  tells the Google Sheet reader so (`GoogleSheet(wide=...)`), which changes
+  the range read for this one tab only.
+
+**The one blue cell: "Batal".** Ticking it voids the expense. It goes
+through the same machinery as a task edit: the hidden tag (with
+`"k":"expense"`; a task tag is written as before) names the business and
+the expense and remembers the entry's `updated_at` at the time of drawing.
+
+- The expense is void already: nothing happens.
+- The expense is as it was drawn: it is voided through `change_expense`,
+  action `void_expense`, by "`<owner> (page)`", source `page:<draw id>`.
+- The expense was changed in the chat after the row was drawn (a corrected
+  amount, say): it is **not** voided, the box is emptied, and the first tab
+  says so (`page_conflict`). The owner can tick again.
+- Something other than a tick in the cell is refused out loud
+  (`page_rejected_edit`).
+- A row counts only when its tag and its "ID" cell agree (and its "Bisnis"
+  cell, with more than one business), and only for a business with the
+  feature.
+- A void cannot be undone from the page: unticking does nothing. The chat
+  cannot undo one either; the entry is written again.
+
+When the feature is switched off again, the tab stays in the Sheet as it
+was last drawn and is no longer read or redrawn; delete it by hand. If the
+expense book cannot be read in some round, the task tabs are drawn without
+it and the tab keeps its last drawing.
+
+To see it without Google: `python -m jarvis.page preview --demo --expenses`
+(pretend expenses, the feature switched on for the picture only).
+
+Not proven on a real Sheet yet: the number format of "Jumlah", the tick box
+in the eleventh column, reading the tab at 12 columns, and making the tab
+in a Sheet that has only the default "Sheet1".
 
 ## Try it without Google
 
@@ -280,6 +372,7 @@ when something is wrong. They come from one read-only look,
 ## Not built yet
 
 - Adding a task from the page (tasks come from the chat).
+- Adding or correcting an expense from the page (only "Batal" is editable).
 - "Knowledge to approve" and repeating duties: the store has no place for
   them yet.
 - An evening summary written by the model. Today's summary is counted from

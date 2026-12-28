@@ -1,6 +1,7 @@
 """The owner's page from the command line.
 
   python -m jarvis.page preview --demo --out page.html   draw pretend tasks into an HTML file
+  python -m jarvis.page preview --demo --expenses        the same, with the expenses tab and pretend expenses
   python -m jarvis.page preview --db data/jarvis.db      draw the real task store into an HTML file
   python -m jarvis.page check                            can Jarvis open the Google Sheet?
   python -m jarvis.page sync --once                      one sync round with the Google Sheet
@@ -15,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -23,6 +25,7 @@ from jarvis.health import read_health
 from jarvis.locations import businesses_dir
 from jarvis.page import demo
 from jarvis.page.config import load_page_config
+from jarvis.page.expenses import wide_tabs
 from jarvis.page.preview import to_html
 from jarvis.page.sheet import SheetError
 from jarvis.page.sync import box_round, run_forever, sync_once
@@ -102,6 +105,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--businesses", default=None, help="folder with the business folders")
     parser.add_argument("--db", default="data/jarvis.db", help="the task store (SQLite file)")
     parser.add_argument("--demo", action="store_true", help="preview: use pretend tasks, not the task store")
+    parser.add_argument("--expenses", action="store_true",
+                        help="preview --demo: show the expenses tab too, with pretend expenses")
     parser.add_argument("--out", default="page.html", help="preview: where to write the HTML file")
     parser.add_argument("--once", action="store_true", help="sync: one round, then stop")
     parser.add_argument("--every", type=float, default=30, help="sync: seconds between rounds")
@@ -119,6 +124,12 @@ def main(argv: list[str] | None = None) -> int:
         store = Store(":memory:" if args.demo else args.db)
         if args.demo:
             demo.seed(registry, store, now)
+            if args.expenses:
+                # In this picture only, every business keeps an expense book,
+                # whatever its business.json says. Nothing is saved anywhere.
+                registry = Registry([replace(b, features=tuple(dict.fromkeys((*b.features, "expenses"))))
+                                     for b in registry.all()])
+                demo.seed_expenses(registry, store, now)
         page = draw(registry, store, now, config, draw_id="preview", connection=read_connection(status_file, now))
         Path(args.out).write_text(to_html(page), encoding="utf-8")
         print(f"wrote {args.out}")
@@ -134,7 +145,8 @@ def main(argv: list[str] | None = None) -> int:
         while True:
             idle(3600)
     try:
-        sheet = GoogleSheet()
+        # With no business that keeps expenses this is GoogleSheet(): every request as before.
+        sheet = GoogleSheet(wide=wide_tabs(registry, config))
         if args.command == "check":
             print("Jarvis can open the Sheet. Tabs: " + (", ".join(sheet.read()) or "(none yet)"))
             return 0

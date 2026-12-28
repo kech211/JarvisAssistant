@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from jarvis.context import Business, Registry
 from jarvis.health import DEFAULT_LIMITS
+from jarvis.page import expenses
 from jarvis.page.config import PageConfig, words
 from jarvis.page.model import (CHECKBOX, CHOICE, COLUMNS, DATE, HEADER, NOTE, SECTION, TEXT, TITLE, WARN, Cell,
                                RowTag, Tab)
@@ -290,7 +291,7 @@ def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *,
     maybe_lines: list[_Line] = []
     closed_lines: list[_Line] = []
     notes: list[tuple[Business, dict]] = []
-    summaries: list[tuple[str, str]] = []
+    summaries: list[tuple[str, str, str]] = []  # (business key, name, text)
     last_read: datetime | None = None
 
     for business in businesses:
@@ -307,7 +308,7 @@ def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *,
         closed_lines += [x for x in mine if x.task.status in ("done", "cancelled")
                          and (x.updated is None or x.updated.astimezone(business.tz).date() >= oldest)]
         history = bs.task_history()
-        summaries.append((business.name, " · ".join([
+        summaries.append((business.key, business.name, " · ".join([
             _summary(business, history, still_open, today, w["sum_today"]),
             _summary(business, history, [], today - timedelta(days=1), w["sum_yesterday"])])))
         for note in bs.attention():
@@ -346,7 +347,18 @@ def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *,
         *health_rows,
         _text_row(NOTE, "", w["how_to"]),
         _pad([]), _text_row(SECTION, w["summary"]),
-    ] + [_text_row(NOTE, name, text) for name, text in summaries]
+    ]
+    # Only businesses with the "expenses" feature have a book. With none, `books` is
+    # empty: no line here, no tab, and the page is what it was before the tab existed.
+    try:
+        books = expenses.read_books(businesses, store, now)
+        spent = {key: expenses.today_line(book, w) for key, book in books.items()}
+    except Exception:  # a fault in the expense book must never cost the owner the task page
+        books, spent = {}, {}
+    for key, name, text in summaries:
+        today_rows.append(_text_row(NOTE, name, text))
+        if key in spent:
+            today_rows.append(_text_row(NOTE, "", spent[key]))
     assert today_rows[HEARTBEAT_ROW][HEARTBEAT_COL].value == short_time(now, first_tz, w)
 
     fresh = [pair for pair in notes if pair[1].get("kind") in PAGE_KINDS and when(pair[1].get("at"))
@@ -392,5 +404,8 @@ def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *,
     # --- tab 4: everything Jarvis could not do ---
     notes_rows = [_header(w, *NOTES_HEADER)] + (_note_rows(notes, w) or [_text_row(NOTE, "", w["none"])])
 
-    return [Tab(w["tab_today"], today_rows, WIDTHS), Tab(w["tab_all"], all_rows, WIDTHS),
+    page = [Tab(w["tab_today"], today_rows, WIDTHS), Tab(w["tab_all"], all_rows, WIDTHS),
             Tab(w["tab_done"], done_rows, WIDTHS), Tab(w["tab_notes"], notes_rows, WIDTHS)]
+    if books:  # --- tab 5, only with the feature: the expense book ---
+        page.append(expenses.expenses_tab(books, config, draw_id, name_business=len(businesses) > 1))
+    return page

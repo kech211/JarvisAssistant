@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 
 from jarvis.context import Registry
 from jarvis.store import Store
-from jarvis.types import Task
+from jarvis.types import Expense, Task
 
 # (name, deadline in days from today or None, days since last touched, status, pushed)
 PRETEND = [
@@ -24,6 +24,20 @@ PRETEND = [
     ("Update daftar harga", 6, 1, "open", False),
     ("Servis AC toko?", None, 0, "maybe", False),
     ("Antar barang ke proyek perumahan", -1, 1, "done", False),
+]
+
+# Pretend expenses, shown only when asked for (`preview --demo --expenses`):
+# (what, whole Rupiah, days before today, category, paid to, method)
+PRETEND_EXPENSES = [
+    ("Bensin motor operasional", 50000, 0, "transport", "SPBU", "tunai"),
+    ("Kabel 50 meter", 425000, 0, "bahan", "Toko Listrik Maju", "transfer"),
+    ("Makan siang tim", 96000, 1, "makan", "Warung Bu Sari", "tunai"),
+    ("Isolasi dan lakban", 45000, 2, "bahan", "Toko Listrik Maju", "tunai"),
+    ("Upah tukang harian", 300000, 4, "upah", None, "tunai"),
+    ("Sewa tangga", 150000, 9, "alat", None, "transfer"),
+    ("Token listrik kantor", 200000, 16, "operasional", None, "transfer"),
+    ("Servis mobil operasional", 1250000, 33, "transport", "Bengkel Jaya", "transfer"),
+    ("Kertas dan tinta printer", 185000, 40, None, None, None),
 ]
 
 
@@ -42,6 +56,21 @@ def seed(registry: Registry, store: Store, now: datetime) -> None:
             task = _change(bs, task, "update_task", now.isoformat(timespec="seconds"), push_today=True)
         if status == "done":
             _change(bs, task, "done_task", touched, status="done")
+
+
+def seed_expenses(registry: Registry, store: Store, now: datetime) -> None:
+    """Invented expenses for every business that has the "expenses" feature."""
+    businesses = [b for b in registry.all() if "expenses" in b.features]
+    for index, (what, amount, age, category, paid_to, method) in enumerate(PRETEND_EXPENSES):
+        if not businesses:
+            return
+        business = businesses[index % len(businesses)]  # dealt out in turn, like the tasks
+        people = [m.name for m in business.members] or [None]
+        moment = now - timedelta(days=age)
+        store.for_business(business.key).create_expense(
+            Expense(id="", spent_on=moment.astimezone(business.tz).date().isoformat(), amount=amount, what=what,
+                    category=category, paid_by=people[index % len(people)], paid_to=paid_to, method=method),
+            by="demo", at=moment.isoformat(timespec="seconds"), source_message_id=None)
 
 
 def _change(bs, task: Task, action: str, at: str, **fields) -> Task:

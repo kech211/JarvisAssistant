@@ -1121,6 +1121,11 @@ then one line per expense (a day or a week; at most 15, then "+N lagi"),
 or a subtotal per category, largest first, for a month total. A category,
 a person, another period or any extra word: no match, the model answers.
 
+**The owner's page** gains a tab "Pengeluaran" when a business on it has
+the feature (totals, the list of this month and last month, and a "Batal"
+box that voids an entry); with none the page and its requests to Google
+are unchanged. See PAGE.md, "The expenses tab".
+
 **Elsewhere.** The detailed cost report counts a call that wrote an
 expense under "task change" (a written expense is an outcome); the
 numbers of a business without expenses do not move. `AppliedAction` has

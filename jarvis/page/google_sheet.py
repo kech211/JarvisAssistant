@@ -23,8 +23,8 @@ from datetime import date
 from typing import Any, Callable
 from urllib.parse import quote
 
-from jarvis.page.model import (CHECKBOX, CHOICE, COLUMNS, DATE, HEADER, NOTE, SECTION, TAG_COL, TITLE, TYPED, WARN,
-                               Cell, Tab, Value)
+from jarvis.page.model import (CHECKBOX, CHOICE, COLUMNS, DATE, HEADER, MONEY, NOTE, SECTION, TAG_COL, TITLE, TYPED,
+                               WARN, Cell, Tab, Value)
 from jarvis.page.sheet import Grid, SheetError
 
 API = "https://sheets.googleapis.com/v4/spreadsheets"
@@ -115,14 +115,15 @@ def env_transport() -> Transport:
     return call
 
 
-def _a1(tab: str, row: int | None = None, col: int | None = None, whole: bool = False) -> str:
+def _a1(tab: str, row: int | None = None, col: int | None = None, whole: bool = False,
+        columns: int = COLUMNS) -> str:
     """'Tab name'!C4 for one cell, 'Tab name'!A:I for the columns Jarvis
-    uses, 'Tab name' alone (`whole`) for every cell of the tab."""
+    uses (`columns` of them), 'Tab name' alone (`whole`) for every cell of the tab."""
     name = "'" + tab.replace("'", "''") + "'"
     if whole:
         return name
     if row is None or col is None:
-        return f"{name}!A:{chr(ord('A') + COLUMNS - 1)}"
+        return f"{name}!A:{chr(ord('A') + columns - 1)}"
     return f"{name}!{chr(ord('A') + col)}{row + 1}"
 
 
@@ -155,6 +156,15 @@ def cell_data(cell: Cell, col: int) -> dict:
                 data["userEnteredValue"] = {"numberValue": (date.fromisoformat(str(cell.value)) - DAY_ZERO).days}
             except ValueError:
                 data["userEnteredValue"] = {"stringValue": str(cell.value)}
+    elif cell.kind == MONEY:
+        # A real number, so the owner can sum and filter. With the Sheet's
+        # region set to Indonesia the pattern shows 1250000 as Rp1.250.000.
+        look["numberFormat"] = {"type": "NUMBER", "pattern": '"Rp"#,##0'}
+        if cell.value != "":
+            try:
+                data["userEnteredValue"] = {"numberValue": int(str(cell.value))}
+            except ValueError:
+                data["userEnteredValue"] = {"stringValue": str(cell.value)}
     else:
         if cell.value != "":
             data["userEnteredValue"] = {"stringValue": str(cell.value)}
@@ -171,7 +181,12 @@ def cell_data(cell: Cell, col: int) -> dict:
 
 
 class GoogleSheet:
-    def __init__(self, spreadsheet_id: str | None = None, transport: Transport | None = None):
+    def __init__(self, spreadsheet_id: str | None = None, transport: Transport | None = None,
+                 wide: dict[str, int] | None = None):
+        """`wide`: tab name -> number of columns, for tabs wider than the
+        usual nine (the expenses tab). Such a tab is read at that width;
+        every other tab is read exactly as before."""
+        self._wide = {name: columns for name, columns in (wide or {}).items() if columns > COLUMNS}
         self._id = sheet_id_from(spreadsheet_id or os.environ.get("JARVIS_SHEET_ID", ""))
         if not self._id:
             raise SheetError("JARVIS_SHEET_ID is not set (the id in the Sheet's web address)")
@@ -191,7 +206,8 @@ class GoogleSheet:
         names = list(self._tabs())
         if not names:
             return {}
-        ranges = "&".join("ranges=" + quote(_a1(name), safe="") for name in names)
+        ranges = "&".join("ranges=" + quote(_a1(name, columns=self._wide.get(name, COLUMNS)), safe="")
+                          for name in names)
         # UNFORMATTED keeps ticks as true/false; FORMATTED_STRING gives dates
         # in the cell's own format, which Jarvis sets to yyyy-mm-dd.
         reply = self._call("GET", f"{API}/{self._id}/values:batchGet?{ranges}&majorDimension=ROWS"
@@ -226,7 +242,7 @@ class GoogleSheet:
         """The requests that make the tab with this id show `tab`."""
         requests: list[dict] = [{"updateSheetProperties": {
             "properties": {"sheetId": sheet_id,
-                           "gridProperties": {"rowCount": len(tab.rows) + SPARE_ROWS, "columnCount": COLUMNS}},
+                           "gridProperties": {"rowCount": len(tab.rows) + SPARE_ROWS, "columnCount": tab.columns}},
             "fields": "gridProperties.rowCount,gridProperties.columnCount"}}]
         # No end row or column: the whole tab. Cells not listed are emptied,
         # so nothing from an older drawing is left behind.
