@@ -34,6 +34,10 @@ DEFAULT_CAPS = {
     "max_search_result_chars": 300,  # each of them is cut at this length
     "free_route": True,  # clear questions about the task list are answered by fixed code, no model call
     "sqlite_busy_timeout_ms": 5000,  # how long a write waits when another program holds the database
+    # Photos (only for a business with the "photos" feature; see "Photos" in DESIGN.md):
+    "max_photo_reads_per_day": 40,  # per business, counted from its local midnight; 0 switches reading off
+    "max_photo_bytes": 5_000_000,  # a larger picture is not fetched whole and not read
+    "max_image_shows_chars": 400,  # the stored description of a photo is cut at this length
 }
 CACHE_TTLS = ("5m", "1h", "off")
 # How long Jarvis waits for the model API, used when settings.json leaves "api" (or a part of it) out.
@@ -76,6 +80,9 @@ def load_settings(root: Path | str) -> Settings:
     caps = {**DEFAULT_CAPS, **data.get("caps", {})}
     _check_whole_number(caps, "max_web_searches_per_lookup", 1, 3)
     _check_whole_number(caps, "max_web_lookups_per_day", 0, None)
+    _check_whole_number(caps, "max_photo_reads_per_day", 0, None)
+    _check_whole_number(caps, "max_photo_bytes", 1, None)
+    _check_whole_number(caps, "max_image_shows_chars", 1, None)
     prices = dict(data.get("prices", {}))
     api = {**DEFAULT_API, **data.get("api", {})}
     _check_api(api)

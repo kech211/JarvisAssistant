@@ -260,7 +260,8 @@ stops loading with "business folder not found" and the path.
 ```
 
 `features` is optional too: `"features": ["expenses"]` switches the expense
-book on (see "Expenses"). `private_terms` is optional: words that must never appear in a web search
+book on (see "Expenses"), `"photos"` lets Jarvis read photos (see "Photos");
+a business can name both. `private_terms` is optional: words that must never appear in a web search
 (a supplier, a project name). Loading fails loudly if two businesses claim
 the same group id. Real WhatsApp ids come from a git-ignored `local/ids.json`
 overlay keyed by business and member name (optional file). The live program
@@ -1130,6 +1131,135 @@ expense fields; invented cases are in `evals/cases/example-expense-cases.json`,
 written for the fixture business `tests/fixtures/expense_businesses/demo-teknik`.
 The owner's page does not show expenses yet.
 
+## Photos (an opt-in feature)
+
+People post proof of payment as a picture: a bank transfer screenshot, a
+shop receipt, often forwarded and with no caption. Without this feature a
+photo with no words is stored as history and never looked at. With it,
+Jarvis reads the photo once with a small vision model, keeps a short
+description in the message's `image_shows`, and lets a receipt wake the
+normal pipeline. The Assistant already knows how to turn a receipt
+description into an expense ("Expenses"); nothing in its prompt changed.
+
+**The switch.** `"features": ["photos"]` in business.json (name
+`"expenses"` too, to have receipts written into the expense book). A
+business WITHOUT it is untouched: no picture is fetched, no model is
+called, the burst logic and every prompt are what they were
+(`tests/test_no_feature_identity.py`, and
+`test_a_business_without_the_feature_makes_no_media_request_and_no_model_call`
+in `tests/whatsapp/test_photos.py`).
+
+**Where it runs.** In the WhatsApp connection, not in the brain:
+`Connection._decide_burst` (connection.py), after the group has paused and
+before the burst is handed to `store_only` / `handle`. For each message of
+the burst that is a photo, from a member on the roster, in a business with
+the feature, not yet tried:
+
+1. *Fetch.* `Waha.download_media(url, max_bytes)` (waha.py). WAHA reports
+   the address of a picture with its own idea of its host (often
+   `http://localhost:3000/api/files/...`), so only the path and query are
+   used and asked of the configured WAHA server, with the key as a header.
+   A path that does not start with `/api/files/` is refused before any
+   request, a redirect is never followed (the key must not travel), and
+   reading stops at `caps.max_photo_bytes` (5 MB): a larger file is not
+   kept. It is one GET: the two locks at the top of waha.py hold.
+2. *Read.* `PhotoReader.read(model, data, mime)` (jarvis/photo_reader.py),
+   one model call of the role **`photo_reader`** (settings.json:
+   `claude-haiku-5-5`, effort `low`, `max_output_tokens` 1200, because the
+   model's thinking counts against that ceiling). The fixed instruction is
+   `prompts/photo_reader.md`; the answer is strict JSON
+   `{"kind": "receipt" | "other", "text": "..."}`. The kind of picture is
+   told from its first bytes, not from what WAHA calls it; only JPEG, PNG,
+   WebP and GIF are sent.
+3. *Keep.* `text` becomes one line, every long run of digits (an account,
+   card or phone number, NIK) is replaced by "…" with the same rule
+   actions.py uses for expense fields (`_LONG_NUMBER`), the number right
+   after the literal word "ref" keeps its digits (the prompt has the model
+   put the reference there), and the line is cut at
+   `caps.max_image_shows_chars` (400). The prompt also tells the model not
+   to copy such numbers or a balance in the first place.
+
+`events.to_incoming` passes the description on as `image_shows`, so it is
+stored with the message and shown in its chat line as always.
+
+**What a reading does to the burst.** The trigger of a burst is its last
+bubble with words. For a business with the feature, a photo read as
+`receipt` counts as a bubble with words: a burst that is only a receipt
+photo is decided, and a typed line plus a receipt photo are decided once,
+with both in the chat block. A photo read as `other` stays history only;
+its few words are stored, so the model sees them as context later. Whether
+Jarvis was spoken to is decided exactly as before: a receipt is not a
+mention, so the router may answer `quiet`. In listen-only mode (`dry_run`)
+photos are read like every other decision is made.
+
+**Limits and cost.**
+- `caps.max_photo_reads_per_day` (40) per business, from its local
+  midnight, counted from the call log (`model_calls` rows with role
+  `photo_reader`, by `called_at`; a failed read counts). 0 switches
+  reading off, with no note. Over the cap a photo is not fetched.
+- The spending limits apply: the read goes through
+  `model.for_business(key)` (budget.py), is counted on the business's
+  total, and is refused at its limit or at the overall cap. A read whose
+  token counts are lost (a timeout, an unusable answer) is charged the
+  usual generous guess plus `GUESSED_IMAGE_TOKENS` (5000) for the picture.
+- Every read is a row in `model_calls` (role `photo_reader`, the message's
+  id, `at` the time of the message, `called_at` the moment of the read),
+  so the cost report, the detailed report and a recount of the spending
+  counter all see it.
+
+**When a photo is not read.** No address from WAHA, the fetch refused or
+failed, the file too large or not one of the four kinds, the model failed
+or answered nothing usable, a limit reached: the photo stays exactly what
+it was before the feature (history only, no description), the messages
+around it are decided as always, and ONE `attention` row of kind
+**`photo_unread`** is written, in Indonesian, with the message id and
+never an address. Two reasons are the same for every photo of a day ("WAHA
+gives no file", "daily limit reached"), so those are written once per
+business per day, not once per photo.
+
+**Once only.** The connection keeps one row per photo in its own table
+`wa_photos` (state.py): `state` `new` | `trying` | `receipt` | `other` |
+`unread`, the address until it was tried, and the description. `trying` is
+written before the fetch, so a photo is never read (and paid for) twice: a
+later round of the same burst, a second delivery, and a restart all find
+the outcome and reuse it; a row found as `trying` after a restart becomes
+`unread` with a note. The stored message in `wa_inbox` keeps its old
+shape, so an older version of the code still reads rows written by this
+one, and a photo kept before this version (no `wa_photos` row) is left
+alone. `WaMessage` (events.py) gained `media_url`, `media_mime`,
+`image_shows` and `photo_kind`; `from_dict` reads rows with fewer or more
+fields.
+
+**What is never kept.** The picture exists in memory for the one request.
+It is not written to disk, to the database or to the log, and the address
+of a picture is never logged, put in an error text or a note, or shown to
+a model.
+
+**The model client.** `ModelClient.complete` took one optional keyword,
+`images: list[tuple[str, bytes]] | None` ((kind of file, bytes)). The
+Claude client (`anthropic_client.with_images`) sends each as a base64
+`image` block before the text; a call without pictures builds the very
+request it built before (pinned in `tests/test_photo_reader.py`). The live
+client, the per-message meter and the budget wrapper pass pictures on and
+name the argument only when there are some. The Gemini client and the
+replay client refuse a picture with a clear ModelError and send nothing:
+a receipt is private data, and neither has a request shape for it. The
+scripted client records the pictures of a call under `"images"`.
+
+**Pretending.** `FakePhotoReader(script)` (photo_reader.py) answers from
+a list or a function with no model call; `Connection(..., photo_reader=)`
+takes it. In a simulator script a photo can carry
+`"photo": {"kind": "receipt", "text": "..."}`: for a business with the
+feature the description is made from it as the real reader's answer would
+be, and a photo of kind `other` with no caption is stored without being
+decided (`sim.history_only`).
+
+**Not proven yet** (needs a real WAHA and a real model; see
+docs/whatsapp-connection.md, "Photos"): whether WAHA gives an address for
+a picture at all on this tier and engine, the exact payload shape, the
+image request against the real API, how well the small model reads
+Indonesian bank screenshots, and what one photo costs.
+
 ## Prompt-size caps
 
 `settings.json` bounds what the model is shown. Stored data is never cut;
@@ -1179,6 +1309,10 @@ The connection is a thin adapter around the two calls above. Its contract:
   then counts a mention or a reply-to-Jarvis in any of those bubbles (see
   "Bursts"). A single message is a burst of one: just `handle`. Delivering
   a message twice is safe.
+- **Photos.** For a business with the `photos` feature the connection reads
+  a photo before the burst is decided and passes what it shows as
+  `image_shows`; a photo read as a receipt is the trigger like a bubble
+  with words (see "Photos"). The brain itself never fetches or sees a picture.
 - **Jarvis's own sent messages come back** from WhatsApp like any other
   message. Pass them through `handle` with a Jarvis sender id (one of the
   business's `jarvis.ids`). They are stored (so later prompts show what

@@ -6,6 +6,7 @@
     "researcher_query": "claude-haiku-5-5",
     "researcher": "claude-sonnet-5-6",
     "searcher": "claude-haiku-5-5",
+    "photo_reader": "claude-haiku-5-5",
     "judge": "claude-sonnet-5-6"
   },
   "effort": {
@@ -13,7 +14,8 @@
     "assistant": "medium",
     "sop_expert": "medium",
     "researcher_query": "low",
-    "researcher": "medium"
+    "researcher": "medium",
+    "photo_reader": "low"
   },
   "max_output_tokens": {
     "router": 2000,
@@ -22,6 +24,7 @@
     "researcher_query": 2000,
     "researcher": 8000,
     "searcher": 1500,
+    "photo_reader": 1200,
     "judge": 8000
   },
   "caps": {
@@ -44,7 +47,10 @@
     "max_search_results": 4,
     "max_search_result_chars": 300,
     "free_route": true,
-    "sqlite_busy_timeout_ms": 5000
+    "sqlite_busy_timeout_ms": 5000,
+    "max_photo_reads_per_day": 40,
+    "max_photo_bytes": 5000000,
+    "max_image_shows_chars": 400
   },
   "api": {"timeout_seconds": 240, "max_attempts": 3, "retry_wait_seconds": 2, "total_seconds": 500},
   "prices": {

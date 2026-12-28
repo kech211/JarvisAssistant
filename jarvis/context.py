@@ -19,7 +19,7 @@ class RegistryError(Exception):
 
 # Extras a business switches on with "features" in business.json. A business
 # that names none is sent exactly the prompts it was sent before they existed.
-KNOWN_FEATURES = ("expenses",)
+KNOWN_FEATURES = ("expenses", "photos")
 
 
 @dataclass(frozen=True)
@@ -47,7 +47,7 @@ class Business:
     specialists: tuple[str, ...]
     folder: Path
     private_terms: tuple[str, ...] = ()  # words that must never leave in a web search (see privacy.py)
-    features: tuple[str, ...] = ()  # opt-in extras, each one of KNOWN_FEATURES ("expenses")
+    features: tuple[str, ...] = ()  # opt-in extras, each one of KNOWN_FEATURES ("expenses", "photos")
 
     @property
     def tz(self) -> ZoneInfo:

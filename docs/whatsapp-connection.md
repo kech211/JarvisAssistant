@@ -14,7 +14,7 @@ outbox --(typing pause, gaps, limits)--> WAHA sendText / reaction
 | Rule | How |
 |---|---|
 | Only listed groups | A message is kept only when its group is in `listen_groups`. Everything else is dropped unread and unstored. Sends are checked again inside the WAHA client, which refuses any other group before a request is made. |
-| The WAHA server is never changed | The client can do five things: read the session status, send a text, send a reaction, start and stop "typing". It has no code to start, stop, restart, log out or configure a session or webhook. Listening uses WAHA's WebSocket, so no webhook is added. |
+| The WAHA server is never changed | The client can do these things: read the session status, read the people of a listed group, fetch a picture WAHA received (a file under `/api/files/` of the configured server only), send a text, send a reaction, start and stop "typing". It has no code to start, stop, restart, log out or configure a session or webhook. Listening uses WAHA's WebSocket, so no webhook is added. |
 | Reply only | Nothing is sent unless the brain wrote it to the outbox as the answer to a message. A reply older than 10 minutes is dropped, not sent late. |
 | Natural pacing | Waits for a pause in the group, a random first delay, a "typing" time that fits the length, a random gap between sends. No fixed times. |
 | Send limit | 20 an hour and 120 a day by default, replies and reactions together. |
@@ -23,8 +23,10 @@ outbox --(typing pause, gaps, limits)--> WAHA sendText / reaction
 | No doubles | A message WAHA delivers twice is handled once. A send that may have gone out (timeout, 5xx, crash mid-send) is never repeated. The only retry is when WAHA could not be reached at all, once. |
 
 Known limits today: messages written while Jarvis was not listening are
-reported as a gap but not fetched afterwards; photos and voice notes without
-text are stored as history only; edits and deletions are ignored.
+reported as a gap but not fetched afterwards; voice notes without text, and
+photos without text in a business that has not switched photo reading on,
+are stored as history only (see "Photos" below); edits and deletions are
+ignored.
 
 ## Settings
 
@@ -154,6 +156,66 @@ bundle that cannot be opened or unpacked changes nothing and shows as
 
 At start and once a day the log also prints the model costs per role
 (numbers only), the same table as `python -m jarvis.costs`.
+
+## Photos
+
+For a business with `"features": ["photos"]` in its business.json, Jarvis
+reads each photo a member posts, once, with a small vision model, and a
+photo that is a proof of payment (a transfer screenshot, a shop receipt) is
+decided like a typed line. The design is in DESIGN.md, "Photos". This part
+is about WAHA.
+
+**What WAHA must provide.** Two things, neither of which Jarvis can set
+(the connection never configures WAHA):
+
+1. In the `message.any` event of a photo, `payload.hasMedia` is `true` and
+   `payload.media` is an object with `url` (where the file can be fetched)
+   and `mimetype`, for example
+   `{"url": "http://localhost:3000/api/files/<session>/<id>.jpeg", "mimetype": "image/jpeg"}`.
+   Any other shape counts as "no address".
+2. A `GET` of that address's path on the configured `WAHA_URL`, with the
+   `X-Api-Key` header, answers with the file. The host WAHA puts in the
+   address is ignored (it is often `localhost:3000`, WAHA's own view), and
+   only paths under `/api/files/` are ever asked for. WAHA must therefore
+   be set to download and keep the media of incoming messages long enough
+   for Jarvis to fetch it: the group's pause (about 6 seconds) plus the
+   time the worker needs, normally under a minute.
+
+**UNVERIFIED until the first live photo.** None of this has been seen
+against the real server. Two things in particular are not known:
+
+- whether the WAHA **Core** tier with the **NOWEB** engine downloads media
+  and puts a `url` in the event at all. On some tiers and settings media
+  download is off or limited, and then `payload.media` is missing or has
+  no `url`;
+- whether the payload has exactly the shape above. It is read from WAHA's
+  documentation, not from a recorded event.
+
+**What you will see if WAHA gives no address.** Nothing breaks and nothing
+is lost: the photo is stored as history, as before the feature. On the
+owner's page, under "foto tidak terbaca" (attention kind `photo_unread`),
+one note per business per day says "WhatsApp (WAHA) tidak memberikan berkas
+fotonya, jadi foto tidak bisa dibaca Jarvis (<date>) ...". No model call is
+made and nothing is spent. If the address is there but the fetch fails, the
+log says `a photo could not be fetched: WAHA answered 404 to GET media
+file` (or 401, or "could not be reached"), never with the address, and the
+page gets one `photo_unread` note for that photo. A photo that was read
+shows up in the log as `a photo was read (receipt)` or `(other)`.
+
+**To check on the first live photo:** post one transfer screenshot in the
+group of a business with the feature and look for exactly one of: the
+line `a photo was read (...)` in the log and a `photo_reader` row in the
+cost report; or a `photo_unread` note on the page. At the start the log
+names the businesses whose photos are read ("Photos are read for: ...").
+
+**Limits.** At most `caps.max_photo_reads_per_day` (40) reads per business
+per day and `caps.max_photo_bytes` (5 MB) per picture, both in
+settings.json; the spending cap below applies to photo reads like to every
+other model call. A photo is tried once, also across a restart. The
+picture is never written to disk, to the data file or to the log.
+
+**Switching it off.** Take `"photos"` out of the business's `features` and
+restart; or set `caps.max_photo_reads_per_day` to 0.
 
 ## The spending cap
 

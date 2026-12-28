@@ -185,10 +185,16 @@ class GeminiClient:
         self.no_thinking: set[tuple[str, str]] = set()  # (model, level) refused, then answered without it
         self.requests = 0  # every HTTP request sent, the fallback ones and the retries included
 
-    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any],
+                 images: list[tuple[str, bytes]] | None = None) -> ModelReply:
         model = self._settings.models.get(role)
         if not model:
             raise ModelError(f"settings.json has no model for role '{role}'")
+        if images:
+            # Not built, on purpose: a photo of a receipt is private data, and this client has no
+            # request shape for pictures. Name a Claude model for the role in settings.json.
+            from jarvis.models import no_pictures
+            raise no_pictures(f"the Gemini client (role '{role}')")
         key = os.environ.get(KEY_VARIABLE, "").strip()
         if not key:
             raise ModelError(f"Gemini [key] {NO_KEY}")

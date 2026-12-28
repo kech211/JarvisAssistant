@@ -16,22 +16,45 @@ import json
 import logging
 import random
 import threading
+from dataclasses import replace
 import time
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from jarvis import photo_reader
 from jarvis.context import Registry
 from jarvis.pipeline import Jarvis
+from jarvis.settings import DEFAULT_CAPS
+from jarvis.types import ModelError, ModelReply
 from jarvis.whatsapp import events, learn, ws
 from jarvis.whatsapp.config import Config, ConfigError
 from jarvis.whatsapp.sender import Sender
 from jarvis.whatsapp.state import State
 from jarvis.whatsapp.status import read_status
+from jarvis.whatsapp.waha import MediaRefused, WahaError
 
 log = logging.getLogger("jarvis.whatsapp")
 
+PHOTOS = "photos"  # the feature in business.json that lets Jarvis read photos
+PHOTO_UNREAD = "photo_unread"  # the attention kind for a photo that was not read
+# Why a photo was not read, as the owner reads it on the page (their language; never an address).
+_TYPE_IT = " Kalau itu bukti bayar, tulis jumlahnya di grup supaya tercatat"
+PHOTO_NOTES = {
+    "no_url": "WhatsApp (WAHA) tidak memberikan berkas fotonya, jadi foto tidak bisa dibaca Jarvis ({day})."
+              " Selama ini terjadi, foto di grup ini tidak dibaca." + _TYPE_IT,
+    "daily_cap": "Batas baca foto per hari ({cap} foto) sudah tercapai pada {day}. Foto berikutnya tidak dibaca"
+                 " sampai besok." + _TYPE_IT,
+    "download": "Foto tidak bisa diambil dari WAHA, jadi tidak dibaca." + _TYPE_IT,
+    "too_large": "Foto terlalu besar atau alamatnya ditolak, jadi tidak diambil dan tidak dibaca." + _TYPE_IT,
+    "unsupported": "Berkas ini bukan gambar yang bisa dibaca (hanya JPEG, PNG, WebP, GIF), jadi tidak dibaca." + _TYPE_IT,
+    "budget": "Batas biaya AI sudah tercapai, jadi foto tidak dibaca." + _TYPE_IT,
+    "model": "Jarvis gagal membaca foto ini." + _TYPE_IT,
+    "interrupted": "Jarvis berhenti di tengah membaca foto ini. Foto tidak dibaca ulang." + _TYPE_IT,
+    "error": "Foto tidak bisa dibaca karena ada gangguan di Jarvis." + _TYPE_IT,
+}
+ONCE_A_DAY = ("no_url", "daily_cap")  # the same for every photo of that day: one note, not one per photo
 
 
 class Intake:
@@ -153,10 +176,15 @@ def listen(cfg: Config, intake: Intake, waha: Any, stop: threading.Event,
 
 class Connection:
     def __init__(self, jarvis: Jarvis, cfg: Config, waha: Any, db_path: Any, now: Callable[[], float] = time.time,
-                 sleep: Callable[[float], None] = time.sleep, rng: Any = None, learn_names: Any = ()):
+                 sleep: Callable[[float], None] = time.sleep, rng: Any = None, learn_names: Any = (),
+                 photo_reader: Any = None):
         """`db_path` is the same SQLite file the brain uses (a real file, not ":memory:").
         `learn_names`: people who may still be learned from the code words
-        while Jarvis runs, as long as they have no id yet."""
+        while Jarvis runs, as long as they have no id yet.
+        `photo_reader`: what reads a photo, `read(model, data, mime)`. Left
+        out, the real one (jarvis/photo_reader.py) is made when a photo first
+        needs it. Tests and the simulator pass a fake."""
+        self._photo_reader = photo_reader
         self._learn_names = {str(n).strip().lower() for n in learn_names if str(n).strip()}
         self.jarvis, self.cfg, self.waha, self.db_path, self.now = jarvis, cfg, waha, db_path, now
         self.state = state = State(db_path)
@@ -164,6 +192,10 @@ class Connection:
         self._map_groups()
         self.sender = Sender(cfg, state, waha, self._attention, sleep, self.rng, self.now)
         self._signal_written = float("-inf")
+        reading = sorted({b.key for b in self._business.values() if PHOTOS in b.features})
+        if reading:
+            log.info("Photos are read for: %s (at most %s a day each).", ", ".join(reading),
+                     jarvis.settings.caps.get("max_photo_reads_per_day", DEFAULT_CAPS["max_photo_reads_per_day"]))
         started = self.now()
         notes = state.status()
         beat = notes.get("heartbeat_at")
@@ -286,7 +318,13 @@ class Connection:
             return
         own = lambda m: m.from_me or m.sender_id in business.jarvis_ids
         human = [r for r in rows if not own(r["message"])]
-        worded = [r for r in human if r["message"].text.strip()]
+        if PHOTOS in business.features:
+            # Before anything is decided: a photo nobody described yet is read, once.
+            for row in human:
+                self._read_photo(business, row)
+        # A bubble "with words": typed text, or (only where photos are read) a photo that
+        # turned out to be a proof of payment. Its description stands in for the words.
+        worded = [r for r in human if r["message"].text.strip() or r["message"].photo_kind == "receipt"]
         trigger = worded[-1]["id"] if worded else None
         spoken_to = any(events.is_mention(r["message"], business.jarvis_ids, business.jarvis_names) for r in human)
         for row in rows:
@@ -321,6 +359,122 @@ class Connection:
                                 "a message could not be stored after three tries", msg.short_id)
                 continue
             self.state.finish_inbox(row["id"], "done")
+
+    # --- photos ---------------------------------------------------------------
+    def _read_photo(self, business: Any, row: dict[str, Any]) -> None:
+        """Read the photo of one stored message, when there is one to read,
+        and put what it shows on the message (`image_shows`, `photo_kind`).
+
+        Whatever happens here, the message goes on as it always did: a
+        photo that is not read stays history only, with one note for the
+        owner. A photo is tried once and the outcome is kept (wa_photos),
+        so neither a later round nor a restart reads it again."""
+        msg: events.WaMessage = row["message"]
+        photo = row.get("photo")
+        if msg.kind != "photo" or photo is None or photo["state"] not in ("new", "trying"):
+            return  # not a photo, kept by an older version, or already read or given up on
+        if business.member_by_sender(msg.sender_id) is None:
+            return  # someone off the roster: stored with a note as always, never paid for
+        if msg.media_mime and not msg.media_mime.startswith("image/"):
+            return  # a video or a document: not a photo, and nothing new to report
+        key = (msg.group_id, msg.short_id)
+        try:
+            if photo["state"] == "trying":
+                why = "interrupted"  # the program stopped in the middle; it may have been paid for already
+            else:
+                why = self._try_photo(business, row)
+        except Exception as err:  # a photo must never cost the message
+            log.error("a photo could not be read (%s)", type(err).__name__)  # the name only: a text could hold the address
+            why = "error"
+        if why is None:
+            return
+        try:
+            self.state.photo_done(*key, "unread")
+            if why != "off":  # reading is switched off in settings: nothing to tell anyone
+                self._photo_note(business, why, msg)
+        except Exception as err:
+            log.error("could not record that a photo was not read (%s)", type(err).__name__)
+
+    def _try_photo(self, business: Any, row: dict[str, Any]) -> str | None:
+        """Fetch and read. None when the photo was read (the row then holds
+        the description), else the reason it was not (a key of PHOTO_NOTES, or "off")."""
+        msg: events.WaMessage = row["message"]
+        key = (msg.group_id, msg.short_id)
+        caps = self.jarvis.settings.caps
+        cap = int(caps.get("max_photo_reads_per_day", DEFAULT_CAPS["max_photo_reads_per_day"]))
+        if cap <= 0:
+            return "off"
+        if not msg.media_url:
+            return "no_url"
+        start, end = self._local_day(business)
+        if self.state.photo_reads_between(business.key, start, end) >= cap:
+            return "daily_cap"
+        self.state.photo_trying(*key, self.now())  # from here on it is never tried again
+        try:
+            data = self.waha.download_media(
+                msg.media_url, int(caps.get("max_photo_bytes", DEFAULT_CAPS["max_photo_bytes"])))
+        except MediaRefused as err:
+            log.warning("a photo was not fetched: %s", err)
+            return "too_large"
+        except WahaError as err:
+            log.warning("a photo could not be fetched: %s", err)
+            return "download"
+        if self._photo_reader is None:
+            self._photo_reader = photo_reader.PhotoReader(self.jarvis.root, self.jarvis.settings)
+        model = self.jarvis.model
+        # The same spending limits as every other call of this business (see budget.py).
+        model = model.for_business(business.key) if hasattr(model, "for_business") else model
+        bs = self.jarvis.store.for_business(business.key)
+        called = datetime.fromtimestamp(self.now(), tz=timezone.utc)
+        started = time.monotonic()
+        used, ok, why, reading = None, False, None, None
+        attempts = seconds = None
+        try:
+            reading = self._photo_reader.read(model, data, msg.media_mime)
+            used, ok = reading.reply, True
+        except photo_reader.Unreadable as err:
+            log.warning("a photo was not read: %s", err)
+            return "unsupported"  # no call was made: nothing to log or count
+        except ModelError as err:
+            log.warning("a photo could not be read: %s", err)
+            used, attempts, seconds = getattr(err, "usage", None), getattr(err, "attempts", None), getattr(err, "seconds", None)
+            why = "budget" if "spending limit" in str(err) else "model"
+        finally:
+            del data  # the picture is gone from memory as soon as the request is over
+        if used is not None or why is not None:  # a fake reader makes no call and logs none
+            used = used if isinstance(used, ModelReply) else ModelReply(data={})
+            bs.log_model_call(
+                message_id=msg.short_id, role=photo_reader.ROLE,
+                model=used.model or self.jarvis.settings.models.get(photo_reader.ROLE, ""),
+                input_tokens=used.input_tokens, output_tokens=used.output_tokens, cached_tokens=used.cached_tokens,
+                cache_write_tokens=used.cache_write_tokens, ok=ok,
+                at=datetime.fromtimestamp(msg.sent_at, tz=timezone.utc).isoformat(timespec="seconds"),
+                attempts=attempts or used.attempts or 1,
+                seconds=seconds or used.seconds or round(time.monotonic() - started, 3),
+                called_at=called.isoformat(timespec="seconds"))
+        if reading is None:
+            return why
+        self.state.photo_done(*key, reading.kind, reading.text)
+        row["message"] = replace(msg, image_shows=reading.text, photo_kind=reading.kind, media_url=None)
+        log.info("a photo was read (%s)", reading.kind)
+        return None
+
+    def _local_day(self, business: Any) -> tuple[datetime, datetime]:
+        """Today in the business's own time zone, from its midnight to the next."""
+        start = datetime.fromtimestamp(self.now(), tz=business.tz).replace(hour=0, minute=0, second=0, microsecond=0)
+        return start, start + timedelta(days=1)
+
+    def _photo_note(self, business: Any, why: str, msg: events.WaMessage) -> None:
+        """One note for the owner's page about a photo that was not read."""
+        day = self._local_day(business)[0]
+        cap = int(self.jarvis.settings.caps.get("max_photo_reads_per_day", DEFAULT_CAPS["max_photo_reads_per_day"]))
+        detail = PHOTO_NOTES[why].format(day=f"{day:%d-%m-%Y}", cap=cap)
+        bs = self.jarvis.store.for_business(business.key)
+        if why in ONCE_A_DAY and bs.has_attention(PHOTO_UNREAD, detail):
+            return
+        if why not in ONCE_A_DAY and bs.has_attention_for(PHOTO_UNREAD, msg.short_id):
+            return
+        self._attention(business.key, PHOTO_UNREAD, detail, msg.short_id)
 
     def _report_gaps(self) -> None:
         for gap in self.state.gaps():

@@ -97,7 +97,8 @@ WORDS = {
                   "routine_missed": "rutin terlewat", "routines_unreadable": "daftar rutin tidak terbaca",
                   # from the WhatsApp connection
                   "send_failed": "gagal kirim", "reply_not_sent": "balasan tidak terkirim",
-                  "connection_gap": "sempat terputus", "message_not_stored": "pesan tidak tersimpan"},
+                  "connection_gap": "sempat terputus", "message_not_stored": "pesan tidak tersimpan",
+                  "photo_unread": "foto tidak terbaca"},
         "months": ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"],
     },
     "en": {
@@ -155,7 +156,8 @@ WORDS = {
                   "knowledge_gap": "Jarvis did not know",
                   "routine_missed": "routine missed", "routines_unreadable": "routine list unreadable",
                   "send_failed": "sending failed", "reply_not_sent": "reply not sent",
-                  "connection_gap": "was disconnected", "message_not_stored": "message not stored"},
+                  "connection_gap": "was disconnected", "message_not_stored": "message not stored",
+                  "photo_unread": "photo not read"},
         "months": ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
     },
 }

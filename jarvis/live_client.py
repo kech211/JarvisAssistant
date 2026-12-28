@@ -72,8 +72,11 @@ class LiveClient:
         self._settings = settings
         self._anthropic, self._gemini = anthropic, gemini  # tests pass fakes here
 
-    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
-        return self._client_for(role).complete(role=role, system=system, user=user, schema=schema)
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any],
+                 images: list[tuple[str, bytes]] | None = None) -> ModelReply:
+        # Pictures are only named when there are some, so a call without them is made exactly as before.
+        more = {"images": images} if images else {}
+        return self._client_for(role).complete(role=role, system=system, user=user, schema=schema, **more)
 
     def _client_for(self, role: str) -> ModelClient:
         if is_gemini(self._settings.models.get(role)):

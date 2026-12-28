@@ -71,14 +71,17 @@ class _Meter:
         self._models = models or {}  # role -> model id, to name the model of a call that failed
         self.calls = self.input_tokens = self.output_tokens = 0
 
-    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any],
+                 images: list[tuple[str, bytes]] | None = None) -> ModelReply:
         if self.calls >= self._cap:
             raise BudgetExceeded(f"call budget of {self._cap} per message reached before '{role}'")
         self.calls += 1
         # `started` times the call; `called` is the moment on the real clock, for the call log.
         started, called = _stopwatch(), _moment()
         try:
-            answer = self._model.complete(role=role, system=system, user=user, schema=schema)
+            # Pictures are only named when there are some: no specialist sends any today.
+            more = {"images": images} if images else {}
+            answer = self._model.complete(role=role, system=system, user=user, schema=schema, **more)
         except Exception as err:
             # A failed call is logged too. When the model did answer (cut off,
             # not JSON) the client hangs what it cost on the error as `usage`,
