@@ -109,8 +109,11 @@ def apply(*, mentioned: bool, applied: list[AppliedAction], rejected: list[dict]
             said = _ack_line(rest)
             line = " ".join(facts)
             line = f"{said}. {line}" if said else line
-            # `not_owed` actions are among the rejected ones, and were just explained.
-            failed = len(rejected) > len(not_owed)
+            # `not_owed` actions are among the rejected ones, and were just explained
+            # (once, also when the answer named the same entry twice).
+            explained = {e.id for e in not_owed}
+            failed = any(r.get("type") != "reimburse_expense" or r.get("expense_id") not in explained
+                         for r in rejected)
             return _cut(Reply("answer", f"{line} {SOMETHING_FAILED}" if failed else line), max_chars)
         if closed_something:
             return _cut(Reply("ack", _ack_line(rest)), max_chars)

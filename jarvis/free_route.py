@@ -224,18 +224,27 @@ def _answer_expense_list(business: Business, store: BusinessStore, sender: Membe
 
 
 # --- what is still owed (reimbursement; same feature) -------------------------
-# "yang belum diganti berapa", "belum direimburse apa aja", "utang reimburse ke Rini berapa",
-# "rekap reimburse". With a member's name: that member's list. Anything else (a period, an
-# amount, a second name, "sudah diganti" as a statement) is not matched and goes to the model.
-_PAID_BACK = "(diganti|direimburse|di reimburse|dibalikin)"
+# "belum direimburse apa aja", "uang yang belum diganti berapa", "yang belum dibayar balik
+# berapa", "utang reimburse ke Rini berapa", "utang ke Rini berapa", "rekap reimburse". With a
+# member's name: that member's list.
+# The fixed answer is only given when the question has a money word. "diganti" and "dibalikin"
+# alone also mean "replaced" and "returned" (this may be a business that swaps cables and
+# cameras): "yang belum diganti apa aja?" can ask about goods, so it goes to the model. So does
+# anything else: a period, an amount, a second name, "sudah diganti" as a statement.
+_REIMBURSED = "(direimburse|di reimburse|dibayar balik)"  # only ever said of money
+_PAID_BACK = f"(diganti|dibalikin|{_REIMBURSED[1:-1]})"  # of money only after "uang"
+_REIMBURSE = "(reimburse|reimbursement)"
 _ASK = f"({_HOW_MUCH}|apa( aja)?)"
 _TO = r"( (ke|kepada|buat|untuk)? ?(?P<name{n}>[\w ]+?))?"
 _OWED = re.compile(
-    rf"(yang )?belum {_PAID_BACK}{_TO.format(n=1)} {_ASK}"
-    rf"|{_ASK} (aja )?yang belum {_PAID_BACK}{_TO.format(n=2)}"
-    rf"|(utang|hutang|total|sisa) reimburse{_TO.format(n=3)}( {_HOW_MUCH})?"
-    rf"|reimburse{_TO.format(n=4)} (yang belum )?{_HOW_MUCH}"
-    rf"|rekap reimburse{_TO.format(n=5)}")
+    rf"(yang )?belum {_REIMBURSED}{_TO.format(n=1)} {_ASK}"
+    rf"|{_ASK} (aja )?yang belum {_REIMBURSED}{_TO.format(n=2)}"
+    rf"|(uang|duit) (yang )?belum {_PAID_BACK}{_TO.format(n=6)} {_ASK}"
+    rf"|{_ASK} (aja )?(uang|duit) (yang )?belum {_PAID_BACK}{_TO.format(n=7)}"
+    rf"|(utang|hutang|total|sisa) {_REIMBURSE}{_TO.format(n=3)}( {_HOW_MUCH})?"
+    rf"|(utang|hutang) (ke|kepada|buat|untuk) (?P<name8>[\w ]+?)( {_HOW_MUCH})?"  # a debt to a person
+    rf"|{_REIMBURSE}{_TO.format(n=4)} (yang belum )?{_HOW_MUCH}"
+    rf"|rekap {_REIMBURSE}{_TO.format(n=5)}")
 _ME = {"aku", "saya", "ku", "gue", "gw"}
 
 

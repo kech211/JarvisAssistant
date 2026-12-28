@@ -104,6 +104,7 @@ WORDS = {
                   "expense_same_ref": "nomor referensi sama, jumlah beda",
                   "expense_payer_unknown": "pembayar bukan anggota",
                   "expense_reimbursed_changed": "sudah diganti, lalu diubah",
+                  "expense_payback_dropped": "transfer ganti uang, tidak dicatat",
                   "page_expenses_unreadable": "buku pengeluaran tidak terbaca"},
         # the expenses tab (only drawn when a business has the "expenses" feature)
         "tab_expenses": "Pengeluaran", "exp_title": "Pengeluaran",
@@ -188,6 +189,7 @@ WORDS = {
                   "expense_same_ref": "same reference, other amount",
                   "expense_payer_unknown": "payer is not a member",
                   "expense_reimbursed_changed": "paid back, then changed",
+                  "expense_payback_dropped": "pay-back transfer, not recorded",
                   "page_expenses_unreadable": "expense book unreadable"},
         "tab_expenses": "Expenses", "exp_title": "Expenses",
         "exp_how_to": "Filled in by Jarvis from the chat. Tick \"Void\" when an entry is wrong: it is cancelled and no longer counted. Tick \"Paid back\" when the member who paid with their own money got it back. Jarvis reads the tick within about a minute.",

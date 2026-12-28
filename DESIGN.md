@@ -1106,7 +1106,7 @@ paid back; who is owed is decided by code.
 - Data: `Expense.reimburse_to` (the member who is owed this amount back,
   or null when nobody is) and `Expense.reimbursed_at` (ISO time it was
   paid back; null: still owed). Rows written before the columns existed
-  have both null: nobody is owed for them.
+  have both null, until the one-off backfill below.
 - business.json may name `"pays_from_business": ["Name", ...]`
   (`Business.pays_from_business`): the members whose payments normally
   come out of the business's own money (the finance people). A name that
@@ -1131,14 +1131,43 @@ paid back; who is owed is decided by code.
   stay whatever else changes; a changed amount or payer is allowed and
   writes an `attention` row `expense_reimbursed_changed`; a `reimburse`
   that would change who is owed is rejected. `reimbursed: "none"` takes
-  the paid-back mark off again and touches nothing else (any other value
-  is rejected: marking is `reimburse_expense`'s job).
+  the paid-back mark off again (any other value is rejected: marking is
+  `reimburse_expense`'s job). Who is owed stays, with one exception: when
+  `reimburse_to` is no longer the payer (the payer was corrected while the
+  entry counted as paid back), the rule is applied again for the present
+  payer; a `reimburse` "yes"/"no" in the same action decides instead.
 - `reimburse_expense` (one action per expense): the id must exist
   (else rejected); a void expense is rejected; an expense with no
   `reimburse_to` is rejected ("nobody is owed for E3"); one that is
   already paid back is ignored. Otherwise `reimbursed_at` becomes the
   time of the trigger message, with a line in `expense_history` (action
-  `reimburse_expense`) and the handled note `reimbursed E<n>`.
+  `reimburse_expense`) and the handled note `reimbursed E<n>`. The same
+  entry named twice by one answer is marked once; the repeat is a plain
+  no-op and nothing is said about it.
+- A pay-back is not a second expense. Before the first action of an
+  answer is applied, code reads which entries its `reimburse_expense`
+  actions will mark. A `new_expense` of that answer whose amount equals
+  one of them, or all of them together, is ignored whatever the order of
+  the actions (the model recorded the transfer that paid the member
+  back), and an `attention` row `expense_payback_dropped` says so. Known
+  limit: a real purchase of exactly that amount reported in the same
+  answer is dropped too; the note tells the owner to record it again.
+- A repeat of an entry (`Duplicate`: the receipt of a typed line) that
+  says `reimburse` "yes"/"no" teaches the existing entry who is owed, by
+  the rule and with a history line (`update_expense`), unless it was
+  paid back already.
+- The backfill, once per business with the feature
+  (`pipeline.backfill_reimburse`, run when `Jarvis` is made, so at every
+  start of the WhatsApp program and of the simulator): every `ok`
+  expense in the book at that moment with no `reimburse_to` and no
+  `reimbursed_at` gets `reimburse_to` by the rule (nothing said about
+  whose money), through `change_expense`, action `backfill_reimburse`,
+  by "Jarvis". That it ran is kept in the data file, table `done_once`
+  (business, key, at), written in the same transaction; the table is
+  made the first time it is needed, so a file with no such business is
+  not changed, and an older version of the code ignores it. Entries
+  written afterwards are never touched. One line is printed with the
+  count only.
 - Totals: `BusinessStore.expenses_owed(to=None)` and `owed_totals()`
   count only entries that are `ok`, name `reimburse_to` and have no
   `reimbursed_at`. A void expense is owed to nobody. What was spent
@@ -1153,14 +1182,22 @@ paid back; who is owed is decided by code.
   for one nobody is owed for "Tidak ada yang perlu diganti untuk: …"
   (`Applied.already_reimbursed`, `Applied.not_owed`, read by the reply
   policy like `duplicates`).
-- The free route (rule `expenses_owed`): "yang belum diganti berapa",
-  "belum direimburse apa aja", "rekap reimburse", "utang reimburse
-  berapa" give the sum still owed and one line per person, largest first;
-  with one member's name ("utang reimburse ke Rini berapa", "rekap
-  reimburse Rini", "reimburse aku berapa") that member's entries, oldest
-  first, at most 15, then "+N lagi". A second name, a period, a name that
-  is no member, a tagged person, or a statement ("yang kabel sudah
-  diganti"): no match, the model answers.
+- The free route (rule `expenses_owed`) answers only a question with a
+  money word: "belum direimburse apa aja", "uang yang belum diganti
+  berapa", "yang belum dibayar balik berapa", "rekap reimburse", "utang
+  reimburse berapa" give the sum still owed and one line per person,
+  largest first; with one member's name ("utang reimburse ke Rini
+  berapa", "utang ke Rini berapa", "rekap reimburse Rini", "reimburse
+  aku berapa") that member's entries, oldest first, at most 15, then
+  "+N lagi". "diganti" and "dibalikin" alone also mean "replaced" and
+  "returned": "yang belum diganti apa aja?" may ask about cables, so it
+  is no match and the model answers. So does a second name, a period, a
+  name that is no member, a tagged person, or a statement ("yang kabel
+  sudah diganti").
+- The prompt (prompts/parts/expense_actions.md) says the same of
+  "ganti": about a thing that was swapped it is never a pay-back and
+  never an expense; a pay-back needs money words. And "beli kabel 150rb,
+  reimburse ke <person>" names the payer: that person paid and is owed.
 - The page: PAGE.md, "The expenses tab".
 - Known limits: nothing is paid back in part (an entry is owed or it is
   not); a payment back to a member is not itself an expense and is not

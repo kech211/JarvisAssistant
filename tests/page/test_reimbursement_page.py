@@ -7,12 +7,16 @@ demo-teknik: Bayu is the owner, Rini buys, Joko is the finance person.
 
 from dataclasses import replace
 from datetime import timedelta
+from urllib.parse import quote
+
+import pytest
 
 from jarvis.page.config import WORDS, PageConfig
 from jarvis.page.expenses import wide_tabs
 from jarvis.page.google_sheet import GoogleSheet, cell_data
 from jarvis.page.model import (CHECKBOX, EXPENSE_COLUMNS, E_AMOUNT, E_BUSINESS, E_BUSINESS_BEFORE, E_ID, E_REIMBURSED,
                                E_REIMBURSE_TO, E_VOID, TEXT, RowTag)
+from jarvis.page.sheet import SheetError
 from jarvis.page.sync import sync_once
 from jarvis.page.view import draw
 from tests.page.conftest import stamp
@@ -302,6 +306,54 @@ def test_a_tick_on_a_row_drawn_before_the_feature_is_still_read(many):
 
 
 # --- Google -------------------------------------------------------------------------
+
+def test_a_tab_is_never_read_wider_than_its_grid(solo):
+    google = PretendGoogle({"Hari ini": 1, TAB: 5, "Sempit": 7}, {}, columns={TAB: 12, "Sempit": 4})
+    sheet = GoogleSheet("sheet-id", google, wide={TAB: 14})
+    sheet.read()  # Google would refuse A:N here
+    assert "gridProperties.columnCount" in google.calls[0][1]
+    url = google.calls[1][1]
+    assert f"ranges='{TAB}'!A:L" in url and "ranges='Sempit'!A:D" in url and "ranges='Hari ini'!A:I" in url
+    google.columns[TAB] = 26  # wider than wanted: only the columns Jarvis uses
+    sheet.read()
+    assert f"ranges='{TAB}'!A:N" in google.calls[-1][1]
+    # The pretend Google does refuse what is wider than the grid.
+    google.columns[TAB] = 12
+    with pytest.raises(SheetError, match="exceeds grid limits"):
+        google("GET", f"x/values:batchGet?ranges={quote(chr(39) + TAB + chr(39) + '!A:N', safe='')}", None)
+
+
+def test_with_no_wide_tab_the_tab_list_is_asked_for_as_before():
+    google = PretendGoogle({"Hari ini": 1}, {}, columns={"Hari ini": 26})
+    GoogleSheet("sheet-id", google).read()
+    assert google.calls[0][1].endswith("?fields=sheets.properties(sheetId,title)")
+    assert "ranges='Hari ini'!A:I" in google.calls[1][1]
+
+
+def test_a_twelve_column_tab_in_google_is_read_widened_and_redrawn_in_one_round(solo):
+    """The first round after the two columns were added: the tab in the Sheet
+    is 12 columns wide, as the code before drew it."""
+    e = solo.spend(solo.teknik, 100000, "bensin", "2027-01-05", paid_by="Rini", reimburse_to="Rini")
+    page = draw(solo.registry, solo.store, solo.now, solo.config, draw_id="d0")
+    values = {tab.name: tab.values() for tab in page}
+    values[TAB] = [row[:12] for row in values[TAB] if not RowTag.parse(row[0])] + [old_row(e)]
+    google = PretendGoogle({tab.name: n + 1 for n, tab in enumerate(page)}, values, columns={TAB: 12})
+    sheet = GoogleSheet("sheet-id", google, wide=wide_tabs(solo.registry, solo.config))
+    report = sync_once(solo.registry, solo.store, sheet, solo.now + timedelta(minutes=1), solo.config,
+                       new_id=lambda: "d1")
+    assert report.error is None and report.wrote
+    assert f"ranges='{TAB}'!A:L" in next(url for _, url, _ in google.calls if "batchGet" in url)
+    assert google.columns[TAB] == EXPENSE_COLUMNS
+    drawn = next(row for row in google.values[TAB] if RowTag.parse(row[0]))
+    assert len(drawn) == EXPENSE_COLUMNS and drawn[E_REIMBURSE_TO] == "Rini" and drawn[E_REIMBURSED] is False
+    # The round after: the tab is read whole, and a tick in the new column is taken.
+    drawn[E_REIMBURSED] = True
+    again = sync_once(solo.registry, solo.store, sheet, solo.now + timedelta(minutes=2), solo.config,
+                      new_id=lambda: "d2")
+    assert again.error is None and [a["expense_id"] for a in again.applied] == ["E1"]
+    assert f"ranges='{TAB}'!A:N" in [url for _, url, _ in google.calls if "batchGet" in url][-1]
+    assert solo.teknik.get_expense("E1").reimbursed_at
+
 
 def test_the_tab_is_read_and_made_fourteen_columns_wide(solo):
     solo.spend(solo.teknik, 250000, "kabel", "2027-01-05", paid_by="Rini", reimburse_to="Rini")

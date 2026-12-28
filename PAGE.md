@@ -239,9 +239,13 @@ Tanggal | Keterangan     | Jumlah    | Kategori | Dibayar oleh | Dibayar ke     
   reimbursement columns). `python -m jarvis.page` tells the Google Sheet
   reader so (`GoogleSheet(wide=...)`, from `EXPENSE_COLUMNS` in
   model.py), which changes the range read for this one tab only: `A:N`.
-  The first round after the change reads the 12-column tab at `A:N`,
+  No tab is read wider than its grid: with a wide tab, the request that
+  lists the tabs also asks each tab's `gridProperties.columnCount`, and
+  the range is the smaller of the two (a tab Google gives no width for is
+  read as before; with no wide tab the request is unchanged). So the
+  first round after the change reads the 12-column tab at `A:L`,
   finds it different from what it would draw, and redraws it 14 wide in
-  the usual single write. A tick the owner put on a 12-column row just
+  the usual single write; the round after reads `A:N`. A tick the owner put on a 12-column row just
   before is still read: such a row's tag has no `"cols"` in its base, so
   its "Bisnis" cell is looked for where it stood then.
 
@@ -297,17 +301,19 @@ it and the tab keeps its last drawing; the fault is logged with its
 traceback and one note of kind `page_expenses_unreadable` is written for
 each business with the feature, once per distinct fault. The notes tab
 also has words for the notes the expense book itself writes:
-`expense_same_ref`, `expense_payer_unknown` and
-`expense_reimbursed_changed` (DESIGN.md, "Expenses").
+`expense_same_ref`, `expense_payer_unknown`,
+`expense_reimbursed_changed` and `expense_payback_dropped` (DESIGN.md,
+"Expenses" and "Reimbursement").
 
 To see it without Google: `python -m jarvis.page preview --demo --expenses`
 (pretend expenses, the feature switched on for the picture only).
 
 Not proven on a real Sheet yet: the number format of "Jumlah", the tick box
 in the eleventh column, and making the tab in a Sheet that has only the
-default "Sheet1". And since the two reimbursement columns: reading a tab that is still 12 columns
-wide at `A:N` in the first round after the change (Google is expected to
-answer with the columns that exist), the redraw from 12 to 14 columns, and
+default "Sheet1". And since the two reimbursement columns: that Google returns
+`gridProperties.columnCount` for the `fields` asked (the pretend Google in
+the tests refuses a range wider than the grid, so the code does not lean
+on Google being lenient), the redraw from 12 to 14 columns, and
 the tick box in the thirteenth column turning into the text "✓ 28 Des"
 (the write clears the cell's tick-box rule, as it does for every cell it
 redraws).

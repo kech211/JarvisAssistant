@@ -383,6 +383,25 @@ class BusinessStore:
             r["after"] = json.loads(r["after"]) if r["after"] else None
         return [r for r in rows if task_id is None or r["task_id"] == task_id]
 
+    # --- things done once per business -------------------------------------
+    # Table `done_once` (business, key, at). It is made the first time something is remembered
+    # in it, never on opening: a data file whose businesses have nothing to remember stays as
+    # it was, and a version of the code that does not know the table is not in its way.
+    def was_done(self, key: str) -> bool:
+        """Was `key` remembered as done for this business? Reads only."""
+        if not self._rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='done_once'"):
+            return False
+        return bool(self._rows("SELECT 1 FROM done_once WHERE business=? AND key=?", (self._business, key)))
+
+    def mark_done(self, key: str, at: str) -> bool:
+        """Remember `key` as done for this business. False when it was
+        remembered before (another program got there first). Call it inside
+        the transaction that does the work, so both are saved together."""
+        self._run("CREATE TABLE IF NOT EXISTS done_once (business TEXT NOT NULL, key TEXT NOT NULL, at TEXT, "
+                  "PRIMARY KEY (business, key))")
+        return self._run("INSERT OR IGNORE INTO done_once (business, key, at) VALUES (?,?,?)",
+                         (self._business, key, at)).rowcount == 1
+
     # --- expenses (only written for a business with the "expenses" feature) ----
     def next_expense_id(self) -> str:
         rows = self._rows("SELECT id FROM expenses WHERE business=?", (self._business,))
@@ -405,7 +424,7 @@ class BusinessStore:
                        source_message_id: str | None) -> Expense:
         """Save a changed expense (`after`) and keep before/after in
         `expense_history` with who (`by`), when (`at`), the `action`
-        ("update_expense", "void_expense", "reimburse_expense") and the message that caused it,
+        ("update_expense", "void_expense", "reimburse_expense", "backfill_reimburse") and the message that caused it,
         so a wrong amount or a wrong cancel can always be traced and put back."""
         with self.transaction():
             after.updated_at = at

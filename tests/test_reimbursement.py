@@ -361,7 +361,7 @@ def test_the_code_from_before_still_works_on_a_file_this_code_touched(tmp_path):
 # --- what the model is sent ----------------------------------------------------------------
 def test_with_the_feature_the_prompt_teaches_payers_and_paying_back(root):
     j, client = make_teknik(root, [HAND_OVER, reply()])
-    j.handle(teknik_msg("yang kabel sudah aku ganti ya"))
+    j.handle(teknik_msg("uang kabel sudah aku ganti ya"))
     router, assistant = client.calls
     assert "was paid back for what they paid" in router["system"]
     for taught in ("### Who paid, and paying people back", "dibayar oleh @Fitri", "pakai uang Pak Irwan",
@@ -381,7 +381,7 @@ def test_with_the_feature_the_prompt_teaches_payers_and_paying_back(root):
 
 def test_without_the_feature_nothing_about_reimbursement_is_sent(root):
     j, client = make(root, [HAND_OVER, reply()])
-    j.handle(msg("yang kabel sudah aku ganti ya"))
+    j.handle(msg("uang kabel sudah aku ganti ya"))
     for call in client.calls:
         for word in ("eimburse", "paid back", "owed"):
             assert word not in call["system"] and word not in call["user"], (call["role"], word)
@@ -459,7 +459,7 @@ def test_addressed_a_mark_gets_the_models_line_or_a_plain_one():
 def test_addressed_a_mark_that_did_not_happen_is_never_claimed():
     again = decide(True, already_reimbursed=[marked().expense])
     assert again.text == "Sudah ditandai diganti sebelumnya: Rp250.000 kabel."
-    refused = [{"type": "reimburse_expense", "reason": "nobody is owed for E2"}]
+    refused = [{"type": "reimburse_expense", "expense_id": "E2", "reason": "nobody is owed for E2"}]
     none_owed = decide(True, rejected=refused, not_owed=[marked(60000, "makan", "E2").expense])
     assert none_owed.text == "Tidak ada yang perlu diganti untuk: Rp60.000 makan (tidak tercatat pakai uang pribadi)."
     mixed = decide(True, [marked()], rejected=refused, not_owed=[marked(60000, "makan", "E2").expense],
@@ -567,9 +567,11 @@ def free(root, text, book=BOOK, void=(), sender="sim:rini", **more):
     return bs, res
 
 
-@pytest.mark.parametrize("text", ["yang belum diganti berapa?", "@Jarvis yg blm diganti berapa ya",
-                                  "belum direimburse apa aja", "rekap reimburse", "berapa yang belum diganti",
-                                  "Jarvis, utang reimburse berapa?", "apa aja yang belum direimburse"])
+@pytest.mark.parametrize("text", ["yang belum direimburse berapa?", "@Jarvis yg blm direimburse berapa ya",
+                                  "belum direimburse apa aja", "rekap reimburse", "berapa uang yang belum diganti",
+                                  "Jarvis, utang reimburse berapa?", "apa aja yang belum direimburse",
+                                  "uang yang belum diganti berapa?", "yang belum dibayar balik berapa",
+                                  "rekap reimbursement", "belum di reimburse apa aja", "total reimbursement berapa"])
 def test_what_is_still_owed_per_person_largest_first(root, text):
     bs, res = free(root, text)
     assert (res.status, res.route, res.reply.kind) == ("handled", "free_route", "answer")
@@ -579,8 +581,9 @@ def test_what_is_still_owed_per_person_largest_first(root, text):
     assert [o["text"] for o in bs.outbox()] == [res.reply.text]
 
 
-@pytest.mark.parametrize("text", ["utang reimburse ke Rini berapa", "yang belum diganti ke kak rini apa aja?",
-                                  "rekap reimburse rini", "reimburse Rini berapa"])
+@pytest.mark.parametrize("text", ["utang reimburse ke Rini berapa", "yang belum direimburse ke kak rini apa aja?",
+                                  "rekap reimburse rini", "reimburse Rini berapa", "utang ke Rini berapa?",
+                                  "uang yang belum diganti ke kak rini berapa", "hutang ke rini"])
 def test_a_question_that_names_one_member_gets_that_members_list(root, text):
     _, res = free(root, text, sender="sim:joko")
     assert res.reply.text == ("belum diganti ke Kak Rini: Rp350.000 (2 catatan)\n- 28/12 Rp100.000 makan tim\n"
@@ -593,12 +596,12 @@ def test_asking_about_oneself_and_about_someone_owed_nothing(root):
                                            "- 20/11 Rp400.000 sewa tangga", "- 5/1 Rp50.000 bensin"]
     _, res = free(root, "utang reimburse ke Joko berapa")
     assert res.reply.text == "nggak ada yang belum diganti ke Ko Joko 👍"
-    _, res = free(root, "yang belum diganti berapa", book=BOOK[2:3] + BOOK[4:5])
+    _, res = free(root, "yang belum direimburse berapa", book=BOOK[2:3] + BOOK[4:5])
     assert res.reply.text == "nggak ada yang belum diganti 👍"
 
 
 def test_void_entries_are_owed_to_nobody_and_a_long_list_is_capped(root):
-    _, res = free(root, "yang belum diganti berapa", void=("sewa tangga", "kabel"))
+    _, res = free(root, "yang belum direimburse berapa", void=("sewa tangga", "kabel"))
     assert res.reply.text == "belum diganti: Rp150.000 (2 catatan)\n- Kak Rini: Rp100.000 (1)\n- Pak Bayu: Rp50.000 (1)"
     many = [("2027-01-05", 1000 * n, f"barang {n}", "Rini", "Rini", None) for n in range(1, 21)]
     _, res = free(root, "utang reimburse ke rini berapa", book=many)
@@ -609,7 +612,13 @@ def test_void_entries_are_owed_to_nobody_and_a_long_list_is_capped(root):
 
 @pytest.mark.parametrize("text", ["yang kabel sudah diganti ya", "reimburse Rini yang kabel sudah ya",
                                   "belum diganti ke rini dan bayu berapa", "utang reimburse ke tono berapa",
-                                  "rekap reimburse bulan lalu", "kenapa belum diganti", "utang reimburse ke @Rini berapa"])
+                                  "rekap reimburse bulan lalu", "kenapa belum diganti", "utang reimburse ke @Rini berapa",
+                                  # "diganti" is also "replaced" (a cable, a camera): without a money word the
+                                  # question may be about goods, and the model reads it.
+                                  "yang belum diganti apa aja?", "apa aja yang belum diganti", "belum diganti apa",
+                                  "yang belum diganti berapa", "berapa yang belum diganti",
+                                  "yang belum dibalikin apa aja", "yang belum diganti ke kak rini apa aja?",
+                                  "utang ke tono berapa", "utang berapa", "kamera yang belum diganti berapa"])
 def test_anything_not_clearly_a_question_about_what_is_owed_goes_to_the_model(root, text):
     j, client = make_teknik(root, [reply([], "answer", "dari model")])
     res = j.handle(teknik_msg(text, mentions_jarvis=True))
@@ -618,5 +627,5 @@ def test_anything_not_clearly_a_question_about_what_is_owed_goes_to_the_model(ro
 
 def test_a_business_without_the_feature_gets_no_such_answer(root):
     j, client = make(root, [reply([], "answer", "dari model")])
-    res = j.handle(msg("@Jarvis yang belum diganti berapa", mentions_jarvis=True))
+    res = j.handle(msg("@Jarvis rekap reimburse", mentions_jarvis=True))
     assert res.route == "assistant" and len(client.calls) == 1

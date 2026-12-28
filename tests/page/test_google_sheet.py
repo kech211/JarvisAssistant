@@ -16,21 +16,55 @@ from jarvis.page.view import draw
 
 
 class PretendGoogle:
-    def __init__(self, tabs=None, values=None):
+    """`columns`: tab title -> how many columns its grid has. A tab named
+    there behaves like the real thing as far as it is known: its width is
+    told only when asked for, a read wider than the grid is REFUSED, and a
+    drawing changes the width and the cells."""
+
+    def __init__(self, tabs=None, values=None, columns=None):
         self.tabs = dict(tabs or {})  # title -> sheetId
         self.values = values or {}
+        self.columns = dict(columns or {})
         self.calls = []
         self.unlisted = set()  # tabs that exist but that the tab list (wrongly) leaves out
+
+    def _refuse_wider_than_the_grid(self, a1):
+        tab, _, cells = a1.partition("!")
+        tab = tab.strip("'").replace("''", "'")
+        last = cells.split(":")[-1].rstrip("0123456789")
+        if tab in self.columns and last and ord(last) - ord("A") + 1 > self.columns[tab]:
+            raise SheetError(f"Google Sheets said 400: Range ({a1}) exceeds grid limits. "
+                             f"Max columns: {self.columns[tab]}")
+
+    def _draw(self, requests):
+        titles = {i: t for t, i in self.tabs.items()}
+        for r in requests:
+            grid = r.get("updateSheetProperties", {}).get("properties", {})
+            if titles.get(grid.get("sheetId")) in self.columns and "columnCount" in grid.get("gridProperties", {}):
+                self.columns[titles[grid["sheetId"]]] = grid["gridProperties"]["columnCount"]
+            cells = r.get("updateCells")
+            if cells and titles.get(cells["range"].get("sheetId")) in self.columns:
+                self.values[titles[cells["range"]["sheetId"]]] = [
+                    [next(iter(v.get("userEnteredValue", {"": ""}).values())) for v in row["values"]]
+                    for row in cells["rows"]]
 
     def __call__(self, method, url, body):
         self.calls.append((method, unquote(url), body))
         if method == "GET" and "/values/" in url:
             tab = unquote(url).split("/values/")[1].split("?")[0].split("!")[0].strip("'")
+            self._refuse_wider_than_the_grid(unquote(url).split("/values/")[1].split("?")[0])
             return {"values": self.values[tab]} if tab in self.values else {}
         if method == "GET" and "values:batchGet" in url:
+            for part in url.split("?")[1].split("&"):
+                if part.startswith("ranges="):
+                    self._refuse_wider_than_the_grid(unquote(part[len("ranges="):]))
             return {"valueRanges": [{"values": self.values[t]} if t in self.values else {} for t in self.tabs]}
         if method == "GET":
-            return {"sheets": [{"properties": {"sheetId": i, "title": t}} for t, i in self.tabs.items()]}
+            told = "columnCount" in url  # like Google: only the fields that were asked for
+            return {"sheets": [{"properties": {
+                "sheetId": i, "title": t,
+                **({"gridProperties": {"columnCount": self.columns[t]}} if told and t in self.columns else {})}}
+                for t, i in self.tabs.items()]}
         if method == "POST" and "requests" in body and all("addSheet" in r for r in body["requests"]):
             replies = []
             for r in body["requests"]:
@@ -40,6 +74,8 @@ class PretendGoogle:
                 self.tabs[title] = 100 + len(self.tabs)
                 replies.append({"addSheet": {"properties": {"title": title, "sheetId": self.tabs[title]}}})
             return {"replies": replies}
+        if method == "POST" and "requests" in body:
+            self._draw(body["requests"])
         return {}
 
 

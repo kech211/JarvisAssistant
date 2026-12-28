@@ -31,6 +31,7 @@ API = "https://sheets.googleapis.com/v4/spreadsheets"
 SCOPE = "https://www.googleapis.com/auth/spreadsheets"
 DAY_ZERO = date(1899, 12, 30)  # Google Sheets counts dates as days since this one
 SPARE_ROWS = 5
+UNKNOWN_WIDTH = 26  # A:Z, the widest range `_a1` can name; stands for "the grid's width is not known"
 
 Transport = Callable[[str, str, dict | None], dict]  # (method, url, json body) -> json reply
 
@@ -192,22 +193,36 @@ class GoogleSheet:
             raise SheetError("JARVIS_SHEET_ID is not set (the id in the Sheet's web address)")
         self._call = transport or env_transport()
 
-    def _tabs(self) -> dict[str, int]:
-        """Tab name -> Google's id of that tab."""
-        reply = self._call("GET", f"{API}/{self._id}?fields=sheets.properties(sheetId,title)", None)
+    def _tabs(self, widths: dict[str, int] | None = None) -> dict[str, int]:
+        """Tab name -> Google's id of that tab. `widths`, when given, is
+        filled with tab name -> number of columns of its grid, for the tabs
+        Google says it for; asking for it is one more field in the request."""
+        fields = "sheetId,title" if widths is None else "sheetId,title,gridProperties.columnCount"
+        reply = self._call("GET", f"{API}/{self._id}?fields=sheets.properties({fields})", None)
         sheets = reply.get("sheets") if isinstance(reply, dict) else None
         if not sheets:
             # A spreadsheet always has a tab. "None" is a broken answer, and
             # believing it would make every tab look missing.
             raise SheetError("Google did not say which tabs the Sheet has")
+        if widths is not None:
+            for s in sheets:
+                grid = s["properties"].get("gridProperties")
+                count = grid.get("columnCount") if isinstance(grid, dict) else None
+                if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                    widths[s["properties"]["title"]] = count
         return {s["properties"]["title"]: s["properties"]["sheetId"] for s in sheets}
 
     def read(self) -> Grid:
-        names = list(self._tabs())
+        # A range wider than a tab's grid may be refused, and the expenses tab drawn by an
+        # earlier version is narrower than what is read now (only `write` widens it). So with
+        # a wide tab the width of every grid is asked for too, and no tab is read past it.
+        # With no wide tab nothing is asked for and every request is as it always was.
+        widths: dict[str, int] | None = {} if self._wide else None
+        names = list(self._tabs(widths))
         if not names:
             return {}
-        ranges = "&".join("ranges=" + quote(_a1(name, columns=self._wide.get(name, COLUMNS)), safe="")
-                          for name in names)
+        ranges = "&".join("ranges=" + quote(_a1(name, columns=min(
+            self._wide.get(name, COLUMNS), (widths or {}).get(name, UNKNOWN_WIDTH))), safe="") for name in names)
         # UNFORMATTED keeps ticks as true/false; FORMATTED_STRING gives dates
         # in the cell's own format, which Jarvis sets to yyyy-mm-dd.
         reply = self._call("GET", f"{API}/{self._id}/values:batchGet?{ranges}&majorDimension=ROWS"

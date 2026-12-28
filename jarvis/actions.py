@@ -131,11 +131,16 @@ class Applied(list):
 class _Turn:
     """What the actions of one answer share: the ids of the expenses
     written by this answer, and the notes of the action being applied
-    (kind, detail), written once it is known that the action was not rejected."""
+    (kind, detail), written once it is known that the action was not rejected.
+    Also what this answer pays back, read from all its actions before the
+    first one is applied, so that their order does not matter."""
 
     def __init__(self) -> None:
         self.fresh: set[str] = set()
         self.notes: list[tuple[str, str]] = []
+        self.marked: set[str] = set()  # the expenses this answer marked as paid back
+        # The amounts a pay-back of this answer can have: each entry it marks, and all of them together.
+        self.paid_back: set[int] = set()
 
 
 def validate_and_apply(store: BusinessStore, business: Business, proposed: list[Any], *, trigger_id: str,
@@ -146,6 +151,8 @@ def validate_and_apply(store: BusinessStore, business: Business, proposed: list[
     turn = _Turn()
     applied.expense_only = ("expenses" in business.features and bool(proposed) and all(
         isinstance(a, dict) and isinstance(a.get("type"), str) and a["type"] in EXPENSE_NOTE_FOR for a in proposed))
+    if "expenses" in business.features:
+        turn.paid_back = _paid_back_amounts(store, proposed)
     for action in proposed:
         turn.notes = []
         try:
@@ -281,11 +288,14 @@ def _expense_action(store, business, action, kind, trigger_id, by, group_id, now
         # that somebody is owed for can be paid back, and only once.
         if before.status == "void":
             raise Rejected(f"{expense_id} is void; a cancelled expense is owed to nobody")
+        if before.id in turn.marked:  # named twice by this one answer: it was marked a moment ago
+            raise Ignored(f"{expense_id} is marked as paid back by this answer already")
         if before.reimbursed_at:
             raise AlreadyReimbursed(f"{expense_id} is already marked as paid back", before)
         if not before.reimburse_to:
             raise NotOwed(f"nobody is owed for {expense_id}; there is nothing to pay back", before)
         after.reimbursed_at = at  # the time of the message that said so
+        turn.marked.add(before.id)
     else:
         if before.status == "void":
             raise Rejected(f"{expense_id} is void; a cancelled expense cannot be changed")
@@ -303,6 +313,16 @@ def _new_expense(store, business, action, trigger_id, by, group_id, today: date,
     if not what:
         raise Rejected("a new expense needs `what`: a few words saying what was paid for")
     spent_on = _spent_on(action.get("spent_on"), today) or today.isoformat()
+    whose = _whose_money(action)
+    if amount in turn.paid_back:
+        # This answer marks an expense of this amount (or expenses that add up to it) as paid
+        # back. The transfer that paid the member back is not a purchase: recording it would
+        # count the same money twice. Dropped, and the owner can see that it was.
+        turn.notes.append(("expense_payback_dropped",
+                           f"{rupiah(amount)} \"{_quoted(what)}\" tidak dicatat sebagai pengeluaran baru: jumlahnya sama "
+                           "dengan yang ditandai sudah diganti di pesan yang sama. Kalau itu memang pembelian "
+                           "lain, catat lagi."))
+        raise Ignored(f"{amount} is what this answer marks as paid back; a pay-back is not a new expense")
 
     # Only messages that really exist in this group count as sources.
     cited = [m for m in _list(action, "source_message_ids") if isinstance(m, str) and store.message(group_id, m)]
@@ -335,13 +355,17 @@ def _new_expense(store, business, action, trigger_id, by, group_id, today: date,
             # are recorded in two separate turns are taken for one. That is rare; see DESIGN.md.)
             fill = {key: value for key, value in (("paid_to", paid_to), ("method", method), ("ref", ref))
                     if value and getattr(other, key) is None}
+            # The repeat says whose money it was ("pakai uang pribadi", on the receipt's caption):
+            # the entry learns that too, by the one rule, unless it was paid back already.
+            if whose and not other.reimbursed_at and owed_to(business, other.paid_by, whose) != other.reimburse_to:
+                fill["reimburse_to"] = owed_to(business, other.paid_by, whose)
             raise Duplicate(f"already recorded as {other.id}", other, fill)
 
     expense = Expense(id="", spent_on=spent_on, amount=amount, what=what,
                       category=(_label(action, "category") or "").lower() or None, paid_by=paid_by,
                       paid_to=paid_to, method=method,
                       ref=ref, note=_label(action, "note"), group_id=group_id, source_message_ids=sources,
-                      reimburse_to=owed_to(business, paid_by, _whose_money(action)))
+                      reimburse_to=owed_to(business, paid_by, whose))
     store.create_expense(expense, by=by, at=at, source_message_id=trigger_id)
     turn.fresh.add(expense.id)
     for message_id in sources:
@@ -364,12 +388,13 @@ def _update_expense(store: BusinessStore, business: Business, expense: Expense, 
     out (or null, "" or 0) stays as it is; "none" empties an optional one."""
     was = {key: getattr(expense, key) for key in EXPENSE_STORED}
     whose = _whose_money(changes)  # read first: a value that is not understood rejects the whole update
-    undo = _str(changes, "reimbursed")
+    undo, undone = _str(changes, "reimbursed"), False
     if undo is not None and undo.strip():
         if not _is_clear(undo):
             raise Rejected(f'reimbursed can only be "none" (it was not paid back after all), not {undo!r}; '
                            "an expense is marked as paid back with reimburse_expense")
-        expense.reimbursed_at = None  # only that: who is owed stays
+        undone = bool(expense.reimbursed_at)
+        expense.reimbursed_at = None  # only that; who is owed is looked at below
     if changes.get("amount") not in (None, 0, ""):
         expense.amount = _amount(changes["amount"])
     if _label(changes, "what") and not _is_clear(changes["what"]):  # an expense always says what it was for
@@ -424,7 +449,27 @@ def _update_expense(store: BusinessStore, business: Business, expense: Expense, 
         expense.reimburse_to = owed_to(business, expense.paid_by, whose)
     elif expense.paid_by != was["paid_by"]:
         expense.reimburse_to = owed_to(business, expense.paid_by)  # a new payer: the rule again, for them
+    elif undone and expense.reimburse_to != expense.paid_by:
+        # Not paid back after all, and the payer was corrected while it counted as paid back:
+        # the debt is the present payer's, by the rule. (Owed to the present payer already:
+        # left as it is, so "it was their own money" said earlier is not lost.)
+        expense.reimburse_to = owed_to(business, expense.paid_by)
     return {key: getattr(expense, key) for key in EXPENSE_STORED if getattr(expense, key) != was[key]}
+
+
+def _paid_back_amounts(store: BusinessStore, proposed: list[Any]) -> set[int]:
+    """The amounts a new_expense of this answer must not have, because the
+    answer itself marks that much as paid back: the amount of each expense
+    a reimburse_expense of it will mark (it counts, somebody is owed, not
+    paid back yet), and their sum."""
+    marked: dict[str, int] = {}
+    for action in proposed:
+        if isinstance(action, dict) and action.get("type") == "reimburse_expense":
+            expense_id = action.get("expense_id")
+            found = store.get_expense(expense_id) if isinstance(expense_id, str) else None
+            if found is not None and found.status == "ok" and found.reimburse_to and not found.reimbursed_at:
+                marked[found.id] = found.amount
+    return set(marked.values()) | ({sum(marked.values())} if marked else set())
 
 
 def owed_to(business: Business, paid_by: str | None, whose_money: str = "") -> str | None:
