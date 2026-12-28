@@ -9,7 +9,8 @@
       One line: is Jarvis connected?
   python -m jarvis.whatsapp serve
       For a server with no terminal: unpack the private business folders
-      from JARVIS_BUSINESS_BUNDLE when given, run `discover` when the local
+      (JARVIS_BUSINESS_BUNDLE, or the sealed file: JARVIS_BUNDLE_KEY and
+      JARVIS_BUNDLE_FILE) when given, run `discover` when the local
       files are not there yet (settings from JARVIS_SETUP_* and
       WAHA_SESSION), then `run`.
 
@@ -84,7 +85,10 @@ def run(args: argparse.Namespace) -> int:
     waha = Waha(cfg.waha_url, cfg.api_key, cfg.session, cfg.listen_groups)
     late = [n.strip() for n in os.environ.get("JARVIS_SETUP_NAMES", "").split(",") if n.strip()]
     businesses = args.businesses or locations.businesses_dir(root)
-    learn.label_unnamed(root, businesses, cfg.listen_groups, waha, late)  # before the people are read below
+    # Both before the people are read below. Phone numbers first: the business file knows these people,
+    # elimination only guesses, so it gets to see who is still without an id after the numbers were used.
+    by_code_words = learn.label_by_phone(root, businesses, cfg.listen_groups, waha)
+    learn.label_unnamed(root, businesses, cfg.listen_groups, waha, late)
     jarvis = sim.build(root, args.db, "anthropic", businesses)
     budget = put_under_budget(jarvis, args.db, os.environ)
     own = "".join(f" Business {key}: ${budget.spent(key):.2f} of ${usd:.2f}."
@@ -92,7 +96,8 @@ def run(args: argparse.Namespace) -> int:
     print(f"Jarvis is starting. Sending is {'OFF (dry run)' if cfg.dry_run else 'ON'}."
           f" Model spending so far ${budget.spent():.2f} of ${budget.limit:.2f}.{own}", flush=True)
     threading.Thread(target=_log_costs_daily, args=(root, args.db), daemon=True, name="cost-log").start()
-    Connection(jarvis, cfg, waha, args.db, learn_names=late).run_forever()
+    # Somebody with a phone number who was not found in the group may still write the code words.
+    Connection(jarvis, cfg, waha, args.db, learn_names=[*late, *sorted(by_code_words)]).run_forever()
     return 0
 
 

@@ -1,12 +1,14 @@
 """Learning who is who from the code words ("halo lab <name> @Jarvis").
 
-Two helpers around the ids in local/ (never in the repository):
+Helpers around the ids in local/ (never in the repository):
 
 - notes kept while `discover` listens, so a restart during learning loses
   nobody who was already heard;
 - adding ONE person later, while Jarvis runs, to local/ids.json. Only a
   name that has no id at all can be learned this way, and only by a sender
-  who is nobody yet: a name that is taken cannot be taken over.
+  who is nobody yet: a name that is taken cannot be taken over;
+- at start, finding a member in the group's member list by the phone
+  number in the business file, so that person need not write anything.
 """
 
 from __future__ import annotations
@@ -127,6 +129,14 @@ def _local(wa_id: str) -> str:
     return wa_id.split("@")[0].split(":")[0]
 
 
+def _forms(person: Any) -> list[str]:
+    """Every id WAHA shows for one entry of a group's member list ("...@lid",
+    "628...@c.us"); none when the entry cannot be read."""
+    if not isinstance(person, dict):
+        return []
+    return sorted({v for v in (person.get(k) for k in ID_FIELDS) if isinstance(v, str) and "@" in v})
+
+
 def real_ids(ids: Iterable[str]) -> list[str]:
     """Only real WhatsApp ids ("...@lid", "...@c.us"). A business file may
     also carry stand-in ids for the simulator ("sim:name"): those say
@@ -152,8 +162,7 @@ def by_elimination(business: Any, participants: Any, names: Iterable[str]) -> tu
     for person in participants if readable else []:
         if isinstance(person, dict) and person.get("role") == "left":
             continue
-        forms = sorted({v for v in (person.get(k) for k in ID_FIELDS) if isinstance(v, str) and "@" in v}) \
-            if isinstance(person, dict) else []
+        forms = _forms(person)
         if not forms:
             readable = False
         people.append(forms)
@@ -210,3 +219,101 @@ def label_unnamed(root: Path, businesses_dir: Any, groups: Iterable[str], waha: 
                       f" '{CODE} {match[0]} @Jarvis' once and takes the name over.", flush=True)
     except Exception as err:  # WAHA trouble, an odd answer, a full disk
         print(f"Nobody was labelled without an introduction ({type(err).__name__}).", flush=True)
+
+
+# --- members found by the phone number in the business file -----------------
+MIN_PHONE_DIGITS = 8  # shorter than this is not a mobile number, and could match an id by accident
+
+
+def phone_digits(written: Any) -> str | None:
+    """A phone number as WhatsApp writes it inside an id: digits only, with
+    the country code. "0812-0000-0001", "+62 812 0000 0001" and "81200000001"
+    are all 6281200000001. A number written with "+" or "00" keeps its own
+    country code; without one it is taken as Indonesian (62). Anything that
+    is not plainly a phone number is None and matches nobody."""
+    if isinstance(written, bool) or not isinstance(written, (str, int)):
+        return None
+    text = str(written).strip()
+    abroad = text.startswith("+")
+    digits = text.translate({ord(ch): None for ch in "+ -.()"})
+    if not digits.isascii() or not digits.isdigit():
+        return None
+    if digits.startswith("00"):
+        digits, abroad = digits[2:], True
+    if not abroad and digits.startswith("0"):
+        digits = "62" + digits[1:]
+    elif not abroad and digits.startswith("8"):
+        digits = "62" + digits
+    return digits if len(digits) >= MIN_PHONE_DIGITS else None
+
+
+def _phones(member: Any) -> set[str]:
+    return {digits for digits in map(phone_digits, getattr(member, "phones", ())) if digits}
+
+
+def waiting_for_phone(business: Any) -> list[Any]:
+    """The members who can be found by phone: a usable number in the
+    business file and no WhatsApp id yet."""
+    return [m for m in business.members if not real_ids(m.ids) and _phones(m)]
+
+
+def by_phone(business: Any, participants: Any) -> dict[str, list[str]]:
+    """{member name: every id form of that person} for each waiting member
+    whose phone number shows on exactly ONE person of the group.
+
+    `participants` is WAHA's member list; one person can show under several
+    ids, and the phone form is one of them. Nothing is taken on a guess: the
+    person must not be Jarvis or a member who is known already, and two
+    waiting members who lead to the same person both stay as they are.
+    People who left, and entries that cannot be read, match nobody."""
+    if not isinstance(participants, list):
+        raise ValueError("the group's member list is not a list")
+    people = [_forms(p) for p in participants if not (isinstance(p, dict) and p.get("role") == "left")]
+    known = {_local(i) for i in real_ids(business.jarvis_ids)} | {
+        _local(i) for m in business.members for i in real_ids(m.ids)}
+    claims: dict[int, list[str]] = {}
+    for member in waiting_for_phone(business):
+        phones = _phones(member)
+        hits = [n for n, forms in enumerate(people) if any(_local(f) in phones for f in forms)]
+        if len(hits) == 1 and not any(_local(f) in known for f in people[hits[0]]):
+            claims.setdefault(hits[0], []).append(member.name)
+    return {names[0]: people[n] for n, names in claims.items() if len(names) == 1}
+
+
+def label_by_phone(root: Path, businesses_dir: Any, groups: Iterable[str], waha: Any) -> set[str]:
+    """At every start: write down the members whose phone number (in the
+    business file) shows in the member list of a group Jarvis listens to.
+    They are known from then on without writing the code words.
+
+    WAHA is only asked when somebody is waiting: a member with a phone
+    number and no id. Anything unclear, or any trouble, changes nothing;
+    starting never waits for this or fails because of it. Returns the names
+    still waiting, who may use the code words instead. The lines printed
+    carry names and counts, never a number or an id."""
+    left: set[str] = set()
+    try:
+        from jarvis.context import Registry
+
+        for group in groups:
+            # Read again for each group: what was just written counts for the next one.
+            found = Registry.load(Path(root), businesses_dir).resolve(group, "")
+            waiting = [m.name for m in waiting_for_phone(found.business)] if found else []
+            if not waiting:
+                continue  # nobody to look for: WAHA is not asked
+            try:
+                matches = by_phone(found.business, waha.group_participants(group))
+                for name, forms in matches.items():
+                    if add_member_id(Path(root), found.business.key, name, forms):
+                        print(f"{name} is known now from the phone number in the business file.", flush=True)
+            except Exception as err:  # WAHA trouble, an odd answer, a full disk
+                matches = {}
+                print(f"Nobody was matched by phone number ({type(err).__name__}).", flush=True)
+            else:
+                missing = [name for name in waiting if name not in matches]
+                if missing:
+                    print(f"{len(missing)} member(s) with a phone number were not found in the group's member list:"
+                          f" each writes '{CODE} <name> @Jarvis' once.", flush=True)
+            left |= {name for name in waiting if name not in matches}
+    except Exception as err:  # the business folders or local/ids.json could not be read
+        print(f"Nobody was matched by phone number ({type(err).__name__}).", flush=True)
+    return left

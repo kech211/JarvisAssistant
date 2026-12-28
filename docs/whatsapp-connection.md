@@ -39,6 +39,9 @@ text are stored as history only; edits and deletions are ignored.
   `JARVIS_SPEND_LIMIT_USD` (default 5), `JARVIS_SPEND_LIMITS_USD` (a limit
   per business, by business key: `alpha=3,beta=1.5`) and
   `JARVIS_SPEND_RECOUNT` (see `jarvis/whatsapp/budget.py`).
+- Environment, optional, for a second install or another display name:
+  `JARVIS_BUNDLE_FILE` and `JARVIS_BUSINESS_NAMES` (see "The private
+  business folders on a server" below).
 - The guard's settings (mail, backups) are listed under "The guard" below.
 
 `dry_run` is true unless set to false: Jarvis listens, decides and saves, and
@@ -68,6 +71,41 @@ exactly one member has no name and exactly one name in `JARVIS_SETUP_NAMES`
 has no id, that member gets that name without an introduction. Any other
 count changes nothing, and the log says only the counts.
 
+### Members known by their phone number
+
+A member in `business.json` may carry phone numbers, so that person never
+has to introduce themselves:
+
+```json
+{"name": "Rina", "role": "staff", "phones": ["0812-0000-0001", "+62 812-0000-0002"]}
+```
+
+The numbers are private. They live only in the business file (on a server:
+inside the sealed bundle) and are never shown in a prompt, a log line, an
+error, the owner's page or the cost report. Any usual spelling works:
+a leading `0` or a bare `8...` is read as Indonesian (`62...`); a number
+with `+` or `00` keeps its own country code.
+
+At every start, before the step above, Jarvis looks for each member who
+has a phone number and no WhatsApp id in the member list of the groups it
+listens to (read only; when nobody is waiting, WAHA is not asked). A member
+is written to `local/ids.json`, under every id WAHA shows for that person,
+when the number shows on exactly one person in the group and that person is
+not Jarvis or somebody known already. The log then says
+`Rina is known now from the phone number in the business file.` Anything
+unclear changes nothing and the log says
+`2 member(s) with a phone number were not found in the group's member list: each writes 'halo lab <name> @Jarvis' once.`
+Those members may use the code words while Jarvis runs, also when they are
+not named in `JARVIS_SETUP_NAMES`. WAHA does not show a phone number for
+every member of every group (it depends on the WAHA engine and on
+WhatsApp's privacy settings), so the code words stay the way that always
+works.
+
+The first start of an install still needs `discover`: one person writes the
+code words once, which is how the group's id and Jarvis's own ids are
+learned. Put that one name in `JARVIS_SETUP_NAMES`; everybody else can come
+from the phone numbers.
+
 `serve` is for a server without a terminal (see
 `deploy/docker-compose.hostinger.yml`): it unpacks the private business
 folders (see below), runs `discover` when the
@@ -89,6 +127,24 @@ in one of two ways:
   `python -m jarvis.whatsapp seal --from <folder> --key-file <private file>`.
   The key goes into the server setting and nowhere else. Sealing again with
   the same key file keeps the key.
+
+A second install for another business runs the same code as its own
+project, with its own sealed file and key. Seal it to another file under
+`deploy/` (`seal ... --out deploy/second-bundle.sealed --key-file <another
+private file>`) and set `JARVIS_BUNDLE_FILE=deploy/second-bundle.sealed`
+and that file's `JARVIS_BUNDLE_KEY` in the second project. Not set, the
+file is `deploy/business-bundle.sealed` as before. The setting takes only a
+path inside `deploy/` (no full path, no `..`). A file that is named but not
+there, or named without a key, shows as `WAITING, not running: ...`;
+Jarvis never starts with another bundle in its place.
+
+The name of a business (on the owner's page, and the name Jarvis is told
+in its prompts) can be changed without sealing again: `JARVIS_BUSINESS_NAMES`, pairs `key=name` separated
+by `;`, for example `alpha=Toko Contoh & Kopi;beta=Other Name`. A name may
+hold `&`, `+` and spaces. A key no business has, or a pair without a name,
+stops the start with a plain sentence. Not set, the names are the ones in
+`business.json`. The programs that read the business folders get it:
+`jarvis` and `page`.
 
 When the bundle differs from the one unpacked before, `local/businesses` is
 replaced as a whole on the next start (`Private business folders updated.`).

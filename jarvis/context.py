@@ -6,8 +6,10 @@ out which business a message belongs to.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Mapping
 from zoneinfo import ZoneInfo
 
 
@@ -23,6 +25,9 @@ class Member:
     ids: tuple[str, ...]  # platform ids of this person
     display_names: tuple[str, ...]  # names WhatsApp may show for them
     called: tuple[str, ...]  # nicknames used in the chat
+    # Phone numbers as written in business.json, to find this person in the group's member list (see
+    # whatsapp/learn.py). Private: they are left out of repr, so no log line or error text can show them.
+    phones: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -95,13 +100,16 @@ class Registry:
                 self._by_group[group_id] = b
 
     @classmethod
-    def load(cls, root: Path | str, businesses_dir: Path | str | None = None, local_ids: bool = True) -> "Registry":
+    def load(cls, root: Path | str, businesses_dir: Path | str | None = None, local_ids: bool = True,
+             env: Mapping[str, str] | None = None) -> "Registry":
         """Read every <businesses_dir>/<folder>/business.json.
 
         The business folders hold private data, so they may live outside the
         code: `businesses_dir` says where (default: <root>/businesses).
         `local_ids=False` leaves <root>/local/ids.json unread (the evals:
-        their cases use the ids in business.json).
+        their cases use the ids in business.json). `env` is where the
+        setting JARVIS_BUSINESS_NAMES is read from (default: the
+        environment of this program).
         """
         root = Path(root)
         folder = Path(businesses_dir) if businesses_dir else root / "businesses"
@@ -115,7 +123,7 @@ class Registry:
             found.append(_build(data, path.parent, overlay.pop(data.get("key"), {})))
         if overlay:
             raise RegistryError(f"local/ids.json names unknown businesses: {sorted(overlay)}")
-        return cls(found)
+        return cls(_renamed(found, (os.environ if env is None else env).get(NAMES_ENV)))
 
     def get(self, key: str) -> Business:
         return self._by_key[key]
@@ -131,6 +139,56 @@ class Registry:
         if sender_id in business.jarvis_ids:
             return Resolved(business, None, True)
         return Resolved(business, business.member_by_sender(sender_id), False)
+
+
+NAMES_ENV = "JARVIS_BUSINESS_NAMES"
+
+
+def display_names(value: str | None) -> dict[str, str]:
+    """The setting JARVIS_BUSINESS_NAMES as {business key: display name}.
+
+    Shape: "alpha=Toko Contoh & Kopi;beta=Other Name". The name of a
+    business sits in its business.json, inside the sealed bundle; this
+    setting changes the name people see without sealing the bundle again.
+    Pairs are split at ";" and each pair at its first "=", so a name may
+    hold "&", "+", "=" and spaces. Not set, or empty: no name changes."""
+    names: dict[str, str] = {}
+    value = (value or "").strip()
+    if "\n" in value or "\r" in value:  # two settings pasted into one box
+        raise RegistryError(f"{NAMES_ENV} must be one line: pairs key=name, separated by ';'")
+    for pair in value.split(";"):
+        if not pair.strip():
+            continue  # a ";" at the end, or two in a row
+        key, _, name = (part.strip() for part in pair.partition("="))
+        if not key or not name:
+            raise RegistryError(f"{NAMES_ENV} must be pairs key=name, separated by ';' (for example"
+                                " alpha=Toko Contoh & Kopi;beta=Other Name)")
+        if key in names:
+            raise RegistryError(f"{NAMES_ENV} names the business {key} twice")
+        names[key] = name
+    return names
+
+
+def _renamed(businesses: list[Business], value: str | None) -> list[Business]:
+    """The businesses, each under its display name from the setting when it
+    has one. A key no business has is a typing mistake: it stops loading,
+    so a name is never silently left as it was."""
+    names = display_names(value)
+    unknown = sorted(set(names) - {b.key for b in businesses})
+    if unknown:
+        raise RegistryError(f"{NAMES_ENV} names a business this install does not have: {unknown}."
+                            f" Known: {sorted(b.key for b in businesses)}")
+    return [replace(b, name=names[b.key]) if b.key in names else b for b in businesses]
+
+
+def _phones(member: dict) -> tuple[str, ...]:
+    """The optional "phones" list of one member in business.json, as text.
+    Anything but a list of numbers stops loading; the sentence names the
+    member and never shows what was written."""
+    phones = member.get("phones", [])
+    if not isinstance(phones, list) or not all(isinstance(p, (str, int)) and not isinstance(p, bool) for p in phones):
+        raise RegistryError(f"business.json: the phones of {member.get('name')} must be a list of phone numbers")
+    return tuple(str(p) for p in phones)
 
 
 def _read_overlay(root: Path) -> dict:
@@ -158,6 +216,7 @@ def _build(data: dict, folder: Path, extra: dict) -> Business:
                 name=m["name"], role=m.get("role", ""), address_as=m.get("address_as", ""),
                 ids=tuple(m.get("ids", [])) + tuple(member_extra.pop(m["name"], [])),
                 display_names=tuple(m.get("display_names", [])), called=tuple(m.get("called", [])),
+                phones=_phones(m),
             ))
         if member_extra:
             raise RegistryError(f"local/ids.json: {key} has no member named {sorted(member_extra)}")
