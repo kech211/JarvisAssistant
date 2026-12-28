@@ -82,3 +82,69 @@ def test_tags_inside_a_quoted_message_do_not_count():
         "quotedMessage": {"extendedTextMessage": {"contextInfo": {"mentionedJid": ["77700077@lid"], "isForwarded": True}}}}}}}
     msg = parse(message_event(text="yang ini?", _data=raw))
     assert not msg.forwarded and not events.is_mention(msg, ["77700077@lid"], ["Jarvis"])
+
+
+# --- where the picture of a photo can be fetched ---------------------------------
+URL = "http://localhost:3000/api/files/Jarvis/3EB0AA.jpeg"
+
+
+def photo_event(media, **more):
+    return message_event(text=more.pop("text", ""), hasMedia=True, media=media, **more)
+
+
+def test_a_photo_carries_the_address_and_kind_of_its_picture():
+    msg = parse(photo_event({"url": URL, "mimetype": "image/jpeg", "filename": None, "s3": None, "error": None}))
+    assert (msg.kind, msg.media_url, msg.media_mime) == ("photo", URL, "image/jpeg")
+    assert (msg.image_shows, msg.photo_kind) == (None, ""), "nothing is known about what it shows yet"
+    assert events.WaMessage.from_dict(msg.as_dict()) == msg
+    padded = parse(photo_event({"url": f"  {URL} ", "mimetype": "Image/JPEG; charset=binary"}))
+    assert (padded.media_url, padded.media_mime) == (URL, "image/jpeg")
+
+
+@pytest.mark.parametrize("media, found", [
+    (None, (None, None)),  # the engine gave nothing
+    ("http://localhost:3000/api/files/x.jpg", (None, None)),  # not the documented shape
+    ([{"url": URL}], (None, None)),
+    ({}, (None, None)),
+    ({"mimetype": "image/jpeg"}, (None, "image/jpeg")),  # no address: media download is off or failed
+    ({"url": None, "mimetype": "image/png"}, (None, "image/png")),
+    ({"url": "", "mimetype": "image/png"}, (None, "image/png")),
+    ({"url": 5, "mimetype": 7}, (None, None)),
+    ({"url": {"href": URL}}, (None, None)),
+    ({"url": "http://x/api/files/" + "a" * 3000}, (None, None)),  # absurdly long: not believed
+    ({"url": URL}, (URL, None)),  # an address without a kind is still an address
+])
+def test_other_shapes_of_media_give_no_address_and_never_crash(media, found):
+    msg = parse(photo_event(media))
+    assert msg.kind == "photo" and (msg.media_url, msg.media_mime) == found
+
+
+def test_only_a_photo_gets_an_address():
+    voice = parse(photo_event({"url": URL, "mimetype": "audio/ogg; codecs=opus"}))
+    assert voice.kind == "voice" and voice.media_url is None and voice.media_mime is None
+    text = parse(message_event(text="halo", media={"url": URL, "mimetype": "image/jpeg"}))  # hasMedia is false
+    assert text.kind == "text" and text.media_url is None
+    sticker = parse(photo_event({"url": URL, "mimetype": "image/webp"},
+                                _data={"message": {"stickerMessage": {"mimetype": "image/webp"}}}))
+    assert sticker.kind == "photo" and sticker.media_url is None, "a sticker is never worth reading"
+
+
+def test_a_row_stored_before_photos_were_read_is_still_understood():
+    old = {"group_id": GROUP, "full_id": f"false_{GROUP}_A1_x", "short_id": "A1", "sender_id": "x", "sender_name": "X",
+           "sent_at": 1_800_000_000.0, "text": "", "kind": "photo", "reply_to": None, "from_me": False,
+           "forwarded": True, "mentioned": ["1@lid"]}
+    msg = events.WaMessage.from_dict(old)
+    assert (msg.kind, msg.media_url, msg.media_mime, msg.image_shows, msg.photo_kind) == ("photo", None, None, None, "")
+    assert msg.mentioned == ("1@lid",) and msg.forwarded
+    # A row written by a later version, with a field this one does not know, is read too.
+    assert events.WaMessage.from_dict({**old, "something_new": 1}) == msg
+
+
+def test_what_a_photo_shows_reaches_the_brain():
+    from dataclasses import replace
+    msg = parse(photo_event({"url": URL, "mimetype": "image/jpeg"}))
+    assert events.to_incoming(msg, sender_id="x", mentions_jarvis=False).image_shows is None
+    read = replace(msg, image_shows="struk toko, Rp45.000", photo_kind="receipt")
+    incoming = events.to_incoming(read, sender_id="x", mentions_jarvis=False)
+    assert (incoming.kind, incoming.image_shows, incoming.text) == ("photo", "struk toko, Rp45.000", "")
+    assert not hasattr(incoming, "media_url"), "the address never reaches the brain"

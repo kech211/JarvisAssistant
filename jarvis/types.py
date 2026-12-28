@@ -151,6 +151,11 @@ class MissingReply(ModelError):
 
 
 class ModelClient(Protocol):
-    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
-        """One model call. `role` is "router", a specialist name, or "judge"."""
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any],
+                 images: list[tuple[str, bytes]] | None = None) -> ModelReply:
+        """One model call. `role` is "router", a specialist name, "judge" or
+        "photo_reader". `images` are pictures the model is to look at, each
+        (kind of file such as "image/jpeg", its bytes); only the photo reader
+        passes any. A client that cannot send pictures refuses with a
+        ModelError; it never drops them silently."""
         ...

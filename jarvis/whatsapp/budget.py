@@ -52,6 +52,7 @@ SEARCH_USD = 0.01  # one web search, when settings.json names no fee ("web_searc
 GUESSED_OUTPUT_TOKENS = 8000
 # A web search that timed out: the pages it read are input tokens nobody reported.
 GUESSED_SEARCH_INPUT_TOKENS = 30_000
+GUESSED_IMAGE_TOKENS = 5000  # one picture in a request whose token counts are lost (the API's most is a little under)
 NOT_BILLED = "spending limit"
 # Texts of errors where the request never reached a model, so nothing was billed.
 # Only asked when the client itself did not say (`maybe_billed` on the error).
@@ -253,17 +254,20 @@ class BudgetedClient:
     def for_business(self, key: str) -> "BudgetedClient":
         return BudgetedClient(self._inner, self._budget, self._models, key)
 
-    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any],
+                 images: list[tuple[str, bytes]] | None = None) -> ModelReply:
         budget, settings = self._budget, self._budget.settings
         budget.check("model call", self._business)
+        more = {"images": images} if images else {}  # only named when there are some
+        pictures = len(images or ())
         try:
-            answer = self._inner.complete(role=role, system=system, user=user, schema=schema)
+            answer = self._inner.complete(role=role, system=system, user=user, schema=schema, **more)
         except ModelError as err:
             # A refused or expired key ends up here: make it loud in the log.
             log.error("MODEL CALL FAILED (%s): %s", role, err)
             guesses = _guesses(err)
             if guesses:
-                budget.add(guesses * self._guess(role, system, user),
+                budget.add(guesses * self._guess(role, system, user, pictures),
                            f"failed model call ({role}), estimated for {guesses} request(s) that may have been billed",
                            self._business)
             raise
@@ -274,18 +278,18 @@ class BudgetedClient:
         late = int(getattr(answer, "timed_out_attempts", 0) or 0)
         what = f"model call ({role})"
         if late > 0:
-            usd += late * self._guess(role, system, user)
+            usd += late * self._guess(role, system, user, pictures)
             what += f", with an estimate for {late} earlier request(s) that timed out"
         budget.add(usd, what, self._business)
         return answer
 
-    def _guess(self, role: str, system: str, user: str) -> float:
+    def _guess(self, role: str, system: str, user: str, pictures: int = 0) -> float:
         """USD for one request whose token counts are lost: the model
         answered but the answer was unusable (cut off, not JSON), or no
         answer came in time and the model may have run all the same. That
         request was probably billed, so a generous guess is charged: the cap
         must still hold."""
-        size = (len(system) + len(user)) // 2
+        size = (len(system) + len(user)) // 2 + pictures * GUESSED_IMAGE_TOKENS
         return charge(self._budget.settings, model=self._models.get(role, ""), role=role, input_tokens=size,
                       cache_write_tokens=size, output_tokens=GUESSED_OUTPUT_TOKENS)
 

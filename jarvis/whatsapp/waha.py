@@ -6,6 +6,10 @@ Two locks live here on purpose:
    with another program, so the connection must not be able to disturb it.
 2. Every send names a group, and a group that is not on the allowed list is
    refused before any request is made.
+
+`download_media` keeps both: it is a read (one GET, nothing changes on the
+WAHA side), and it can only ask the configured WAHA server for a path under
+/api/files/, whatever address it is handed.
 """
 
 from __future__ import annotations
@@ -37,6 +41,22 @@ class WahaUnknown(WahaError):
 
 class NotAllowed(WahaError):
     """A send to a group that is not on the allowed list. Refused locally."""
+
+
+class MediaRefused(WahaRefused):
+    """A picture that is not fetched or not kept: its address is not a file
+    of this WAHA server, or the file is larger than allowed. Decided here."""
+
+
+MEDIA_PATH = "/api/files/"
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect is never followed: the request carries the WAHA key, and
+    a redirect could carry it to another server. It becomes an HTTP error."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
 
 
 class Waha:
@@ -82,6 +102,54 @@ class Waha:
         """Who is in a listed group, as WAHA reports it (a list of {"id", "role", ...})."""
         session, group = (urllib.parse.quote(v, safe="@") for v in (self._session, self._check(group_id)))
         return self._call("GET", f"/api/{session}/groups/{group}/participants/v2", name="group participants")
+
+    def download_media(self, url: str, max_bytes: int) -> bytes:
+        """The bytes of a picture WAHA received, at most `max_bytes` of them.
+
+        WAHA reports the address with its own idea of its host (often
+        http://localhost:3000/api/files/...), which need not be how Jarvis
+        reaches it. So only the path and the query of `url` are used, and
+        they are asked of the configured WAHA server, with the key. A path
+        that does not start with /api/files/ is refused before any request
+        (MediaRefused), and so is a file larger than `max_bytes`: reading
+        stops there and nothing of it is kept. Nothing is written to disk,
+        and no error text holds the address."""
+        try:
+            parts = urllib.parse.urlsplit(url if isinstance(url, str) else "")
+            path = parts.path
+        except ValueError:
+            path, parts = "", None
+        plain = urllib.parse.unquote(path)
+        if parts is None or not path.startswith(MEDIA_PATH) or len(path) <= len(MEDIA_PATH) \
+                or ".." in plain.split("/") or "\\" in plain or any(ord(ch) < 33 for ch in path):
+            raise MediaRefused("the address of the picture is not a file of this WAHA server; it was not fetched")
+        limit = max(int(max_bytes), 0)
+        request = urllib.request.Request(self._base + path + (f"?{parts.query}" if parts.query else ""),
+                                         method="GET", headers={"X-Api-Key": self._key, "Accept": "*/*"})
+        try:
+            with urllib.request.build_opener(_NoRedirects).open(request, timeout=self._timeout) as response:
+                said = response.headers.get("Content-Length")
+                if said and said.strip().isdigit() and int(said) > limit:
+                    raise MediaRefused(f"the picture is larger than the {limit:,} bytes allowed; it was not read")
+                data = response.read(limit + 1)
+        except MediaRefused:
+            raise
+        except urllib.error.HTTPError as err:
+            kind = WahaRefused if 300 <= err.code < 500 else WahaUnknown
+            hint = {401: " (the WAHA key is wrong or missing)", 404: " (WAHA no longer has the file)"}.get(err.code, "")
+            raise kind(f"WAHA answered {err.code} to GET media file{hint}") from None
+        except urllib.error.URLError as err:
+            reason = err.reason
+            if isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
+                raise WahaDown("WAHA could not be reached for GET media file") from None
+            raise WahaUnknown(f"no clear answer from WAHA to GET media file ({type(reason).__name__})") from None
+        except (TimeoutError, ConnectionError, OSError, ValueError) as err:
+            raise WahaUnknown(f"no clear answer from WAHA to GET media file ({type(err).__name__})") from None
+        if len(data) > limit:
+            raise MediaRefused(f"the picture is larger than the {limit:,} bytes allowed; it was not read")
+        if not data:
+            raise MediaRefused("WAHA answered with an empty file for the picture")
+        return data
 
     # --- sending (allowed groups only) -----------------------------------
     def send_text(self, group_id: str, text: str, reply_to: str | None = None) -> None:

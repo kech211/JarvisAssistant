@@ -98,7 +98,8 @@ WORDS = {
                   "routine_missed": "rutin terlewat", "routines_unreadable": "daftar rutin tidak terbaca",
                   # from the WhatsApp connection
                   "send_failed": "gagal kirim", "reply_not_sent": "balasan tidak terkirim",
-                  "connection_gap": "sempat terputus", "message_not_stored": "pesan tidak tersimpan"},
+                  "connection_gap": "sempat terputus", "message_not_stored": "pesan tidak tersimpan",
+                  "photo_unread": "foto tidak terbaca"},
         # the expenses tab (only drawn when a business has the "expenses" feature)
         "tab_expenses": "Pengeluaran", "exp_title": "Pengeluaran",
         "exp_how_to": "Diisi Jarvis dari chat. Centang \"Batal\" kalau sebuah catatan salah: catatan itu dibatalkan dan tidak dihitung lagi. Jarvis membaca centang dalam ±1 menit.",
@@ -171,7 +172,8 @@ WORDS = {
                   "knowledge_gap": "Jarvis did not know",
                   "routine_missed": "routine missed", "routines_unreadable": "routine list unreadable",
                   "send_failed": "sending failed", "reply_not_sent": "reply not sent",
-                  "connection_gap": "was disconnected", "message_not_stored": "message not stored"},
+                  "connection_gap": "was disconnected", "message_not_stored": "message not stored",
+                  "photo_unread": "photo not read"},
         "tab_expenses": "Expenses", "exp_title": "Expenses",
         "exp_how_to": "Filled in by Jarvis from the chat. Tick \"Void\" when an entry is wrong: it is cancelled and no longer counted. Jarvis reads the tick within about a minute.",
         "exp_today": "Today", "exp_week": "This week", "exp_month": "This month ({month})",

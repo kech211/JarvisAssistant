@@ -124,6 +124,7 @@ def test_router_prompt_is_short_and_lists_routes(root):
 
 
 PROMPTS = ("router", "router_mentioned", "assistant", "sop_expert", "researcher_query", "researcher_answer")
+ALONE = ("photo_reader",)  # sent as it is: no business, no placeholders
 PARTS = ("task_actions", "shared_rules", "box", "expense_actions", "expense_router", "expense_router_mentioned")
 
 
@@ -132,7 +133,9 @@ def _prompt_texts():
 
 
 def test_every_prompt_file_is_known_to_these_tests():
-    assert set(_prompt_texts()) == {f"{name}.md" for name in PROMPTS + PARTS}
+    assert set(_prompt_texts()) == {f"{name}.md" for name in PROMPTS + PARTS + ALONE}
+    for name in ALONE:
+        assert "{{" not in _prompt_texts()[f"{name}.md"]
 
 
 def test_prompt_files_do_not_shout():

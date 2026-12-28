@@ -8,7 +8,7 @@ has an odd shape makes the event "not a message for us", never a crash.
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
@@ -32,13 +32,25 @@ class WaMessage:
     from_me: bool
     forwarded: bool
     mentioned: tuple[str, ...]  # ids WhatsApp says were tagged
+    # Where WAHA says the picture of a photo message can be fetched, and its kind of file. None when
+    # WAHA did not say (see "Photos" in DESIGN.md). The address is never logged or shown to a model.
+    media_url: str | None = None
+    media_mime: str | None = None
+    # Filled in by the connection after the photo was read (never by WAHA): what it shows, and
+    # whether that is a proof of payment ("receipt"), something else ("other"), or "" when not read.
+    image_shows: str | None = None
+    photo_kind: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "WaMessage":
-        return cls(**{**data, "mentioned": tuple(data.get("mentioned", ()))})
+        """Also reads a row stored by an older version (fewer fields) or a
+        newer one (fields this version does not know, which are left out)."""
+        known = {f.name for f in fields(cls)}
+        kept = {key: value for key, value in data.items() if key in known}
+        return cls(**{**kept, "mentioned": tuple(data.get("mentioned", ()))})
 
 
 def session_status(event: Any, session: str) -> str | None:
@@ -78,9 +90,10 @@ def parse_message(event: Any, session: str, listen_groups: Iterable[str]) -> WaM
     body = p.get("body")
     text = body[:MAX_TEXT_CHARS] if isinstance(body, str) else ""
     kind = _kind(p)
+    raw = p.get("_data") if isinstance(p.get("_data"), dict) else {}
     if not text.strip() and kind == "text":
         return None  # joins, leaves, stickers, polls: nothing to read
-    raw = p.get("_data") if isinstance(p.get("_data"), dict) else {}
+    media_url, media_mime = _media(p, raw) if kind == "photo" else (None, None)
     quoted = p.get("replyTo")
     reply_to = quoted.get("id") if isinstance(quoted, dict) and isinstance(quoted.get("id"), str) else None
     return WaMessage(
@@ -88,7 +101,8 @@ def parse_message(event: Any, session: str, listen_groups: Iterable[str]) -> WaM
         sender_name=_first_text(raw, ("notifyName", "pushName", "PushName")) or "",
         sent_at=float(stamp), text=text, kind=kind, reply_to=short_id(reply_to) if reply_to else None,
         from_me=from_me, forwarded=bool(_find(raw, ("isforwarded",))),
-        mentioned=tuple(_ids(_find(raw, ("mentionedidlist", "mentionedjid")))))
+        mentioned=tuple(_ids(_find(raw, ("mentionedidlist", "mentionedjid")))),
+        media_url=media_url, media_mime=media_mime)
 
 
 def short_id(full_id: str) -> str:
@@ -125,8 +139,8 @@ def to_incoming(msg: WaMessage, *, sender_id: str, mentions_jarvis: bool) -> Inc
     return IncomingMessage(
         group_id=msg.group_id, sender_id=sender_id, sender_name=msg.sender_name,
         sent_at=datetime.fromtimestamp(msg.sent_at, tz=timezone.utc), message_id=msg.short_id,
-        kind=msg.kind, text=msg.text, reply_to=msg.reply_to, mentions_jarvis=mentions_jarvis,
-        forwarded=msg.forwarded)
+        kind=msg.kind, text=msg.text, image_shows=msg.image_shows or None, reply_to=msg.reply_to,
+        mentions_jarvis=mentions_jarvis, forwarded=msg.forwarded)
 
 
 # --- reading the engine's raw data, carefully ------------------------------
@@ -137,6 +151,28 @@ def _kind(payload: dict[str, Any]) -> str:
     mime = media.get("mimetype") if isinstance(media, dict) else ""
     mime = mime if isinstance(mime, str) else ""
     return "voice" if mime.startswith("audio/") else "photo"
+
+
+MAX_MEDIA_URL_CHARS = 2000
+
+
+def _media(payload: dict[str, Any], raw: dict[str, Any]) -> tuple[str | None, str | None]:
+    """(address, kind of file) of the picture of a media message, each None
+    when WAHA did not give it. Only the documented shape is believed:
+    payload["media"] = {"url": "...", "mimetype": "..."}. Anything else (no
+    "media", a list, a url that is not text) is "no address". A sticker is a
+    picture too, but never one worth reading: it gets no address."""
+    media = payload.get("media")
+    if not isinstance(media, dict):
+        return None, None
+    mime = media.get("mimetype")
+    mime = mime.split(";")[0].strip().lower()[:100] if isinstance(mime, str) and mime.strip() else None
+    url = media.get("url")
+    if not isinstance(url, str) or not url.strip() or len(url) > MAX_MEDIA_URL_CHARS:
+        return None, mime
+    if _find(raw, ("stickermessage",)):
+        return None, mime
+    return url.strip(), mime
 
 
 def _find(data: Any, wanted: tuple[str, ...], depth: int = 6) -> Any:
