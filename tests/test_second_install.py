@@ -42,6 +42,8 @@ def test_the_setting_gives_a_business_another_display_name(root, monkeypatch):
 @pytest.mark.parametrize("value, words", [
     ("gamma=Toko Lain", "does not have"), ("alpha", "key=name"), ("alpha=", "key=name"), ("=Toko", "key=name"),
     ("alpha=Satu;alpha=Dua", "twice"), ("alpha=Toko;beta", "key=name"), ("alpha=Toko\nbeta=Lain", "one line"),
+    ("alpha=" + "x" * 81, "80 characters"), ("alpha=Toko\tContoh", "tabs"), ("alpha=Toko\x07", "control"),
+    ("alpha=\"\"", "key=name"),
 ])
 def test_a_wrong_names_setting_stops_loading_with_a_plain_sentence(root, value, words):
     with pytest.raises(RegistryError) as err:
@@ -60,6 +62,14 @@ def test_the_owners_page_shows_the_name_from_the_setting(root, monkeypatch):
     finally:
         store.close()
     assert "Toko Contoh & Kopi" in str(page)
+
+
+@pytest.mark.parametrize("value, name", [
+    ('alpha="Toko Contoh & Kopi"', "Toko Contoh & Kopi"), ("alpha='Toko Contoh'", "Toko Contoh"),
+    ('alpha="Toko "Contoh""', 'Toko "Contoh"'), ("alpha=Toko 'Contoh", "Toko 'Contoh"), ("alpha=" + "x" * 80, "x" * 80),
+])
+def test_one_pair_of_quotes_around_a_name_is_taken_off(root, value, name):
+    assert Registry.load(root, env={"JARVIS_BUSINESS_NAMES": value}).get("alpha").name == name
 
 
 # --- phone numbers of members -------------------------------------------------

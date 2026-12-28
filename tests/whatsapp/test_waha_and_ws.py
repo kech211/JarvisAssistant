@@ -391,3 +391,27 @@ def test_a_redirect_is_never_followed_so_the_key_cannot_travel_to_another_server
         assert other.requests == []
     finally:
         other.close()
+
+
+def test_a_download_that_trickles_is_given_up_after_the_total_time_not_per_read(server):
+    """The socket timeout only limits one read: a server that keeps sending
+    a little could hold the worker for minutes. The whole download has a deadline."""
+    import time
+    server.files[FILE] = (200, b"\xff\xd8\xff" + b"x" * 400, {"X-Trickle": (20, 0.1)})  # about two seconds in all
+    w = Waha(server.url, KEY, "Jarvis", [GROUP], timeout=5, media_seconds=0.4)
+    started = time.monotonic()
+    with pytest.raises(WahaUnknown) as caught:
+        w.download_media(f"http://localhost:3000{FILE}?token=VERY-SECRET", 5_000_000)
+    assert time.monotonic() - started < 1.5, "given up at the deadline, long before the file ended"
+    assert not isinstance(caught.value, MediaRefused) and "longer than" in str(caught.value)
+    assert "VERY-SECRET" not in str(caught.value) and "3EB0AA" not in str(caught.value)
+    # Within the deadline a file that comes in pieces is read whole, and the size cap still holds.
+    server.files[FILE] = (200, JPEG, {"X-Trickle": (50, 0.01)})
+    assert Waha(server.url, KEY, "Jarvis", [GROUP], timeout=5).download_media(FILE, 5_000_000) == JPEG
+    server.files[FILE] = (200, JPEG, {"X-Trickle": (50, 0.01), "Content-Length": None})
+    with pytest.raises(MediaRefused, match="larger"):
+        Waha(server.url, KEY, "Jarvis", [GROUP], timeout=5).download_media(FILE, 100)
+
+
+def test_the_download_deadline_is_thirty_seconds_unless_said_otherwise():
+    assert Waha("http://waha.test", KEY, "Jarvis", [GROUP])._media_seconds == 30

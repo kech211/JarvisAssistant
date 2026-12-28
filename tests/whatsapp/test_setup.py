@@ -254,3 +254,112 @@ def test_the_capped_searcher_shows_usage_to_the_brain_and_charges_every_search(t
     searcher.search("harga lem")
     assert searcher.last_usage["web_searches"] == 2 and searcher.available is True
     assert budget.spent() == pytest.approx(2 * SEARCH_USD)
+
+
+# --- the runbook's log lines are the program's own --------------------------------------------
+def _runbook_lines():
+    """The lines of the code block under "The log of a healthy first start" in the connection's
+    documentation, each as a pattern: "..." is anything, <name> a name, <time> the logger's time."""
+    import re
+    from tests.conftest import REPO
+    text = (REPO / "docs" / "whatsapp-connection.md").read_text(encoding="utf-8")
+    block = text.split("**The log of a healthy first start**", 1)[1].split("```", 2)[1]
+    patterns = []
+    for line in (line for line in block.splitlines() if line.strip()):
+        pattern = re.escape(line.strip())
+        for mark, anything in ((re.escape("..."), ".*"), (re.escape("<name>"), r"\S+"), (re.escape("<time>"), ".*")):
+            pattern = pattern.replace(mark, anything)
+        patterns.append((line.strip(), re.compile(pattern)))
+    return patterns
+
+
+def test_the_runbook_shows_the_lines_of_a_first_start_as_the_program_prints_them(server, tmp_path, monkeypatch, capsys):
+    """A whole first start of a second install against the pretend WAHA: bundle, discover, phones,
+    budget, start. Every line of the runbook must come out, in the runbook's order."""
+    import logging
+    import sys
+    import types
+    from tests.conftest import REPO
+    from jarvis.whatsapp import connection
+
+    source = tmp_path / "source" / "demo-toko"
+    shutil.copytree(FIXTURES / "demo-toko", source)
+    data = json.loads((source / "business.json").read_text())
+    people = [m["name"] for m in data["members"]]
+    assert people[:2] == ["Hadi", "Tia"]
+    data["members"][1]["phones"] = ["0812-0000-0001"]
+    data["members"].append({"name": "Rudi", "role": "staff", "phones": ["0812-0000-0002"]})
+    data["features"] = ["photos"]
+    (source / "business.json").write_text(json.dumps(data))
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:xz") as archive:
+        archive.add(source, arcname="demo-toko")
+    root = tmp_path / "app"
+    root.mkdir()
+    shutil.copytree(REPO / "prompts", root / "prompts")
+    shutil.copy(REPO / "settings.json", root / "settings.json")
+    for name, value in (("JARVIS_BUSINESS_BUNDLE", base64.b64encode(buffer.getvalue()).decode()),
+                        ("WAHA_SESSION", "Jarvis"), ("JARVIS_SETUP_BUSINESS", "demo-toko"),
+                        ("JARVIS_SETUP_GROUP_NAME", "Demo Toko Staff"), ("JARVIS_SETUP_NAMES", "Hadi"),
+                        ("ANTHROPIC_API_KEY", "not-a-real-key"), ("JARVIS_DRY_RUN", "true")):
+        monkeypatch.setenv(name, value)
+    for name in ("JARVIS_BUNDLE_KEY", "JARVIS_BUNDLE_FILE", "JARVIS_BUSINESS_NAMES", "JARVIS_SPEND_LIMIT_USD",
+                 "JARVIS_SPEND_LIMITS_USD", "JARVIS_SPEND_RECOUNT", "JARVIS_BUSINESSES_DIR", "JARVIS_SETUP_MINUTES"):
+        monkeypatch.delenv(name, raising=False)
+    server.answers[f"/api/Jarvis/groups/{GROUP}/participants/v2"] = (200, [
+        {"id": "77700077@lid", "pn": "6200000001@c.us"}, {"id": "5550001@lid"},
+        {"id": "5550002@lid", "pn": "6281200000001@c.us"}])
+    # The model key is checked for real, against a stand-in for the SDK that says yes.
+    fake = types.ModuleType("anthropic")
+    fake.Anthropic = lambda **kw: types.SimpleNamespace(models=types.SimpleNamespace(list=lambda **kw: None))
+    for name in ("AuthenticationError", "PermissionDeniedError", "APIError"):
+        setattr(fake, name, type(name, (Exception,), {}))
+    monkeypatch.setitem(sys.modules, "anthropic", fake)
+    monkeypatch.setattr(cli, "_log_costs_daily", lambda root, db: print(cli.cost_report(root, db), flush=True))
+
+    def until_listening(self, stop=None):
+        stop = threading.Event()
+        intake = connection.Intake(self.cfg, connection.State(self.db_path), self.now, photo_groups=self.photo_groups())
+        thread = threading.Thread(target=connection.listen, args=(self.cfg, intake, self.waha, stop), daemon=True)
+        thread.start()
+        deadline = time.time() + 5
+        while self.state.status().get("listener") != "connected" and time.time() < deadline:
+            server.events.put({"event": "session.status", "session": "Jarvis", "payload": {"status": "WORKING"}})
+            time.sleep(0.05)
+        stop.set()
+        thread.join(timeout=5)
+        raise Stop
+
+    monkeypatch.setattr(connection.Connection, "run_forever", until_listening)
+
+    def write_the_code_words():
+        deadline = time.time() + 5
+        while not server.ws_queries and time.time() < deadline:
+            time.sleep(0.02)
+        server.events.put(message_event("A1", "halo lab Hadi @77700077", sender="5550001@lid", group=GROUP))
+
+    threading.Thread(target=write_the_code_words, daemon=True).start()
+    logged = logging.StreamHandler(sys.stdout)  # the logger's lines go where the printed ones go, as on a server
+    logged.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
+    logging.getLogger().addHandler(logged)
+    before = logging.getLogger().level
+    logging.getLogger().setLevel(logging.INFO)
+    try:
+        with pytest.raises(Stop):
+            cli.main(["serve", "--root", str(root), "--db", str(root / "data" / "j.db")])
+    finally:
+        logging.getLogger().removeHandler(logged)
+        logging.getLogger().setLevel(before)
+    time.sleep(0.2)  # the cost report comes from a thread of its own
+    out = [line.strip() for line in capsys.readouterr().out.splitlines() if line.strip()]
+    apart = ("Jarvis model costs, all time", "No model calls are on record for this period.", "Detail of the model costs")
+    at = 0
+    for written, pattern in _runbook_lines():
+        if written in apart:
+            assert written in out, f"the runbook's line is not printed: {written}"
+            continue
+        found = next((n for n in range(at, len(out)) if pattern.fullmatch(out[n])), None)
+        assert found is not None, f"the runbook's line is not printed here, in this order: {written}\n" + "\n".join(out[at:])
+        at = found + 1
+    assert not any("812" in line or "555" in line or GROUP in line for line in out), "no number, no id"
+    assert "These names may be claimed with the code words: Rudi." in out, "Hadi has an id: not open"

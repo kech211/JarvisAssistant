@@ -127,6 +127,9 @@ def test_only_a_photo_gets_an_address():
     sticker = parse(photo_event({"url": URL, "mimetype": "image/webp"},
                                 _data={"message": {"stickerMessage": {"mimetype": "image/webp"}}}))
     assert sticker.kind == "photo" and sticker.media_url is None, "a sticker is never worth reading"
+    assert sticker.media_mime == events.STICKER, "and it says so: no address is not a fault of WAHA here"
+    bare = parse(photo_event({"mimetype": "image/webp"}, _data={"message": {"stickerMessage": {"isAnimated": True}}}))
+    assert (bare.media_url, bare.media_mime) == (None, events.STICKER), "also when WAHA gave no address for it"
 
 
 def test_a_row_stored_before_photos_were_read_is_still_understood():

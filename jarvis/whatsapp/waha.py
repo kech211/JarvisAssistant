@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,6 +50,8 @@ class MediaRefused(WahaRefused):
 
 
 MEDIA_PATH = "/api/files/"
+MEDIA_CHUNK = 64 * 1024  # a picture is read in pieces of this size, and the clock is looked at between them
+MEDIA_SECONDS = 30.0  # the whole download of one picture, from the request to its last byte
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -61,10 +64,11 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 
 class Waha:
     def __init__(self, base_url: str, api_key: str, session: str, allowed_groups: Iterable[str],
-                 timeout: float = 15.0):
+                 timeout: float = 15.0, media_seconds: float = MEDIA_SECONDS):
         self._base, self._key, self._session = base_url.rstrip("/"), api_key, session
         self._allowed = frozenset(allowed_groups)
         self._timeout = timeout
+        self._media_seconds = media_seconds
 
     # --- reading (changes nothing) ---------------------------------------
     def session_info(self) -> dict[str, Any]:
@@ -113,7 +117,14 @@ class Waha:
         that does not start with /api/files/ is refused before any request
         (MediaRefused), and so is a file larger than `max_bytes`: reading
         stops there and nothing of it is kept. Nothing is written to disk,
-        and no error text holds the address."""
+        and no error text holds the address.
+
+        The whole download has a deadline (`media_seconds`, 30). The socket
+        timeout alone only limits ONE read, so a server that keeps sending
+        a little could hold the worker for minutes: the file is read in
+        pieces of 64 KB and the clock is looked at between them. Past the
+        deadline it is WahaUnknown and nothing is kept. (One read can still
+        wait for the socket timeout, so the worst case is the two together.)"""
         try:
             parts = urllib.parse.urlsplit(url if isinstance(url, str) else "")
             path = parts.path
@@ -126,13 +137,27 @@ class Waha:
         limit = max(int(max_bytes), 0)
         request = urllib.request.Request(self._base + path + (f"?{parts.query}" if parts.query else ""),
                                          method="GET", headers={"X-Api-Key": self._key, "Accept": "*/*"})
+        deadline = time.monotonic() + self._media_seconds
+        late = WahaUnknown(f"no clear answer from WAHA to GET media file (it took longer than"
+                           f" {self._media_seconds:g} seconds)")
         try:
-            with urllib.request.build_opener(_NoRedirects).open(request, timeout=self._timeout) as response:
+            with urllib.request.build_opener(_NoRedirects).open(
+                    request, timeout=max(min(self._timeout, self._media_seconds), 0.001)) as response:
                 said = response.headers.get("Content-Length")
                 if said and said.strip().isdigit() and int(said) > limit:
                     raise MediaRefused(f"the picture is larger than the {limit:,} bytes allowed; it was not read")
-                data = response.read(limit + 1)
-        except MediaRefused:
+                pieces, size = [], 0
+                while size <= limit:
+                    if time.monotonic() > deadline:
+                        raise late
+                    # read1: what one read of the socket gives, so the clock is looked at again soon.
+                    piece = response.read1(min(MEDIA_CHUNK, limit + 1 - size))
+                    if not piece:
+                        break
+                    pieces.append(piece)
+                    size += len(piece)
+                data = b"".join(pieces)
+        except WahaError:
             raise
         except urllib.error.HTTPError as err:
             kind = WahaRefused if 300 <= err.code < 500 else WahaUnknown

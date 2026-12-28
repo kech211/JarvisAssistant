@@ -7,8 +7,9 @@ Tables (all start with wa_ so they never clash with the brain's tables):
 - wa_status: small key/value notes behind the "is Jarvis connected?" signal.
 - wa_gaps: stretches of time in which Jarvis was not listening, until they
   have been reported to the owner.
-- wa_photos: one row per photo message: where WAHA says its picture can be
-  fetched, and what became of reading it. Kept apart from wa_inbox so that
+- wa_photos: one row per photo message of a group whose business has its
+  photos read (no other group ever gets a row): where WAHA says its picture
+  can be fetched, until the photo was looked at, and what became of reading it. Kept apart from wa_inbox so that
   the stored message keeps the shape every version of this code can read.
   The picture itself is never stored, here or anywhere.
 
@@ -99,8 +100,11 @@ class State:
         return [dict(r) for r in self._conn.execute(sql, tuple(args)).fetchall()]
 
     # --- inbox -------------------------------------------------------------
-    def add_inbox(self, msg: WaMessage, now: float) -> bool:
-        """Keep a message. False when it was already here (WAHA delivered it twice)."""
+    def add_inbox(self, msg: WaMessage, now: float, photo: bool = False) -> bool:
+        """Keep a message. False when it was already here (WAHA delivered it twice).
+        `photo`: this group's business has its photos read, so the address
+        of a picture is kept (wa_photos) until the photo was looked at.
+        Without it nothing about the picture is written anywhere."""
         stored = {key: value for key, value in msg.as_dict().items() if key not in PHOTO_FIELDS}
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")  # the message and the note about its picture are kept together
@@ -109,7 +113,7 @@ class State:
                 "INSERT OR IGNORE INTO wa_inbox (group_id, short_id, full_id, received_at, message) VALUES (?,?,?,?,?)",
                 (msg.group_id, msg.short_id, msg.full_id, now, json.dumps(stored, ensure_ascii=True)))
             new = cursor.rowcount == 1
-            if new and msg.kind == "photo":
+            if new and photo and msg.kind == "photo":
                 conn.execute("INSERT OR IGNORE INTO wa_photos (group_id, short_id, url, mime) VALUES (?,?,?,?)",
                              (msg.group_id, msg.short_id, msg.media_url, msg.media_mime))
             conn.execute("COMMIT")
@@ -127,7 +131,8 @@ class State:
             " ORDER BY i.id", (now - quiet, now - 5 * quiet))
         for row in rows:
             msg = WaMessage.from_dict(json.loads(row["message"]))
-            # A photo kept by an older version has no wa_photos row: `photo` is None and it is left alone.
+            # A photo of a group whose photos are not read, or one kept by an older version, has no
+            # wa_photos row: `photo` is None and it is left alone.
             row["photo"] = photo = self.photo(msg.group_id, msg.short_id) if msg.kind == "photo" else None
             if photo is not None:
                 read = photo["state"] in PHOTO_READ
@@ -152,6 +157,15 @@ class State:
         """The final word on a photo. The address is dropped: it is never needed again."""
         self._conn.execute("UPDATE wa_photos SET state=?, shows=?, url=NULL WHERE group_id=? AND short_id=?",
                            (state, shows, group_id, short_id))
+
+    def forget_photo_addresses(self, keep_groups: Iterable[str]) -> int:
+        """Drop every stored address of a picture outside `keep_groups` (the
+        groups whose photos are read). An earlier version kept the address
+        for every photo of every group; nobody will ever fetch those."""
+        keep = list(keep_groups)
+        marks = ",".join("?" * len(keep))
+        return self._conn.execute(
+            f"UPDATE wa_photos SET url=NULL WHERE url IS NOT NULL AND group_id NOT IN ({marks})", keep).rowcount
 
     def photo_reads_between(self, business: str, start: datetime, end: datetime) -> int:
         """How many photo reads this business made from `start` up to, not

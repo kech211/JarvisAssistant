@@ -154,6 +154,7 @@ def _kind(payload: dict[str, Any]) -> str:
 
 
 MAX_MEDIA_URL_CHARS = 2000
+STICKER = "sticker"  # stands in for the kind of file of a sticker: a picture that is never read
 
 
 def _media(payload: dict[str, Any], raw: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -161,7 +162,10 @@ def _media(payload: dict[str, Any], raw: dict[str, Any]) -> tuple[str | None, st
     when WAHA did not give it. Only the documented shape is believed:
     payload["media"] = {"url": "...", "mimetype": "..."}. Anything else (no
     "media", a list, a url that is not text) is "no address". A sticker is a
-    picture too, but never one worth reading: it gets no address."""
+    picture too, but never one worth reading: it gets no address and the
+    kind STICKER, so that nobody takes the missing address for a fault of WAHA."""
+    if _find(raw, ("stickermessage",)):
+        return None, STICKER
     media = payload.get("media")
     if not isinstance(media, dict):
         return None, None
@@ -169,8 +173,6 @@ def _media(payload: dict[str, Any], raw: dict[str, Any]) -> tuple[str | None, st
     mime = mime.split(";")[0].strip().lower()[:100] if isinstance(mime, str) and mime.strip() else None
     url = media.get("url")
     if not isinstance(url, str) or not url.strip() or len(url) > MAX_MEDIA_URL_CHARS:
-        return None, mime
-    if _find(raw, ("stickermessage",)):
         return None, mime
     return url.strip(), mime
 

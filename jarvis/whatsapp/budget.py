@@ -254,10 +254,16 @@ class BudgetedClient:
     def for_business(self, key: str) -> "BudgetedClient":
         return BudgetedClient(self._inner, self._budget, self._models, key)
 
+    def check_budget(self, what: str = "model call") -> None:
+        """Raise ModelError when a call made now would be refused (the
+        overall cap or this business's limit is reached). For work that
+        costs something before the call itself, like fetching a picture."""
+        self._budget.check(what, self._business)
+
     def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any],
                  images: list[tuple[str, bytes]] | None = None) -> ModelReply:
         budget, settings = self._budget, self._budget.settings
-        budget.check("model call", self._business)
+        self.check_budget()
         more = {"images": images} if images else {}  # only named when there are some
         pictures = len(images or ())
         try:

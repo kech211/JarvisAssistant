@@ -32,7 +32,8 @@ class PretendWaha:
         self.requests = []  # (method, path, body)
         self.answers = {}  # path -> (status, body) to answer instead of 200
         # path -> bytes of a pretend picture, or (status, bytes, {header: value}) for an odd answer.
-        # A header "Content-Length" of None leaves that header out.
+        # A header "Content-Length" of None leaves that header out. A pretend header "X-Trickle" of
+        # (bytes, seconds) is not sent: the file then leaves in pieces of that size with that pause between.
         self.files = {}
         self.queries = []  # the part after "?" of each request, in order ("" when none)
         self.keys = []  # the X-Api-Key header of each request for a file
@@ -76,12 +77,23 @@ class PretendWaha:
             def _send_file(self, entry):
                 status, raw, headers = entry if isinstance(entry, tuple) else (200, entry, {})
                 headers = {"Content-Type": "image/jpeg", "Content-Length": str(len(raw)), **headers}
+                trickle = headers.pop("X-Trickle", None)
                 self.send_response(status)
                 for name, value in headers.items():
                     if value is not None:
                         self.send_header(name, value)
                 self.end_headers()
-                self.wfile.write(raw)
+                if trickle is None:
+                    self.wfile.write(raw)
+                    return
+                import time
+                try:
+                    for start in range(0, len(raw), trickle[0]):
+                        self.wfile.write(raw[start:start + trickle[0]])
+                        self.wfile.flush()
+                        time.sleep(trickle[1])
+                except OSError:
+                    pass  # the client gave up: that is the point
 
             def do_GET(self):
                 if self.path.startswith("/ws"):

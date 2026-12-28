@@ -92,7 +92,7 @@ class Lab:
         self.conn = Connection(self.jarvis, self.cfg, self.waha, self.db, now=self.clock, sleep=self.clock.sleep,
                                rng=random.Random(7), learn_names=learn_names)
         self.state = self.conn.state
-        self.intake = Intake(self.cfg, State(self.db), self.clock)
+        self.intake = Intake(self.cfg, State(self.db), self.clock, photo_groups=self.conn.photo_groups())
         self.intake.connected("WORKING")
         self.alpha = self.jarvis.store.for_business("alpha")
 

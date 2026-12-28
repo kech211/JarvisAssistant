@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import unicodedata
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Mapping
@@ -148,6 +149,7 @@ class Registry:
 
 
 NAMES_ENV = "JARVIS_BUSINESS_NAMES"
+MAX_NAME_CHARS = 80  # a display name from the setting; a longer one is a pasting mistake
 
 
 def display_names(value: str | None) -> dict[str, str]:
@@ -157,20 +159,30 @@ def display_names(value: str | None) -> dict[str, str]:
     business sits in its business.json, inside the sealed bundle; this
     setting changes the name people see without sealing the bundle again.
     Pairs are split at ";" and each pair at its first "=", so a name may
-    hold "&", "+", "=" and spaces. Not set, or empty: no name changes."""
+    hold "&", "+", "=" and spaces. Not set, or empty: no name changes.
+    One pair of quotes around a name ('alpha="Toko Contoh"', as some panels
+    keep them) is taken off. A name is at most MAX_NAME_CHARS long and holds
+    no tab or other control character: it is shown on the page and put into
+    every prompt, so anything else stops loading."""
     names: dict[str, str] = {}
     value = (value or "").strip()
     if "\n" in value or "\r" in value:  # two settings pasted into one box
         raise RegistryError(f"{NAMES_ENV} must be one line: pairs key=name, separated by ';'")
+    if any(unicodedata.category(ch) == "Cc" for ch in value):
+        raise RegistryError(f"{NAMES_ENV} must not hold tabs or other control characters")
     for pair in value.split(";"):
         if not pair.strip():
             continue  # a ";" at the end, or two in a row
         key, _, name = (part.strip() for part in pair.partition("="))
+        if len(name) >= 2 and name[0] == name[-1] and name[0] in "\"'":
+            name = name[1:-1].strip()  # one pair of quotes around the name, never more
         if not key or not name:
             raise RegistryError(f"{NAMES_ENV} must be pairs key=name, separated by ';' (for example"
                                 " alpha=Toko Contoh & Kopi;beta=Other Name)")
         if key in names:
             raise RegistryError(f"{NAMES_ENV} names the business {key} twice")
+        if len(name) > MAX_NAME_CHARS:
+            raise RegistryError(f"{NAMES_ENV}: the name of {key} is longer than {MAX_NAME_CHARS} characters")
         names[key] = name
     return names
 
@@ -187,13 +199,51 @@ def _renamed(businesses: list[Business], value: str | None) -> list[Business]:
     return [replace(b, name=names[b.key]) if b.key in names else b for b in businesses]
 
 
+MIN_PHONE_DIGITS = 8  # shorter than this is not a mobile number, and could match an id by accident
+_PHONE_PUNCTUATION = set("-.()/")
+
+
+def phone_digits(written: object) -> str | None:
+    """A phone number as WhatsApp writes it inside an id: digits only, with
+    the country code. "0812-0000-0001", "+62 812 0000 0001" and "81200000001"
+    are all 6281200000001. A number written with "+" or "00" keeps its own
+    country code; without one it is taken as Indonesian (62). The "0" some
+    people keep after the Indonesian country code ("62 0812...",
+    "+62 (0) 812...") is dropped: no Indonesian number has one there.
+
+    Spaces of any kind, dashes, dots, brackets, slashes and the invisible
+    marks a number carries when it is copied out of WhatsApp (U+202A,
+    U+202C, U+200E, a no-break space...) are taken out first. Anything that
+    is then not plainly a phone number is None and matches nobody."""
+    if isinstance(written, bool) or not isinstance(written, (str, int)):
+        return None
+    text = "".join(ch for ch in str(written) if ch not in _PHONE_PUNCTUATION
+                   and not ch.isspace() and unicodedata.category(ch) not in ("Cf", "Zs", "Pd"))
+    abroad = text.startswith("+")
+    digits = text.replace("+", "")
+    if not digits.isascii() or not digits.isdigit():
+        return None
+    if digits.startswith("00"):
+        digits, abroad = digits[2:], True
+    if not abroad and digits.startswith("0"):
+        digits = "62" + digits[1:]
+    elif not abroad and digits.startswith("8"):
+        digits = "62" + digits
+    if digits.startswith("620"):
+        digits = "62" + digits[3:]
+    return digits if len(digits) >= MIN_PHONE_DIGITS else None
+
+
 def _phones(member: dict) -> tuple[str, ...]:
     """The optional "phones" list of one member in business.json, as text.
-    Anything but a list of numbers stops loading; the sentence names the
-    member and never shows what was written."""
+    Anything but a list of numbers that can be read as phone numbers stops
+    loading; the sentence names the member and never shows what was written."""
     phones = member.get("phones", [])
     if not isinstance(phones, list) or not all(isinstance(p, (str, int)) and not isinstance(p, bool) for p in phones):
         raise RegistryError(f"business.json: the phones of {member.get('name')} must be a list of phone numbers")
+    if not all(phone_digits(p) for p in phones):
+        raise RegistryError(f"business.json: a phone number of {member.get('name')} cannot be read as a phone number"
+                            " (digits with the country code or a leading zero; what was written is not shown here)")
     return tuple(str(p) for p in phones)
 
 

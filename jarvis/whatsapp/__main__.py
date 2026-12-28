@@ -31,6 +31,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
+from jarvis.context import RegistryError
 from jarvis.whatsapp import bundle, events, learn, ws
 from jarvis.whatsapp.config import ConfigError, load_config, make_config
 from jarvis.whatsapp.status import read_status
@@ -69,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "seal":
             return seal(args)
         return run(args)
-    except (ConfigError, WahaError, ws.WsError) as err:
+    except (ConfigError, WahaError, ws.WsError, RegistryError) as err:
         print(f"Stopped: {err}", file=sys.stderr)
         return 2
 
@@ -96,8 +97,13 @@ def run(args: argparse.Namespace) -> int:
     print(f"Jarvis is starting. Sending is {'OFF (dry run)' if cfg.dry_run else 'ON'}."
           f" Model spending so far ${budget.spent():.2f} of ${budget.limit:.2f}.{own}", flush=True)
     threading.Thread(target=_log_costs_daily, args=(root, args.db), daemon=True, name="cost-log").start()
-    # Somebody with a phone number who was not found in the group may still write the code words.
-    Connection(jarvis, cfg, waha, args.db, learn_names=[*late, *sorted(by_code_words)]).run_forever()
+    # Somebody with a phone number who was looked for and not found in the group may still write the code
+    # words. Nobody is added because WAHA had trouble: the connection then looks again later by itself.
+    learn_names = [*late, *sorted(by_code_words)]
+    opened = learn.open_names(root, jarvis.registry.all(), learn_names)
+    if opened:  # names only; somebody named in JARVIS_SETUP_NAMES who has an id already is not open
+        print(f"These names may be claimed with the code words: {', '.join(opened)}.", flush=True)
+    Connection(jarvis, cfg, waha, args.db, learn_names=learn_names).run_forever()
     return 0
 
 
@@ -199,7 +205,6 @@ def serve(args: argparse.Namespace) -> int:
     """Start-up for a server without a terminal. When something is missing
     it says so once and waits, instead of stopping and being restarted in a
     loop: fix the setting and restart the project."""
-    from jarvis.context import RegistryError
     from jarvis.whatsapp.waha import WahaDown, WahaUnknown
     while True:
         try:

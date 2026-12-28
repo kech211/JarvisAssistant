@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
+from jarvis.context import MIN_PHONE_DIGITS, phone_digits  # noqa: F401  (the one rule for reading a phone number)
+
 CODE = "halo lab"
 PROGRESS_FILE = "learning.json"
 
@@ -79,32 +81,87 @@ def clear_progress(root: Path) -> None:
     (Path(root) / "local" / PROGRESS_FILE).unlink(missing_ok=True)
 
 
-def guessed_names(root: Path, business: str) -> set[str]:
-    """Names whose ids were worked out by elimination, not said by the
-    person. Such a name can still be claimed with the code words."""
+def _marked(root: Path, business: str, mark: str) -> set[str]:
     try:
         data = json.loads((Path(root) / "local" / "ids.json").read_text(encoding="utf-8"))
-        return {str(n) for n in data.get(business, {}).get("guessed", [])}
+        return {str(n) for n in data.get(business, {}).get(mark, [])}
     except (OSError, ValueError, AttributeError, TypeError):
         return set()
 
 
-def add_member_id(root: Path, business: str, name: str, sender_id: str | list[str], guessed: bool = False) -> bool:
+def guessed_names(root: Path, business: str) -> set[str]:
+    """Names whose ids were worked out by elimination, not said by the
+    person. Such a name can still be claimed with the code words."""
+    return _marked(root, business, "guessed")
+
+
+def phone_names(root: Path, business: str) -> set[str]:
+    """Names whose ids ALL came from the phone number in the business file
+    (the group's member list, or a sender whose number it is). WhatsApp may
+    name that person in a message under a form that was not foreseen, so
+    such a name can still be claimed with the code words by a sender who is
+    nobody yet: there is always a way to become known."""
+    return _marked(root, business, "by_phone")
+
+
+def open_names(root: Path, businesses: Iterable[Any], names: Iterable[str]) -> list[str]:
+    """Who of `names` can really be claimed with the code words right now:
+    a member without a WhatsApp id, or with one that was only guessed. For
+    the line the start prints; names only."""
+    wanted = {str(n).strip().lower() for n in names}
+    found = set()
+    for business in businesses:
+        guessed = guessed_names(root, business.key)
+        found |= {m.name for m in business.members
+                  if m.name.lower() in wanted and (not real_ids(m.ids) or m.name in guessed)}
+    return sorted(found)
+
+
+def add_member_id(root: Path, business: str, name: str, sender_id: str | list[str], guessed: bool = False,
+                  by_phone: bool = False) -> bool:
     """Write one learned person (one id, or the forms of their id) into
-    local/ids.json. False, and nothing written, when that name has an id
-    there already, unless that id was only a guess: what the person says
-    with the code words replaces a guess. `guessed` marks this write as one."""
+    local/ids.json. True when something was written. What is allowed
+    depends on the proof:
+
+    - the code words (neither flag): only for a name that has no id, or
+      whose ids are marked as a guess (they are replaced) or as coming from
+      the phone number alone (the new id is added). The mark goes: what the
+      person says is final. A name that is taken cannot be taken over.
+    - `guessed` (elimination): only for a name that has no id; marked.
+    - `by_phone` (the number in the business file): the ids are ADDED to
+      what the name has; a guess is replaced. A name that had no id of its
+      own is marked "by_phone"; a name the person claimed stays unmarked."""
     path = Path(root) / "local" / "ids.json"
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     entry = data.setdefault(business, {})
-    members, guesses = entry.setdefault("members", {}), [str(n) for n in entry.get("guessed", [])]
-    if members.get(name) and (guessed or name not in guesses):
-        return False
-    members[name] = [sender_id] if isinstance(sender_id, str) else sorted(sender_id)
-    guesses = sorted({*guesses, name} if guessed else set(guesses) - {name})
-    entry.pop("guessed", None)
-    if guesses:
-        entry["guessed"] = guesses
+    members = entry.setdefault("members", {})
+    guesses, phoned = ({str(n) for n in entry.get(mark, [])} for mark in ("guessed", "by_phone"))
+    new = [sender_id] if isinstance(sender_id, str) else sorted(sender_id)
+    have = list(members.get(name) or [])
+    if by_phone:
+        have = [] if name in guesses else have
+        fresh = sorted({*have, *new})
+        if fresh == sorted(have):
+            return False
+        if not have:
+            phoned.add(name)
+    elif guessed:
+        if have:
+            return False
+        fresh = new
+        guesses.add(name)
+    else:
+        if have and name not in guesses and name not in phoned:
+            return False
+        fresh = sorted({*have, *new}) if have and name not in guesses else new
+        phoned.discard(name)
+    if not guessed:
+        guesses.discard(name)
+    members[name] = fresh
+    for mark, names in (("guessed", guesses), ("by_phone", phoned)):
+        entry.pop(mark, None)
+        if names:
+            entry[mark] = sorted(names)
     _write(path, data)
     return True
 
@@ -222,75 +279,92 @@ def label_unnamed(root: Path, businesses_dir: Any, groups: Iterable[str], waha: 
 
 
 # --- members found by the phone number in the business file -----------------
-MIN_PHONE_DIGITS = 8  # shorter than this is not a mobile number, and could match an id by accident
+PHONE_FIELDS = ("pn", "phoneNumber", "phone")  # where a member list may carry a bare number (no "@")
+PHONE_DOMAINS = ("c.us", "s.whatsapp.net")  # the ids whose first part is the phone number
 
 
-def phone_digits(written: Any) -> str | None:
-    """A phone number as WhatsApp writes it inside an id: digits only, with
-    the country code. "0812-0000-0001", "+62 812 0000 0001" and "81200000001"
-    are all 6281200000001. A number written with "+" or "00" keeps its own
-    country code; without one it is taken as Indonesian (62). Anything that
-    is not plainly a phone number is None and matches nobody."""
-    if isinstance(written, bool) or not isinstance(written, (str, int)):
-        return None
-    text = str(written).strip()
-    abroad = text.startswith("+")
-    digits = text.translate({ord(ch): None for ch in "+ -.()"})
-    if not digits.isascii() or not digits.isdigit():
-        return None
-    if digits.startswith("00"):
-        digits, abroad = digits[2:], True
-    if not abroad and digits.startswith("0"):
-        digits = "62" + digits[1:]
-    elif not abroad and digits.startswith("8"):
-        digits = "62" + digits
-    return digits if len(digits) >= MIN_PHONE_DIGITS else None
-
-
-def _phones(member: Any) -> set[str]:
+def member_phones(member: Any) -> set[str]:
+    """The phone numbers of one member of the business file, normalised."""
     return {digits for digits in map(phone_digits, getattr(member, "phones", ())) if digits}
+
+
+_phones = member_phones
+
+
+def phone_forms(digits: str) -> list[str]:
+    """The two plain ids of a phone number, without a ":device" part. A
+    message names its sender by one of them when it names a number at all."""
+    return [f"{digits}@{domain}" for domain in PHONE_DOMAINS]
+
+
+def _numbers(person: Any, forms: list[str]) -> set[str]:
+    """Every number one entry of the member list shows: the first part of
+    each id, and a bare number under "pn" / "phoneNumber" / "phone"."""
+    found = {_local(f) for f in forms}
+    if isinstance(person, dict):
+        for value in (person.get(k) for k in PHONE_FIELDS):
+            if not (isinstance(value, str) and "@" in value):
+                found.add(phone_digits(value) or "")
+    return found - {""}
 
 
 def waiting_for_phone(business: Any) -> list[Any]:
     """The members who can be found by phone: a usable number in the
     business file and no WhatsApp id yet."""
-    return [m for m in business.members if not real_ids(m.ids) and _phones(m)]
+    return [m for m in business.members if not real_ids(m.ids) and member_phones(m)]
 
 
 def by_phone(business: Any, participants: Any) -> dict[str, list[str]]:
-    """{member name: every id form of that person} for each waiting member
-    whose phone number shows on exactly ONE person of the group.
+    """{member name: the ids to store for that person} for each waiting
+    member whose phone number shows on exactly ONE person of the group.
 
     `participants` is WAHA's member list; one person can show under several
-    ids, and the phone form is one of them. Nothing is taken on a guess: the
-    person must not be Jarvis or a member who is known already, and two
-    waiting members who lead to the same person both stay as they are.
-    People who left, and entries that cannot be read, match nobody."""
+    ids, and the phone form is one of them, or the number stands bare under
+    "pn" / "phoneNumber" / "phone". The ids to store are every form the
+    list shows plus the two plain forms of the matched number
+    (`phone_forms`): the list may show "628...:12@s.whatsapp.net" where a
+    message says "628...@c.us", and ids are compared as whole texts.
+    Nothing is taken on a guess: the person must not be Jarvis or a member
+    who is known already, and two waiting members who lead to the same
+    person both stay as they are. People who left, and entries that cannot
+    be read, match nobody."""
     if not isinstance(participants, list):
         raise ValueError("the group's member list is not a list")
-    people = [_forms(p) for p in participants if not (isinstance(p, dict) and p.get("role") == "left")]
+    people = []
+    for person in participants:
+        if isinstance(person, dict) and person.get("role") == "left":
+            continue
+        forms = _forms(person)
+        people.append((forms, _numbers(person, forms)))
     known = {_local(i) for i in real_ids(business.jarvis_ids)} | {
         _local(i) for m in business.members for i in real_ids(m.ids)}
-    claims: dict[int, list[str]] = {}
+    claims: dict[int, list[tuple[str, set[str]]]] = {}
     for member in waiting_for_phone(business):
-        phones = _phones(member)
-        hits = [n for n, forms in enumerate(people) if any(_local(f) in phones for f in forms)]
-        if len(hits) == 1 and not any(_local(f) in known for f in people[hits[0]]):
-            claims.setdefault(hits[0], []).append(member.name)
-    return {names[0]: people[n] for n, names in claims.items() if len(names) == 1}
+        phones = member_phones(member)
+        hits = [n for n, (_, numbers) in enumerate(people) if numbers & phones]
+        if len(hits) == 1 and not people[hits[0]][1] & known:
+            claims.setdefault(hits[0], []).append((member.name, people[hits[0]][1] & phones))
+    return {found[0][0]: sorted({*people[n][0], *(f for digits in found[0][1] for f in phone_forms(digits))})
+            for n, found in claims.items() if len(found) == 1}
 
 
 def label_by_phone(root: Path, businesses_dir: Any, groups: Iterable[str], waha: Any) -> set[str]:
-    """At every start: write down the members whose phone number (in the
-    business file) shows in the member list of a group Jarvis listens to.
-    They are known from then on without writing the code words.
+    """At every start (and again later while somebody still waits, see
+    Connection): write down the members whose phone number (in the business
+    file) shows in the member list of a group Jarvis listens to. They are
+    known from then on without writing the code words.
 
     WAHA is only asked when somebody is waiting: a member with a phone
     number and no id. Anything unclear, or any trouble, changes nothing;
-    starting never waits for this or fails because of it. Returns the names
-    still waiting, who may use the code words instead. The lines printed
+    starting never waits for this or fails because of it.
+
+    Returns the names that may use the code words instead: the members who
+    were really looked for and NOT found in a member list that was read.
+    When the list could not be read nobody is returned: a name is never
+    opened to the code words because WAHA had trouble. The lines printed
     carry names and counts, never a number or an id."""
     left: set[str] = set()
+    written: set[str] = set()
     try:
         from jarvis.context import Registry
 
@@ -303,17 +377,18 @@ def label_by_phone(root: Path, businesses_dir: Any, groups: Iterable[str], waha:
             try:
                 matches = by_phone(found.business, waha.group_participants(group))
                 for name, forms in matches.items():
-                    if add_member_id(Path(root), found.business.key, name, forms):
+                    if add_member_id(Path(root), found.business.key, name, forms, by_phone=True):
+                        written.add(name)
                         print(f"{name} is known now from the phone number in the business file.", flush=True)
             except Exception as err:  # WAHA trouble, an odd answer, a full disk
-                matches = {}
-                print(f"Nobody was matched by phone number ({type(err).__name__}).", flush=True)
-            else:
-                missing = [name for name in waiting if name not in matches]
-                if missing:
-                    print(f"{len(missing)} member(s) with a phone number were not found in the group's member list:"
-                          f" each writes '{CODE} <name> @Jarvis' once.", flush=True)
-            left |= {name for name in waiting if name not in matches}
+                print(f"Nobody was matched by phone number ({type(err).__name__}). It is tried again later;"
+                      " no name was opened to the code words because of this.", flush=True)
+                continue
+            missing = [name for name in waiting if name not in matches]
+            if missing:
+                print(f"{len(missing)} member(s) with a phone number were not found in the group's member list:"
+                      f" each writes '{CODE} <name> @Jarvis' once.", flush=True)
+            left |= set(missing)
     except Exception as err:  # the business folders or local/ids.json could not be read
         print(f"Nobody was matched by phone number ({type(err).__name__}).", flush=True)
-    return left
+    return left - written

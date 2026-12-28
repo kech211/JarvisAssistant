@@ -24,7 +24,7 @@
     "researcher_query": 2000,
     "researcher": 8000,
     "searcher": 1500,
-    "photo_reader": 1200,
+    "photo_reader": 2000,
     "judge": 8000
   },
   "caps": {
@@ -49,10 +49,12 @@
     "free_route": true,
     "sqlite_busy_timeout_ms": 5000,
     "max_photo_reads_per_day": 40,
-    "max_photo_bytes": 5000000,
+    "max_photo_bytes": 3700000,
+    "max_photo_reads_per_burst": 5,
     "max_image_shows_chars": 400
   },
   "api": {"timeout_seconds": 240, "max_attempts": 3, "retry_wait_seconds": 2, "total_seconds": 500},
+  "api_overrides": {"photo_reader": {"timeout_seconds": 45, "max_attempts": 1, "total_seconds": 60}},
   "prices": {
     "web_search_per_use": 0.01,
     "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125},
