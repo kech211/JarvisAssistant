@@ -153,6 +153,14 @@ class Sdk:
                                content=[SimpleNamespace(type="text", text=json.dumps(self.data))])
 
 
+def _one(settings, schema):
+    sdk = Sdk()
+    AnthropicClient(settings, sdk=sdk).complete(role="photo_reader", system="s", user="u", schema=schema,
+                                                images=[("image/jpeg", JPEG)])
+    return sdk.sent[0]
+
+
+Sdk.one = staticmethod(_one)
 SETTINGS = Settings(models={"photo_reader": "small-vision", "router": "small"}, effort={"photo_reader": "low"},
                     max_output_tokens={"photo_reader": 1200})
 
@@ -261,20 +269,89 @@ def test_the_gemini_and_replay_clients_refuse_a_picture_clearly_and_send_nothing
 def test_the_shipped_settings_name_the_photo_reader_and_its_caps():
     settings = load_settings(REPO)
     assert settings.models["photo_reader"] == "claude-haiku-5-5" and settings.effort["photo_reader"] == "low"
-    assert 600 <= settings.max_output_tokens["photo_reader"] <= 2000
+    assert settings.max_output_tokens["photo_reader"] == 2000
     assert settings.models["photo_reader"] in settings.prices
     assert (settings.caps["max_photo_reads_per_day"], settings.caps["max_photo_bytes"],
-            settings.caps["max_image_shows_chars"]) == (40, 5_000_000, 400)
+            settings.caps["max_image_shows_chars"]) == (40, 3_700_000, 400)
+    # A picture grows by a third when it is sent (base64): what leaves stays under 5 MB.
+    assert settings.caps["max_photo_bytes"] * 4 / 3 < 5_000_000
+    assert settings.caps["max_photo_reads_per_burst"] == 5
 
 
 def test_the_photo_caps_have_defaults_and_are_checked(tmp_path):
     (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
     caps = load_settings(tmp_path).caps
-    assert (caps["max_photo_reads_per_day"], caps["max_photo_bytes"], caps["max_image_shows_chars"]) == (40, 5_000_000, 400)
-    for name, wrong in (("max_photo_reads_per_day", -1), ("max_photo_reads_per_day", "40"), ("max_photo_bytes", 0),
+    assert (caps["max_photo_reads_per_day"], caps["max_photo_bytes"], caps["max_image_shows_chars"]) == (40, 3_700_000, 400)
+    assert caps["max_photo_reads_per_burst"] == 5
+    for name, wrong in (("max_photo_reads_per_burst", 0), ("max_photo_reads_per_burst", "5"), ("max_photo_reads_per_day", -1), ("max_photo_reads_per_day", "40"), ("max_photo_bytes", 0),
                         ("max_photo_bytes", 1.5), ("max_image_shows_chars", 0), ("max_image_shows_chars", True)):
         (tmp_path / "settings.json").write_text(json.dumps({"caps": {name: wrong}}), encoding="utf-8")
         with pytest.raises(ValueError, match=name):
             load_settings(tmp_path)
     (tmp_path / "settings.json").write_text(json.dumps({"caps": {"max_photo_reads_per_day": 0}}), encoding="utf-8")
     assert load_settings(tmp_path).caps["max_photo_reads_per_day"] == 0  # zero is a real choice: no photo is read
+
+
+# --- the photo reader's own time limits (settings.json, "api_overrides") --------------------
+PHOTO_LIMITS = {"timeout_seconds": 45, "max_attempts": 1, "retry_wait_seconds": 2, "total_seconds": 60}
+
+
+def test_the_shipped_settings_give_the_photo_reader_short_limits_and_nobody_else(tmp_path):
+    from jarvis.settings import DEFAULT_API
+    settings = load_settings(REPO)
+    assert settings.api_for("photo_reader") == PHOTO_LIMITS
+    for role in ("router", "assistant", "sop_expert", "researcher", "researcher_query", "searcher", "judge", "x"):
+        assert settings.api_for(role) == settings.api == DEFAULT_API
+    # A short settings file still protects the worker; a file can say otherwise, role by role.
+    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
+    assert load_settings(tmp_path).api_for("photo_reader") == PHOTO_LIMITS
+    (tmp_path / "settings.json").write_text(json.dumps({"api": {"retry_wait_seconds": 1}, "api_overrides": {
+        "photo_reader": {"timeout_seconds": 20}, "router": {"max_attempts": 2}}}), encoding="utf-8")
+    changed = load_settings(tmp_path)
+    assert changed.api_for("photo_reader") == {**PHOTO_LIMITS, "timeout_seconds": 20, "retry_wait_seconds": 1}
+    assert changed.api_for("router") == {**DEFAULT_API, "retry_wait_seconds": 1, "max_attempts": 2}
+    assert changed.api_for("assistant") == changed.api
+    assert Settings().api_for("photo_reader") == Settings().api, "a Settings made in code has no overrides"
+
+
+@pytest.mark.parametrize("block", [{"photo_reader": {"timeout_seconds": 0}}, {"photo_reader": {"max_attempts": 0}},
+                                   {"photo_reader": {"total_seconds": "long"}}, {"photo_reader": 45}, ["photo_reader"],
+                                   {"photo_reader": {"timeout": 45}}])
+def test_a_wrong_override_is_said_plainly(tmp_path, block):
+    (tmp_path / "settings.json").write_text(json.dumps({"api_overrides": block}), encoding="utf-8")
+    with pytest.raises(ValueError, match="settings.json: api_overrides"):
+        load_settings(tmp_path)
+
+
+def test_the_client_uses_the_limits_of_the_role_and_every_other_request_is_what_it_was():
+    schema = {"type": "object"}
+    limited = Settings(models=SETTINGS.models, effort=SETTINGS.effort, max_output_tokens=SETTINGS.max_output_tokens,
+                       api_overrides={"photo_reader": {"timeout_seconds": 45, "max_attempts": 1, "total_seconds": 60}})
+    before, after = Sdk(), Sdk()
+    AnthropicClient(SETTINGS, sdk=before).complete(role="router", system="s", user="u", schema=schema)
+    AnthropicClient(limited, sdk=after).complete(role="router", system="s", user="u", schema=schema)
+    assert json.dumps(before.sent) == json.dumps(after.sent) and after.sent[0]["timeout"] == 240
+    AnthropicClient(limited, sdk=after).complete(role="photo_reader", system="s", user="u", schema=schema,
+                                                 images=[("image/jpeg", JPEG)])
+    assert after.sent[1]["timeout"] == 45
+    assert {k: v for k, v in after.sent[1].items() if k != "timeout"} == {
+        k: v for k, v in Sdk.one(SETTINGS, schema).items() if k != "timeout"}, "only the time limit differs"
+
+
+def test_a_photo_read_that_fails_is_not_tried_again_while_other_roles_still_are():
+    class APIConnectionError(Exception):
+        pass
+
+    class Busy(Sdk):
+        def _create(self, **request):
+            self.sent.append(request)
+            raise APIConnectionError("no route")
+
+    limited = Settings(models=SETTINGS.models, api_overrides={"photo_reader": {"max_attempts": 1}})
+    photo, router = Busy(), Busy()
+    with pytest.raises(ModelError):
+        AnthropicClient(limited, sdk=photo, sleep=lambda s: None).complete(
+            role="photo_reader", system="s", user="u", schema={}, images=[("image/jpeg", JPEG)])
+    with pytest.raises(ModelError):
+        AnthropicClient(limited, sdk=router, sleep=lambda s: None).complete(role="router", system="s", user="u", schema={})
+    assert (len(photo.sent), len(router.sent)) == (1, 3)

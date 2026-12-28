@@ -54,20 +54,34 @@ PHOTO_NOTES = {
     "download": "Foto tidak bisa diambil dari WAHA, jadi tidak dibaca." + _TYPE_IT,
     "too_large": "Foto terlalu besar atau alamatnya ditolak, jadi tidak diambil dan tidak dibaca." + _TYPE_IT,
     "unsupported": "Berkas ini bukan gambar yang bisa dibaca (hanya JPEG, PNG, WebP, GIF), jadi tidak dibaca." + _TYPE_IT,
-    "budget": "Batas biaya AI sudah tercapai, jadi foto tidak dibaca." + _TYPE_IT,
+    "budget": "Batas biaya AI sudah tercapai, jadi foto tidak dibaca ({day}). Sampai batasnya dinaikkan, foto"
+              " tidak dibaca." + _TYPE_IT,
     "model": "Jarvis gagal membaca foto ini." + _TYPE_IT,
     "interrupted": "Jarvis berhenti di tengah membaca foto ini. Foto tidak dibaca ulang." + _TYPE_IT,
     "error": "Foto tidak bisa dibaca karena ada gangguan di Jarvis." + _TYPE_IT,
 }
-ONCE_A_DAY = ("no_url", "daily_cap")  # the same for every photo of that day: one note, not one per photo
+ONCE_A_DAY = ("no_url", "daily_cap", "budget")  # the same for every photo of that day: one note, not one per photo
+# Photos that were not even tried in a round of work: ONE note for all of them, with how many ({n}).
+PHOTO_GROUP_NOTES = {
+    "after_failure": "Satu foto gagal diambil atau dibaca, jadi {n} foto lain yang dikirim bersamaan tidak dicoba"
+                     " dan tidak dibaca." + _TYPE_IT,
+    "burst_cap": "Terlalu banyak foto dikirim sekaligus: hanya {cap} foto pertama yang dibaca, {n} foto lainnya"
+                 " tidak dibaca." + _TYPE_IT,
+}
+STOPS_THE_ROUND = ("download", "model", "error")  # a failure that was slow, or will be the same for the next photo
 
 
 class Intake:
     """What the listener thread does with what it hears. It only writes to
     wa_inbox, wa_gaps and wa_status, through its own State."""
 
-    def __init__(self, cfg: Config, state: State, now: Callable[[], float] = time.time):
+    def __init__(self, cfg: Config, state: State, now: Callable[[], float] = time.time,
+                 photo_groups: Any = ()):
+        """`photo_groups`: the groups whose business has its photos read.
+        Only for those is the address of a picture kept; for every other
+        group nothing about a picture is written down at all."""
         self.cfg, self.state, self.now = cfg, state, now
+        self.photo_groups = frozenset(photo_groups)
 
     def on_event(self, event: Any) -> str:
         status = events.session_status(event, self.cfg.session)
@@ -78,7 +92,7 @@ class Intake:
         if msg is None:
             return "ignored"  # other groups, private chats, other sessions: never stored
         now = self.now()
-        if not self.state.add_inbox(msg, now):
+        if not self.state.add_inbox(msg, now, photo=msg.group_id in self.photo_groups):
             return "duplicate"
         self.state.set_status(last_message_at=now)
         return "accepted"
@@ -197,11 +211,16 @@ class Connection:
         self._map_groups()
         self.sender = Sender(cfg, state, waha, self._attention, sleep, self.rng, self.now)
         self._signal_written = float("-inf")
+        self._new_round()
         self._phone_retry_at: float | None = self.now() + PHONE_RETRY_SECONDS
         reading = sorted({b.key for b in self._business.values() if PHOTOS in b.features})
         if reading:
             log.info("Photos are read for: %s (at most %s a day each).", ", ".join(reading),
                      jarvis.settings.caps.get("max_photo_reads_per_day", DEFAULT_CAPS["max_photo_reads_per_day"]))
+        try:  # an address the version before kept for a group whose photos are never read
+            state.forget_photo_addresses(self.photo_groups())
+        except Exception as err:
+            log.warning("old addresses of pictures could not be dropped (%s)", type(err).__name__)
         started = self.now()
         notes = state.status()
         beat = notes.get("heartbeat_at")
@@ -214,6 +233,16 @@ class Connection:
         deaf = notes.get("deaf_since")
         state.set_status(dry_run=cfg.dry_run, started_at=started, heartbeat_at=started, listener="starting",
                          deaf_since=deaf if deaf is not None else beat)
+
+    def photo_groups(self) -> frozenset[str]:
+        """The groups whose business has its photos read (for the listener)."""
+        return frozenset(group for group, business in self._business.items() if PHOTOS in business.features)
+
+    def _new_round(self) -> None:
+        """What one round of work remembers about photos: how many were
+        read, whether one failed, and the ones that were therefore not tried."""
+        self._photos_tried, self._photo_failed = 0, False
+        self._photos_skipped: dict[tuple[str, str], list[str]] = {}
 
     def _map_groups(self) -> None:
         self._business = {}
@@ -339,8 +368,12 @@ class Connection:
         bursts: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in self.state.due_inbox(now, self.cfg.limits["quiet_seconds"]):
             bursts.setdefault((row["message"].group_id, row["message"].sender_id), []).append(row)
-        for rows in sorted(bursts.values(), key=lambda rows: rows[-1]["id"]):
-            self._decide_burst(rows)
+        self._new_round()
+        try:
+            for rows in sorted(bursts.values(), key=lambda rows: rows[-1]["id"]):
+                self._decide_burst(rows)
+        finally:
+            self._note_skipped_photos()
         self.sender.tick(self.now())
         self._retry_phones()
         self.state.set_status(heartbeat_at=self.now())
@@ -365,7 +398,7 @@ class Connection:
 
     def run_forever(self, stop: threading.Event | None = None) -> None:
         stop = stop or threading.Event()
-        intake = Intake(self.cfg, State(self.db_path), self.now)
+        intake = Intake(self.cfg, State(self.db_path), self.now, photo_groups=self.photo_groups())
         threading.Thread(target=listen, args=(self.cfg, intake, self.waha, stop), daemon=True,
                          name="waha-listener").start()
         while not stop.is_set():
@@ -384,6 +417,7 @@ class Connection:
         business = self._business.get(rows[0]["message"].group_id)
         if business is None:  # the list changed since the messages were kept
             for row in rows:
+                self._forget_photo(row)
                 self.state.finish_inbox(row["id"], "ignored")
             return
         # Code words of a person who was away when the ids were learned are
@@ -411,8 +445,11 @@ class Connection:
         human = [r for r in rows if not own(r["message"])]
         if PHOTOS in business.features:
             # Before anything is decided: a photo nobody described yet is read, once.
-            for row in human:
-                self._read_photo(business, row)
+            for row in rows:
+                if own(row["message"]):
+                    self._forget_photo(row)  # Jarvis's own picture: never read, so its address is not kept
+                else:
+                    self._read_photo(business, row)
         # A bubble "with words": typed text, or (only where photos are read) a photo that
         # turned out to be a proof of payment. Its description stands in for the words.
         worded = [r for r in human if r["message"].text.strip() or r["message"].photo_kind == "receipt"]
@@ -452,6 +489,18 @@ class Connection:
             self.state.finish_inbox(row["id"], "done")
 
     # --- photos ---------------------------------------------------------------
+    def _forget_photo(self, row: dict[str, Any]) -> None:
+        """A picture that will never be read: its address is dropped now,
+        not kept for a day that never comes. Nothing is reported."""
+        photo, msg = row.get("photo"), row["message"]
+        if msg.kind != "photo" or photo is None or photo["state"] != "new":
+            return
+        try:
+            self.state.photo_done(msg.group_id, msg.short_id, "unread")
+            row["photo"] = {**photo, "state": "unread", "url": None}
+        except Exception as err:
+            log.error("could not drop the address of a picture (%s)", type(err).__name__)
+
     def _read_photo(self, business: Any, row: dict[str, Any]) -> None:
         """Read the photo of one stored message, when there is one to read,
         and put what it shows on the message (`image_shows`, `photo_kind`).
@@ -464,10 +513,12 @@ class Connection:
         photo = row.get("photo")
         if msg.kind != "photo" or photo is None or photo["state"] not in ("new", "trying"):
             return  # not a photo, kept by an older version, or already read or given up on
-        if business.member_by_sender(msg.sender_id) is None:
-            return  # someone off the roster: stored with a note as always, never paid for
-        if msg.media_mime and not msg.media_mime.startswith("image/"):
-            return  # a video or a document: not a photo, and nothing new to report
+        if photo["state"] == "new" and (
+                business.member_by_sender(msg.sender_id) is None  # off the roster: stored with a note as always, never paid for
+                or msg.media_mime == events.STICKER  # a sticker: never read, and no address is no fault of WAHA
+                or (msg.media_mime and not msg.media_mime.startswith("image/"))):  # a video or a document
+            self._forget_photo(row)  # nothing new to report
+            return
         key = (msg.group_id, msg.short_id)
         try:
             if photo["state"] == "trying":
@@ -479,20 +530,40 @@ class Connection:
             why = "error"
         if why is None:
             return
+        if why in STOPS_THE_ROUND:
+            self._photo_failed = True  # the photos after this one are not tried in this round
         try:
             self.state.photo_done(*key, "unread")
-            if why != "off":  # reading is switched off in settings: nothing to tell anyone
+            if why in PHOTO_GROUP_NOTES:
+                self._photos_skipped.setdefault((business.key, why), []).append(msg.short_id)  # one note, at the end
+            elif why != "off":  # reading is switched off in settings: nothing to tell anyone
                 self._photo_note(business, why, msg)
         except Exception as err:
             log.error("could not record that a photo was not read (%s)", type(err).__name__)
 
+    def _note_skipped_photos(self) -> None:
+        """ONE note per business and reason for the photos of this round
+        that were not tried, however many they are."""
+        skipped, self._photos_skipped = self._photos_skipped, {}
+        for (business, why), ids in skipped.items():
+            try:
+                detail = PHOTO_GROUP_NOTES[why].format(n=len(ids), cap=self._photo_cap("max_photo_reads_per_burst"))
+                self._attention(business, PHOTO_UNREAD, detail, ids[0])
+                log.warning("%d photo(s) were not tried in this round (%s)", len(ids), why)
+            except Exception as err:
+                log.error("could not record that photos were not read (%s)", type(err).__name__)
+
+    def _photo_cap(self, name: str) -> int:
+        return int(self.jarvis.settings.caps.get(name, DEFAULT_CAPS[name]))
+
     def _try_photo(self, business: Any, row: dict[str, Any]) -> str | None:
         """Fetch and read. None when the photo was read (the row then holds
-        the description), else the reason it was not (a key of PHOTO_NOTES, or "off")."""
+        the description), else the reason it was not (a key of PHOTO_NOTES
+        or PHOTO_GROUP_NOTES, or "off"). Everything that can say no without
+        fetching the picture is asked first, the spending limit included."""
         msg: events.WaMessage = row["message"]
         key = (msg.group_id, msg.short_id)
-        caps = self.jarvis.settings.caps
-        cap = int(caps.get("max_photo_reads_per_day", DEFAULT_CAPS["max_photo_reads_per_day"]))
+        cap = self._photo_cap("max_photo_reads_per_day")
         if cap <= 0:
             return "off"
         if not msg.media_url:
@@ -500,10 +571,32 @@ class Connection:
         start, end = self._local_day(business)
         if self.state.photo_reads_between(business.key, start, end) >= cap:
             return "daily_cap"
+        model = self.jarvis.model
+        # The same spending limits as every other call of this business (see budget.py).
+        model = model.for_business(business.key) if hasattr(model, "for_business") else model
+        if hasattr(model, "check_budget"):
+            try:
+                model.check_budget("photo read")  # at the limit nothing is fetched and no call is logged
+            except ModelError:
+                return "budget"
+        if self._photo_failed:
+            return "after_failure"
+        if self._photos_tried >= self._photo_cap("max_photo_reads_per_burst"):
+            return "burst_cap"
+        self._photos_tried += 1
         self.state.photo_trying(*key, self.now())  # from here on it is never tried again
+        # A fetch and a read can take a minute together: the worker is alive, and says so before and after.
+        self.state.set_status(heartbeat_at=self.now())
         try:
-            data = self.waha.download_media(
-                msg.media_url, int(caps.get("max_photo_bytes", DEFAULT_CAPS["max_photo_bytes"])))
+            return self._fetch_and_read(business, row, model)
+        finally:
+            self.state.set_status(heartbeat_at=self.now())
+
+    def _fetch_and_read(self, business: Any, row: dict[str, Any], model: Any) -> str | None:
+        msg: events.WaMessage = row["message"]
+        key = (msg.group_id, msg.short_id)
+        try:
+            data = self.waha.download_media(msg.media_url, self._photo_cap("max_photo_bytes"))
         except MediaRefused as err:
             log.warning("a photo was not fetched: %s", err)
             return "too_large"
@@ -512,9 +605,6 @@ class Connection:
             return "download"
         if self._photo_reader is None:
             self._photo_reader = photo_reader.PhotoReader(self.jarvis.root, self.jarvis.settings)
-        model = self.jarvis.model
-        # The same spending limits as every other call of this business (see budget.py).
-        model = model.for_business(business.key) if hasattr(model, "for_business") else model
         bs = self.jarvis.store.for_business(business.key)
         called = datetime.fromtimestamp(self.now(), tz=timezone.utc)
         started = time.monotonic()
@@ -528,8 +618,10 @@ class Connection:
             return "unsupported"  # no call was made: nothing to log or count
         except ModelError as err:
             log.warning("a photo could not be read: %s", err)
+            if "spending limit" in str(err):
+                return "budget"  # the limit was reached between the check and the call: no call, no row
             used, attempts, seconds = getattr(err, "usage", None), getattr(err, "attempts", None), getattr(err, "seconds", None)
-            why = "budget" if "spending limit" in str(err) else "model"
+            why = "model"
         finally:
             del data  # the picture is gone from memory as soon as the request is over
         if used is not None or why is not None:  # a fake reader makes no call and logs none

@@ -19,6 +19,10 @@ open instead, with the numbers from settings.json ("api"):
 - the whole call, with every try and pause, stays within `total_seconds`.
 - a refused key or a rejected request is never tried again: the answer
   would be the same.
+- a role can have numbers of its own ("api_overrides" in settings.json,
+  `Settings.api_for`). Only the photo reader has: it runs inside the
+  WhatsApp worker, so one read is short and is tried once. Every other
+  role is sent exactly as before, within exactly the limits above.
 """
 
 from __future__ import annotations
@@ -274,7 +278,8 @@ class AnthropicClient:
         if role in self._settings.effort:
             output_config["effort"] = self._settings.effort[role]
         sent = send(
-            self._client(), self._settings.api, sleep=self._sleep, clock=self._clock,
+            # The limits of this role: "api" for every role but the ones with numbers of their own.
+            self._client(), self._settings.api_for(role), sleep=self._sleep, clock=self._clock,
             model=model,
             max_tokens=self._settings.max_output_tokens.get(role, DEFAULT_MAX_TOKENS),
             # The system part is the same for every message of a business,

@@ -480,10 +480,11 @@ def test_at_the_business_limit_the_photo_is_not_read_and_not_fetched_again(root,
     post(l, "P1")
     l.run(120)
     assert l.model.calls == [], "refused before the model was asked"
-    assert unread(l) and len(l.waha.downloads) == 1
+    assert unread(l) and l.waha.downloads == [], "asked before the picture is fetched"
     (note,) = notes(l)
     assert note[:2] == ("photo_unread", "P1") and "Batas biaya" in note[2]
     assert budget.spent("alpha") == 1.0, "a refused read costs nothing"
+    assert reads(l) == [] and l.state.photo(GROUP, "P1")["state"] == "unread", "no call was made: none is logged"
     assert "SPENDING LIMIT REACHED for business alpha" in caplog.text
 
 
@@ -524,3 +525,157 @@ def test_the_start_says_which_businesses_have_their_photos_read(root, caplog):
     caplog.set_level(logging.INFO)
     photo_lab(root, [])
     assert "Photos are read for: alpha" in caplog.text
+
+
+# --- review fixes -----------------------------------------------------------------------------
+def photo_rows(l):
+    import sqlite3
+    conn = sqlite3.connect(l.db)
+    try:
+        return conn.execute("SELECT short_id, url, mime, state FROM wa_photos ORDER BY short_id").fetchall()
+    finally:
+        conn.close()
+
+
+def test_an_install_without_the_feature_writes_nothing_about_photos(lab):
+    l = lab([{"route": "quiet", "reason": "chatter"}], groups=(GROUP, BETA_GROUP))
+    post(l, "P1")
+    post(l, "P2", text="ini notanya")
+    post(l, "P3", url=False)
+    post(l, "P4", group=BETA_GROUP, sender="sim:bima")
+    assert photo_rows(l) == [], "no address is kept for a business that never reads photos"
+    l.run(40)
+    assert photo_rows(l) == [] and l.waha.downloads == [] and l.attention() == []
+
+
+def test_only_the_groups_of_a_business_with_the_feature_keep_an_address(root):
+    l = photo_lab(root, [OTHER], groups=(GROUP, BETA_GROUP))
+    post(l, "P1")
+    post(l, "P2", group=BETA_GROUP, sender="sim:bima")
+    assert [row[0] for row in photo_rows(l)] == ["P1"]
+
+
+def test_an_address_that_will_never_be_used_is_forgotten_at_once(root):
+    l = photo_lab(root, [])
+    post(l, "N1", sender="sim:stranger")                       # not on the roster
+    post(l, "V1", mime="video/mp4")                            # not a picture
+    post(l, "J1", sender="sim:jarvis")                         # Jarvis's own
+    post(l, "S1", mime="image/webp", _data={"message": {"stickerMessage": {"mimetype": "image/webp"}}})
+    assert sum(1 for row in photo_rows(l) if row[1]) == 3, "kept while the group has not paused (a sticker has none)"
+    l.run(40)
+    assert [(row[0], row[1], row[3]) for row in photo_rows(l)] == [
+        ("J1", None, "unread"), ("N1", None, "unread"), ("S1", None, "unread"), ("V1", None, "unread")]
+    assert l.waha.downloads == [] and l.model.calls == []
+
+
+@pytest.mark.parametrize("url", [True, False])
+def test_a_sticker_is_never_read_and_never_reported(root, url):
+    l = photo_lab(root, [])
+    post(l, "S1", mime="image/webp", url=url, _data={"message": {"stickerMessage": {"mimetype": "image/webp"}}})
+    l.run(40)
+    assert l.waha.downloads == [] and l.model.calls == [] and unread(l, "S1")
+    assert notes(l) == [], "a sticker without an address says nothing about WAHA"
+
+
+def test_at_the_spending_limit_nothing_is_fetched_or_logged_and_the_note_is_once_a_day(root):
+    l, budget = budgeted(root, [], {"JARVIS_SPEND_LIMITS_USD": "alpha=1"})
+    budget.add(1.0, "earlier calls", "alpha")
+    for mid in ("P1", "P2"):
+        post(l, mid)
+        l.run(40)
+    assert l.waha.downloads == [] and l.model.calls == [] and reads(l) == [] and l.alpha.model_calls() == []
+    assert [row[3] for row in photo_rows(l)] == ["unread", "unread"]
+    (note,) = notes(l)
+    assert note[0] == "photo_unread" and "Batas biaya" in note[2] and "15-01-2027" in note[2]
+    l.clock.now += 24 * 3600
+    post(l, "P3")
+    l.run(40)
+    assert len(notes(l)) == 2 and l.waha.downloads == [], "the next day says it again, once"
+
+
+def burst(l, n, **more):
+    for i in range(1, n + 1):
+        post(l, f"P{i}", **more)
+
+
+@pytest.mark.parametrize("trouble, words", [
+    (WahaUnknown("no clear answer from WAHA to GET media file (it took longer than 30 seconds)"), "tidak bisa diambil"),
+    (ModelError("the model did not answer within 45 seconds"), "gagal membaca"),
+])
+def test_after_the_first_failure_the_other_photos_of_the_round_are_not_tried(root, trouble, words):
+    model = isinstance(trouble, ModelError)
+    l = photo_lab(root, [trouble] if model else [])
+    burst(l, 4)
+    if not model:
+        l.waha.media[URL.format(mid="P1")] = trouble
+    l.run(40)
+    assert len(l.waha.downloads) == 1 and len(l.model.calls) == (1 if model else 0), "one slow failure, not four"
+    assert all(unread(l, f"P{i}") for i in range(1, 5))
+    assert [row[1:] for row in photo_rows(l)] == [(None, "image/jpeg", "unread")] * 4
+    first, rest = notes(l)
+    assert first[:2] == ("photo_unread", "P1") and words in first[2]
+    assert rest[:2] == ("photo_unread", "P2") and "3 foto" in rest[2], "ONE note for the three that were not tried"
+    assert len(reads(l)) == (1 if model else 0), "a photo that was not tried is not in the call log"
+    # The next round starts fresh.
+    l.model._replies += [OTHER]
+    post(l, "P9")
+    l.run(40)
+    assert l.alpha.message(GROUP, "P9")["image_shows"] == OTHER["text"]
+
+
+def test_at_most_five_photos_are_read_in_one_round_and_the_rest_get_one_note(root):
+    l = photo_lab(root, [OTHER] * 5)
+    burst(l, 8)
+    l.run(40)
+    assert roles(l) == ["photo_reader"] * 5 and len(l.waha.downloads) == 5
+    assert [row[3] for row in photo_rows(l)] == ["other"] * 5 + ["unread"] * 3
+    (note,) = notes(l)
+    assert note[:2] == ("photo_unread", "P6") and "5 foto" in note[2] and "3 foto" in note[2]
+    assert all(row[1] is None for row in photo_rows(l))
+
+
+def test_the_cap_per_round_can_be_changed_in_the_settings(root):
+    with_caps(root, max_photo_reads_per_burst=2)
+    l = photo_lab(root, [OTHER] * 2)
+    burst(l, 3)
+    l.run(40)
+    assert roles(l) == ["photo_reader"] * 2 and len(notes(l)) == 1
+
+
+def test_the_heartbeat_is_fresh_around_every_read(root):
+    """A read can take a minute; five of them must not make Jarvis look stopped."""
+    beats = []
+    l = photo_lab(root, [])
+
+    def slow(data, mime):
+        beats.append(l.clock.now - l.state.status()["heartbeat_at"])   # just before the read
+        l.clock.now += 50
+        return OTHER
+
+    l.conn = Connection(l.jarvis, l.cfg, l.waha, l.db, now=l.clock, sleep=l.clock.sleep, photo_reader=FakePhotoReader(slow))
+    burst(l, 5)
+    l.clock.now += 10
+    l.conn.tick()
+    assert beats == [0] * 5, "written before each read"
+    from jarvis.whatsapp.status import read_status
+    assert read_status(l.db, l.clock.now)["state"] != "not_running"
+
+
+def test_addresses_kept_by_the_version_before_are_dropped_at_start_where_photos_are_not_read(lab):
+    l = lab([], groups=(GROUP, BETA_GROUP))
+    conn = State(l.db)._conn
+    conn.execute("INSERT INTO wa_photos (group_id, short_id, url, mime) VALUES (?,?,?,?)",
+                 (GROUP, "OLD1", URL.format(mid="OLD1"), "image/jpeg"))   # as the version before stored it
+    conn.execute("INSERT INTO wa_photos (group_id, short_id, url, mime) VALUES (?,?,?,?)",
+                 ("555@g.us", "OLD2", URL.format(mid="OLD2"), "image/jpeg"))  # a group no longer listened to
+    Connection(l.jarvis, l.cfg, l.waha, l.db, now=l.clock, sleep=l.clock.sleep)
+    assert [(row[0], row[1]) for row in photo_rows(l)] == [("OLD1", None), ("OLD2", None)]
+
+
+def test_an_address_waiting_in_a_group_with_the_feature_survives_a_restart(root):
+    l = photo_lab(root, [OTHER])
+    post(l, "P1")
+    restart(l, [OTHER])
+    assert photo_rows(l)[0][1] == URL.format(mid="P1")
+    l.run(40)
+    assert l.alpha.message(GROUP, "P1")["image_shows"] == OTHER["text"]

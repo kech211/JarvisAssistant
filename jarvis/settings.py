@@ -36,7 +36,13 @@ DEFAULT_CAPS = {
     "sqlite_busy_timeout_ms": 5000,  # how long a write waits when another program holds the database
     # Photos (only for a business with the "photos" feature; see "Photos" in DESIGN.md):
     "max_photo_reads_per_day": 40,  # per business, counted from its local midnight; 0 switches reading off
-    "max_photo_bytes": 5_000_000,  # a larger picture is not fetched whole and not read
+    # A larger picture is not fetched whole and not read. A picture is sent to the model as base64, which
+    # makes it a third larger, and the API's limit of 5 MB per picture may be counted on that encoded
+    # size: 3.7 MB stays under it either way. A precaution; which size the API counts is NOT verified.
+    "max_photo_bytes": 3_700_000,
+    # How many photos are read in one round of the worker; the rest of that round stay history, with one
+    # note. Every read holds up the one worker, so a burst of photos must not become minutes of waiting.
+    "max_photo_reads_per_burst": 5,
     "max_image_shows_chars": 400,  # the stored description of a photo is cut at this length
 }
 CACHE_TTLS = ("5m", "1h", "off")
@@ -50,6 +56,13 @@ DEFAULT_API = {
     "max_attempts": 3,  # the first try and at most two more, only for trouble that passes (see anthropic_client.py)
     "retry_wait_seconds": 2,  # the pause before the second try; it doubles for the third (2 s, then 4 s)
     "total_seconds": 500,  # the whole call, with every try and pause: no new try or pause starts past this
+}
+# Roles that get limits of their own ("api_overrides" in settings.json: role -> the parts of "api"
+# that differ). The photo reader runs inside the WhatsApp worker, before a burst is decided, and a
+# burst can hold many photos: one read may hold the worker for a minute at most and is tried once.
+# Every other role has the limits above, unchanged.
+DEFAULT_API_OVERRIDES: dict[str, dict[str, Any]] = {
+    "photo_reader": {"timeout_seconds": 45, "max_attempts": 1, "total_seconds": 60},
 }
 
 
@@ -67,6 +80,14 @@ class Settings:
     web_search_per_use: float = 0.0
     # The time limits for one model call: see DEFAULT_API.
     api: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_API))
+    # role -> the limits that differ for that role: see DEFAULT_API_OVERRIDES. None unless load_settings read them.
+    api_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def api_for(self, role: str) -> dict[str, Any]:
+        """The time limits for one call of `role`: "api", with that role's
+        own numbers on top when it has some. A role without any gets "api" itself."""
+        own = self.api_overrides.get(role)
+        return {**self.api, **own} if own else self.api
 
 
 def load_settings(root: Path | str) -> Settings:
@@ -82,12 +103,24 @@ def load_settings(root: Path | str) -> Settings:
     _check_whole_number(caps, "max_web_lookups_per_day", 0, None)
     _check_whole_number(caps, "max_photo_reads_per_day", 0, None)
     _check_whole_number(caps, "max_photo_bytes", 1, None)
+    _check_whole_number(caps, "max_photo_reads_per_burst", 1, None)
     _check_whole_number(caps, "max_image_shows_chars", 1, None)
     prices = dict(data.get("prices", {}))
     api = {**DEFAULT_API, **data.get("api", {})}
     _check_api(api)
+    written = data.get("api_overrides", {})
+    if not isinstance(written, dict) or not all(isinstance(own, dict) for own in written.values()):
+        raise ValueError("settings.json: api_overrides must be a table: role -> the parts of \"api\" that differ")
+    overrides = {role: {**DEFAULT_API_OVERRIDES.get(role, {}), **written.get(role, {})}
+                 for role in {*DEFAULT_API_OVERRIDES, *written}}
+    for role, own in overrides.items():
+        unknown = sorted(set(own) - set(DEFAULT_API))
+        if unknown:
+            raise ValueError(f"settings.json: api_overrides.{role} has unknown settings: {unknown}")
+        _check_api({**api, **own}, f"api_overrides.{role}")
     return Settings(
         api=api,
+        api_overrides=overrides,
         cache_ttl=cache_ttl,
         web_search_per_use=float(prices.pop("web_search_per_use", 0)),  # a fee per search, not a model
         # An entry that is not a table of prices is kept as written: it is never used as a price
@@ -107,7 +140,7 @@ def _check_whole_number(caps: dict[str, Any], name: str, lowest: int, highest: i
         raise ValueError(f"settings.json: caps.{name} is {value!r}; use a whole number, {allowed}")
 
 
-def _check_api(api: dict[str, Any]) -> None:
+def _check_api(api: dict[str, Any], where: str = "api") -> None:
     """A wrong time limit is said at the start, not found out on the first slow request."""
     def number(value: Any) -> bool:
         return type(value) in (int, float)
@@ -122,4 +155,4 @@ def _check_api(api: dict[str, Any]) -> None:
     elif not number(api["total_seconds"]) or api["total_seconds"] <= 0:
         wrong = ("total_seconds", "a number of seconds above 0")
     if wrong:
-        raise ValueError(f"settings.json: api.{wrong[0]} is {api[wrong[0]]!r}; use {wrong[1]}")
+        raise ValueError(f"settings.json: {where}.{wrong[0]} is {api[wrong[0]]!r}; use {wrong[1]}")
