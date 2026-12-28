@@ -159,17 +159,20 @@ def test_one_outage_that_changes_its_face_is_one_incident(scene):
 
 def test_other_problems_are_mailed_at_once(scene):
     reached = Problem("spend_reached", "problem", numbers={"spent": 4.02, "limit": 4.0})
-    scene.round(reached)
-    assert len(scene.subjects) == 1
-    body = scene.mailer.sent[0]["body"]
-    assert "$4.02" in body and "$4.00" in body
-    scene.round(reached, Problem("backup_failed", "problem", since=scene.now))
+    backup = Problem("backup_failed", "problem", since=scene.now)
+    scene.round(backup)
+    assert len(scene.subjects) == 1  # at once
+    for _ in range(3):  # spending waits two minutes, in case a limit was just changed
+        scene.round(reached, backup)
     assert len(scene.subjects) == 2
+    body = scene.mailer.sent[1]["body"]
+    assert "$4.02" in body and "$4.00" in body
 
 
 def test_a_warning_is_mailed_once_without_reminders_or_a_recovery_mail(scene):
     warning = Problem("spend_warning", "warning", business="alpha", numbers={"spent": 1.7, "limit": 2.0})
-    scene.round(warning)
+    for _ in range(3):
+        scene.round(warning)
     assert len(scene.subjects) == 1 and scene.subjects[0].startswith("[Jarvis Lab] WARNING")
     assert "alpha" in scene.mailer.sent[0]["body"] and "85%" in scene.mailer.sent[0]["body"]
     scene.round(warning, after=30 * HOUR)
@@ -180,8 +183,8 @@ def test_a_warning_is_mailed_once_without_reminders_or_a_recovery_mail(scene):
 def test_the_same_kind_for_two_businesses_is_two_incidents(scene):
     alpha = Problem("spend_reached", "problem", business="alpha", numbers={"spent": 2.0, "limit": 2.0})
     beta = Problem("spend_reached", "problem", business="beta", numbers={"spent": 3.0, "limit": 3.0})
-    scene.round(alpha, beta)
-    scene.round(alpha, beta)
+    for _ in range(3):
+        scene.round(alpha, beta)
     assert len(scene.subjects) == 2
     scene.good(3, beta)
     assert len(scene.subjects) == 3 and "RECOVERED" in scene.subjects[2] and "alpha" in scene.mailer.sent[2]["body"]
@@ -859,3 +862,22 @@ def test_the_local_image_installs_what_the_backups_need():
     needed = tomllib.loads((root / "pyproject.toml").read_text())["project"]["dependencies"]
     assert "cryptography" in needed and "anthropic" in needed
     assert "pip install --no-cache-dir ." in (root / "deploy" / "Dockerfile").read_text()
+
+
+def test_a_spending_alarm_from_a_limit_that_was_just_raised_is_never_mailed(scene):
+    """Right after a redeploy the guard can read the old limit for a few seconds, before Jarvis
+    writes the new one. That must not become a mail."""
+    stale = Problem("spend_warning", "warning", numbers={"spent": 0.32, "limit": 0.35})
+    scene.round(stale)
+    scene.good()
+    scene.round(after=30 * HOUR)
+    assert scene.subjects == []
+
+
+def test_a_spending_alarm_that_stays_is_mailed_after_two_minutes(scene):
+    reached = Problem("spend_reached", "problem", numbers={"spent": 4.02, "limit": 4.0})
+    scene.round(reached)
+    assert scene.subjects == []
+    scene.round(reached)
+    scene.round(reached)
+    assert len(scene.subjects) == 1

@@ -73,6 +73,9 @@ MAX_WAITING_MAILS = 50  # with mail down for weeks, the oldest waiting mails are
 # They share one incident, so a change of face is not a second alarm.
 OUTAGE = ("connection", "whatsapp_offline", "not_running")
 SLOW = OUTAGE + ("worker_stuck", "unreadable")  # mailed only after WAIT_SECONDS
+# Spending is judged against a limit that Jarvis itself writes a few seconds after a restart. Right
+# after a redeploy with a new limit the guard may still read the old one, so these wait to be sure.
+SETTLING = ("spend_warning", "spend_reached")  # mailed only once the guard has seen them for SURE_SECONDS
 BACKUP_KINDS = ("backup_overdue", "backup_failed", "backup_offsite")
 
 TITLES = {
@@ -224,6 +227,8 @@ class Watch:
             slow = problem.kind in SLOW
             due = max(start + timedelta(seconds=WAIT_SECONDS), first_seen + timedelta(seconds=SURE_SECONDS)) \
                 if slow else first_seen
+            if problem.kind in SETTLING:
+                due = first_seen + timedelta(seconds=SURE_SECONDS)
             if not incident.get("alerted_at"):
                 if now < due:
                     pass
