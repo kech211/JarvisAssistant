@@ -282,7 +282,19 @@ def _base_record(case: dict[str, Any]) -> dict[str, Any]:
 
 
 def _describe_action(action: Any) -> dict[str, Any]:
+    """An applied action as the record keeps it. A task action carries a
+    task, an expense action an expense (the other is None; see AppliedAction)."""
+    expense = getattr(action, "expense", None)
+    if expense is not None:
+        return {
+            "type": action.type, "task_id": None, "expense_id": action.expense_id, "amount": expense.amount,
+            "what": expense.what, "spent_on": expense.spent_on, "category": expense.category,
+            "paid_by": expense.paid_by, "paid_to": expense.paid_to, "method": expense.method, "ref": expense.ref,
+            "note": expense.note, "status": expense.status, "changes": action.changes,
+        }
     task = action.task
+    if task is None:  # neither: nothing more is known than its type
+        return {"type": action.type, "task_id": action.task_id, "changes": action.changes}
     return {
         "type": action.type, "task_id": action.task_id, "name": task.name, "owner": task.owner,
         "deadline": task.deadline, "deadline_time": task.deadline_time, "items": task.items,

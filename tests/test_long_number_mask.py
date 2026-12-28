@@ -36,6 +36,8 @@ def test_a_masked_number_leaves_the_words_around_it_and_no_dangling_code():
     assert mask_long_numbers("ke 142-00-1234567-8 PT Sinar") == "ke … PT Sinar"
     assert mask_long_numbers("wa +62 812 3456 7890") == "wa …"
     assert mask_long_numbers("total 18500000 081234567890") == "total 18500000 …"
+    assert mask_long_numbers("pulsa 081234567890 50rb") == "pulsa … 50rb"
+    assert mask_long_numbers("5 12345678 3 rol") == "5 … 3 rol"
     # A code that is too long to be an invoice number goes as a whole: no "INV-…" is left behind.
     assert mask_long_numbers("INV-2026-0011-1234-5678") == "…"
     assert mask_long_numbers("") == "" and mask_long_numbers(None) == ""

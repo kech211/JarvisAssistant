@@ -7,6 +7,7 @@ place where businesses meet: on the owner's screen.
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -18,8 +19,11 @@ from jarvis.page import expenses
 from jarvis.page.config import PageConfig, words
 from jarvis.page.model import (CHECKBOX, CHOICE, COLUMNS, DATE, HEADER, NOTE, SECTION, TEXT, TITLE, WARN, Cell,
                                RowTag, Tab)
-from jarvis.store import Store
+from jarvis.actions import mask_long_numbers
+from jarvis.store import Store, clean
 from jarvis.types import Task
+
+log = logging.getLogger("jarvis")
 
 PAGE_KINDS = ("page_conflict", "page_rejected_edit")
 SPEND_STEP_USD, SPEND_STEP_SHARE = 0.10, 0.05  # the steps spending is shown in while it is below the warning
@@ -280,6 +284,23 @@ def _health_rows(health: Any, down: bool, state: str, now: datetime, tz, w: dict
     return _warn_row(w["status"], state, down), rows
 
 
+def _note_unreadable_book(businesses: list[Business], store: Store, fault: Exception, now: datetime, w: dict) -> None:
+    """One note for the owner in every business that keeps a book, written
+    once per distinct fault and not on every round. Never raises: the page
+    is drawn whatever happens here."""
+    try:
+        detail = clean(mask_long_numbers(w["exp_unreadable"].format(fault=f"{type(fault).__name__}: {fault}")))[:400]
+        for business in businesses:
+            if not expenses.keeps_expenses(business):
+                continue
+            bs = store.for_business(business.key)
+            if not bs.has_attention("page_expenses_unreadable", detail):
+                bs.add_attention(kind="page_expenses_unreadable", detail=detail, message_id=None,
+                                 at=now.isoformat(timespec="seconds"))
+    except Exception:
+        log.exception("the note about the unreadable expense book could not be written")
+
+
 def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *, draw_id: str,
          connection: Connection | None = None, health: Any = None) -> list[Tab]:
     """The whole page as it should look right now. `health`: one look from
@@ -353,8 +374,10 @@ def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *,
     try:
         books = expenses.read_books(businesses, store, now)
         spent = {key: expenses.today_line(book, w) for key, book in books.items()}
-    except Exception:  # a fault in the expense book must never cost the owner the task page
+    except Exception as fault:  # a fault in the expense book must never cost the owner the task page
         books, spent = {}, {}
+        log.exception("the expense book could not be read for the page")
+        _note_unreadable_book(businesses, store, fault, now, w)
     for key, name, text in summaries:
         today_rows.append(_text_row(NOTE, name, text))
         if key in spent:

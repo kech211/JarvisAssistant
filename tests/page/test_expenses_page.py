@@ -573,3 +573,39 @@ def test_the_demo_can_show_the_tab_when_asked(tmp_path, root):
     html = asked.read_text(encoding="utf-8")
     assert "<h2>Pengeluaran</h2>" in html and "Dibayar oleh" in html and "Rp" in html and "Demo Toko Cat" in html
     assert "Pengeluaran hari ini: Rp" in html
+
+
+# --- review findings ----------------------------------------------------------
+
+def test_a_row_of_an_expense_that_is_gone_is_only_reported_when_its_box_was_ticked(solo):
+    solo.spend(solo.teknik, 100000, "bensin", "2027-01-05")
+    solo.sync()
+    solo.teknik._run("DELETE FROM expenses WHERE business=? AND id=?", ("demo-teknik", "E1"))  # cannot happen; pretend
+    from jarvis.page import edits
+    quiet = edits.apply_edits(solo.registry, solo.store, solo.sheet.read(), solo.now, WORDS["id"])
+    assert quiet.rejected == [] and solo.teknik.attention() == []
+    assert solo.sheet.edit("demo-teknik", "E1", "void", True) == 1
+    loud = edits.apply_edits(solo.registry, solo.store, solo.sheet.read(), solo.now, WORDS["id"])
+    assert len(loud.rejected) == 1 and "E1" in loud.rejected[0] and kinds(solo.teknik) == ["page_rejected_edit"]
+
+
+def test_an_expense_book_that_cannot_be_read_is_logged_and_noted_once(solo, monkeypatch, caplog):
+    from jarvis.page import expenses
+
+    def broken(*args):
+        raise RuntimeError("pretend fault 081234567890")
+    monkeypatch.setattr(expenses, "read_books", broken)
+    with caplog.at_level("ERROR"):
+        solo.sync()
+        solo.sync()
+    assert any(r.exc_info and "expense book" in r.getMessage() for r in caplog.records)
+    assert kinds(solo.teknik) == ["page_expenses_unreadable"]
+    detail = solo.teknik.attention()[0]["detail"]
+    assert "RuntimeError" in detail and "pretend fault" in detail and "0812" not in detail
+    assert "buku pengeluaran tidak terbaca" in solo.tab_text("Catatan Jarvis")
+
+
+def test_the_page_has_words_for_every_note_the_expense_book_writes():
+    for language in ("id", "en"):
+        for kind in ("expense_same_ref", "expense_payer_unknown", "page_expenses_unreadable"):
+            assert WORDS[language]["kinds"].get(kind), (language, kind)

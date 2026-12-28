@@ -15,6 +15,11 @@ the same table. Recording, correcting or voiding one is like saving a task:
   not mentioned, only expense actions -> no text, a 🧾 reaction
   not mentioned, tasks saved as well  -> no text, the 📝 reaction (one message, one reaction)
   mentioned                           -> a short text, as for tasks
+  mentioned, and a new expense was already in the book (it was not
+  recorded again)                     -> one line built here that names the
+                                         existing entry; the model's "recorded" is not used
+  not mentioned, every proposed action an expense action, a question
+                                      -> no text: Jarvis asks about money only when spoken to
 """
 
 from __future__ import annotations
@@ -22,7 +27,7 @@ from __future__ import annotations
 from typing import Any
 
 from jarvis.money import rupiah
-from jarvis.types import AppliedAction, Reply
+from jarvis.types import AppliedAction, Expense, Reply
 
 SAVED_REACTION = "📝"
 EXPENSE_REACTION = "🧾"  # put on a message when all Jarvis did with it was keep the expense book
@@ -40,6 +45,8 @@ PHRASE = {
     "update_expense": "aku ubah pengeluaran: {names}",
     "void_expense": "aku batalkan pengeluaran: {names}",
 }
+# Said instead of the model's line when a new expense was already in the book.
+ALREADY_RECORDED = "Sudah tercatat sebelumnya: {names}."
 NOTHING_UNDERSTOOD = "Maaf, aku belum nangkep maksudnya 🙏 Bisa diulang?"
 SOMETHING_FAILED = "Maaf, ada yang belum berhasil aku simpan 🙏 Coba diulang ya."
 # Added under an answer that is kept although the save next to it did not work.
@@ -49,11 +56,17 @@ TROUBLE = "Maaf, aku lagi ada gangguan sebentar. Coba ulangi ya 🙏"
 
 
 def apply(*, mentioned: bool, applied: list[AppliedAction], rejected: list[dict], proposed: dict[str, Any] | None,
-          max_chars: int, keep_answer: bool = False) -> Reply:
+          max_chars: int, keep_answer: bool = False, duplicates: list[Expense] | None = None,
+          expense_only: bool | None = None) -> Reply:
     """`keep_answer`: the specialist's text is an answer someone asked for
     (the SOP expert's rule, the Researcher's findings). It is posted even
-    when a save next to it was rejected, with one line saying so."""
+    when a save next to it was rejected, with one line saying so.
+    `duplicates` and `expense_only` are read from `applied` when it is what
+    actions.validate_and_apply returned (see actions.Applied); a plain list
+    has neither, and nothing changes."""
     proposed = proposed or {}
+    duplicates = list(getattr(applied, "duplicates", [])) if duplicates is None else duplicates
+    expense_only = bool(getattr(applied, "expense_only", False)) if expense_only is None else expense_only
     kind = proposed.get("kind") or "none"
     text = (proposed.get("text") or "").strip()
     if kind == "none":
@@ -62,6 +75,26 @@ def apply(*, mentioned: bool, applied: list[AppliedAction], rejected: list[dict]
     reaction = None
     if applied and not mentioned and not closed_something:
         reaction = EXPENSE_REACTION if all(a.type in EXPENSE_ACTIONS for a in applied) else SAVED_REACTION
+
+    if expense_only and not mentioned and kind == "question":
+        # Only the expense book was touched and nobody spoke to Jarvis: it never asks
+        # about money uninvited, whatever the model wrote.
+        kind, text = "none", ""
+
+    if duplicates and not (kind == "question" and text):
+        # The model wrote "recorded" for an expense that was already there and was not
+        # written again. Say what is true: name the entry that exists. (A question claims
+        # nothing and is kept, as below.)
+        again = {e.id for e in duplicates}
+        rest = [a for a in applied if a.expense_id not in again]
+        if mentioned:
+            said = _ack_line(rest)
+            line = ALREADY_RECORDED.format(names=", ".join(_expense_name(e) for e in duplicates))
+            line = f"{said}. {line}" if said else line
+            return _cut(Reply("answer", f"{line} {SOMETHING_FAILED}" if rejected else line), max_chars)
+        if closed_something:
+            return _cut(Reply("ack", _ack_line(rest)), max_chars)
+        return Reply("none", reaction=reaction)
 
     if rejected:
         # The model wrote its line believing everything worked. Part of it did
@@ -107,8 +140,12 @@ def _ack_line(applied: list[AppliedAction]) -> str:
 def _name(action: AppliedAction) -> str:
     """How an applied action is named in a fallback line: the task's name, or the expense as "Rp45.000 lakban"."""
     if action.expense is not None:
-        return f"{rupiah(action.expense.amount)} {action.expense.what}"
+        return _expense_name(action.expense)
     return action.task.name if action.task is not None else ""
+
+
+def _expense_name(expense: Expense) -> str:
+    return f"{rupiah(expense.amount)} {expense.what}"
 
 
 def _cut(reply: Reply, max_chars: int) -> Reply:

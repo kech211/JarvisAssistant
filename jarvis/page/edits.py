@@ -332,10 +332,7 @@ def _apply_expense(business: Business, bs: BusinessStore, expense_id: str, rows:
     (the chat cannot undo one either; the entry is written again)."""
     draw_id = rows[0][0].draw_id
     expense = bs.get_expense(expense_id)
-    if expense is None:
-        notes.add("page_rejected_edit", w["exp_gone"].format(expense=expense_id), draw_id)
-        return
-    label = label_of(expense)
+    label = label_of(expense) if expense is not None else expense_id
     asked: RowTag | None = None
     for tag, cells in rows:
         for col in tag.fields:
@@ -347,7 +344,12 @@ def _apply_expense(business: Business, bs: BusinessStore, expense_id: str, rows:
             except Refused as no:
                 notes.add("page_rejected_edit", w[no.key].format(task=label, business=business.name,
                                                                  field=w["f_void"], **no.details), tag.draw_id)
-    if asked is None or expense.status == "void":
+    if asked is None:
+        return
+    if expense is None:  # said only when a tick was asked for: a row left alone needs no note
+        notes.add("page_rejected_edit", w["exp_gone"].format(expense=expense_id), draw_id)
+        return
+    if expense.status == "void":
         return
     if base_of(expense) != {"status": asked.base.get("status"), "at": asked.base.get("at")}:
         notes.add("page_conflict", w["exp_conflict"].format(expense=label), asked.draw_id)

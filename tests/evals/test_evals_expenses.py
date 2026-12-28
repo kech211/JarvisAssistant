@@ -52,6 +52,39 @@ def play(case, right=True):
     return adapter.play_case(case, ScriptedClient(model), adapter.make_jarvis_from(TEKNIK))
 
 
+def test_the_runner_runs_and_grades_an_expense_case_without_crashing(cases):
+    """run_case describes every applied action; an expense action has no task."""
+    from jarvis.models import ScriptedClient
+    for case in cases:
+        expected = case["expected"]
+
+        def model(role, system, user, schema, expected=expected):
+            if role == "router":
+                return {"route": expected["handler"] or "quiet", "reason": ""}
+            said = (expected["reply"].get("example") or "sip") if expected["reply"]["kind"] != "none" else ""
+            return {"actions": _model_actions(expected), "reply": {"kind": expected["reply"]["kind"], "text": said}}
+
+        record = runner.run_case(case, ScriptedClient(model), make_jarvis=adapter.make_jarvis_from(TEKNIK))
+        assert record["state"] != "error" and not record.get("error"), (case["id"], record.get("error"))
+        assert record["fixed_checks_ok"] is True, (case["id"], record["checks"])
+        assert [a["type"] for a in record["actions_got"]] == [a["type"] for a in expected["actions"]], case["id"]
+    x01 = runner.run_case(cases[0], ScriptedClient(model_for(cases[0])), make_jarvis=adapter.make_jarvis_from(TEKNIK))
+    got, = x01["actions_got"]
+    assert (got["type"], got["expense_id"], got["amount"], got["paid_by"], got["status"], got["task_id"]) == (
+        "new_expense", "E1", 85000, "Joko", "ok", None)
+    assert "solar" in got["what"] and "name" not in got
+
+
+def model_for(case):
+    expected = case["expected"]
+
+    def model(role, system, user, schema):
+        if role == "router":
+            return {"route": expected["handler"] or "quiet", "reason": ""}
+        return {"actions": _model_actions(expected), "reply": {"kind": "none", "text": ""}}
+    return model
+
+
 def test_the_expense_cases_fit_the_fixture_business(cases):
     data = json.loads(CASES.read_text(encoding="utf-8"))
     business = Registry.load(REPO, TEKNIK).get(data["business_key"])

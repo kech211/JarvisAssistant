@@ -255,7 +255,7 @@ def expenses_block(store: BusinessStore, today: date, shown: int, max_chars: int
     month_end = today.replace(day=calendar.monthrange(today.year, today.month)[1]).isoformat()
     this_month = store.expenses(status="ok", start=month_start, end=month_end)
     lines = [f"This month ({MONTHS[today.month - 1]} {today.year}) so far: "
-             f"{rupiah(sum(e.amount for e in this_month))} in {len(this_month)} expenses."]
+             f"{rupiah(sum(e.amount for e in this_month))} in {len(this_month)} expense{'' if len(this_month) == 1 else 's'}."]
     recorded = sorted(store.expenses(status="ok"), key=lambda e: int("".join(c for c in e.id if c.isdigit()) or 0))
     latest = recorded[-shown:] if shown > 0 else []
     if not latest:

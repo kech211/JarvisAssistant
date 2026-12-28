@@ -7,6 +7,10 @@ The model suggests; this code decides. Three things can happen to an action:
 - ignored: it is harmless and changes nothing ("done" on a task that is
   already done). It is skipped and only noted in the debug log.
 The other actions in the same reply still go through.
+
+A new expense that is already in the book is ignored too, but that one is
+handed back (`Applied.duplicates`), so the reply can say "already recorded"
+instead of repeating the model's "recorded".
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from jarvis.context import Business
+from jarvis.money import rupiah
 from jarvis.store import BusinessStore, clean
 from jarvis.types import AppliedAction, Expense, Task
 
@@ -70,38 +75,94 @@ class Ignored(Exception):
     """This one action is harmless but changes nothing. The text says why."""
 
 
+class Duplicate(Ignored):
+    """A new expense that is already in the book as `existing` (written in
+    an earlier turn). `fill` is what the new one knows and the entry lacks."""
+
+    def __init__(self, why: str, existing: Expense, fill: dict[str, Any]):
+        super().__init__(why)
+        self.existing, self.fill = existing, fill
+
+
+class Applied(list):
+    """The applied actions (a plain list of AppliedAction), with what the
+    reply policy needs to stay honest about expenses:
+    - `duplicates`: the entries of the book that a new_expense of this
+      answer repeated, so nothing was recorded for it;
+    - `expense_only`: the business keeps an expense book and every action
+      the model proposed was an expense action (there was at least one)."""
+
+    def __init__(self, *items: AppliedAction):
+        super().__init__(items)
+        self.duplicates: list[Expense] = []
+        self.expense_only = False
+
+
+class _Turn:
+    """What the actions of one answer share: the ids of the expenses
+    written by this answer, and the notes of the action being applied
+    (kind, detail), written once it is known that the action was not rejected."""
+
+    def __init__(self) -> None:
+        self.fresh: set[str] = set()
+        self.notes: list[tuple[str, str]] = []
+
+
 def validate_and_apply(store: BusinessStore, business: Business, proposed: list[Any], *, trigger_id: str,
-                       by: str | None, group_id: str, now: datetime) -> tuple[list[AppliedAction], list[dict]]:
-    applied: list[AppliedAction] = []
+                       by: str | None, group_id: str, now: datetime) -> tuple[Applied, list[dict]]:
+    applied = Applied()
     rejected: list[dict] = []
     at = now.isoformat(timespec="seconds")
+    turn = _Turn()
+    applied.expense_only = ("expenses" in business.features and bool(proposed) and all(
+        isinstance(a, dict) and isinstance(a.get("type"), str) and a["type"] in EXPENSE_NOTE_FOR for a in proposed))
     for action in proposed:
+        turn.notes = []
         try:
             if not isinstance(action, dict):
                 raise Rejected("action is not an object")
             with store.transaction():  # an action that fails half-way leaves nothing behind
                 done = _apply_one(store, business, action, trigger_id=trigger_id, by=by, group_id=group_id,
-                                  now=now, at=at)
+                                  now=now, at=at, turn=turn)
             applied.append(done)
+        except Duplicate as same:
+            log.debug("ignored an action for message %s: %s", trigger_id, same)
+            entry = same.existing
+            if same.fill:  # the receipt of an expense typed earlier: the entry learns what the receipt shows
+                with store.transaction():
+                    entry = copy.deepcopy(same.existing)
+                    for key, value in same.fill.items():
+                        setattr(entry, key, value)
+                    store.change_expense(same.existing, entry, action="update_expense", by=by, at=at,
+                                         source_message_id=trigger_id)
+                    store.set_handled_note(group_id, trigger_id, f"{EXPENSE_NOTE_FOR['update_expense']} {entry.id}")
+                applied.append(AppliedAction(type="update_expense", expense_id=entry.id, expense=entry,
+                                             changes=dict(same.fill)))
+            applied.duplicates.append(entry)
         except Ignored as why:
             log.debug("ignored an action for message %s: %s", trigger_id, why)
         except (Rejected, *MALFORMED) as why:
+            turn.notes = []  # the action left nothing behind, so there is nothing to explain
             reason = str(why) if isinstance(why, Rejected) else f"malformed action ({type(why).__name__}: {why})"
             shown = dict(action) if isinstance(action, dict) else {"raw": repr(action)}
             shown["reason"] = reason
             rejected.append(shown)
+            # The reason quotes what the model wrote (an amount, a payer, a reference): no account,
+            # card or phone number may reach the owner's page that way.
             store.add_attention(kind="rejected_action", message_id=trigger_id, at=at,
-                                detail=clean(f"{shown.get('type', '?')}: {reason}"))
+                                detail=clean(mask_long_numbers(f"{shown.get('type', '?')}: {reason}")))
+        for kind, detail in turn.notes:
+            store.add_attention(kind=kind, message_id=trigger_id, at=at, detail=clean(detail))
     return applied, rejected
 
 
 def _apply_one(store: BusinessStore, business: Business, action: dict, *, trigger_id: str, by: str | None,
-               group_id: str, now: datetime, at: str) -> AppliedAction:
+               group_id: str, now: datetime, at: str, turn: _Turn | None = None) -> AppliedAction:
     kind = action.get("type")
     if isinstance(kind, str) and kind in EXPENSE_NOTE_FOR:
         if "expenses" not in business.features:
             raise Rejected("expenses are not switched on for this business")
-        return _expense_action(store, business, action, kind, trigger_id, by, group_id, now, at)
+        return _expense_action(store, business, action, kind, trigger_id, by, group_id, now, at, turn or _Turn())
     if not isinstance(kind, str) or kind not in NOTE_FOR:
         raise Rejected(f"unknown action type {kind!r}")
     if kind == "new_task":
@@ -166,10 +227,10 @@ def _new_task(store, business, action, trigger_id, by, group_id, now, at) -> App
 
 
 # --- expenses ---------------------------------------------------------------
-def _expense_action(store, business, action, kind, trigger_id, by, group_id, now, at) -> AppliedAction:
+def _expense_action(store, business, action, kind, trigger_id, by, group_id, now, at, turn: _Turn) -> AppliedAction:
     today = now.astimezone(business.tz).date()  # the business's own day, not the server's
     if kind == "new_expense":
-        return _new_expense(store, business, action, trigger_id, by, group_id, today, at)
+        return _new_expense(store, business, action, trigger_id, by, group_id, today, at, turn)
 
     expense_id = action.get("expense_id")
     before = store.get_expense(expense_id) if isinstance(expense_id, str) else None
@@ -184,7 +245,7 @@ def _expense_action(store, business, action, kind, trigger_id, by, group_id, now
     else:
         if before.status == "void":
             raise Rejected(f"{expense_id} is void; a cancelled expense cannot be changed")
-        changes = _update_expense(store, business, after, _changes_of(action, EXPENSE_FIELDS), today)
+        changes = _update_expense(store, business, after, _changes_of(action, EXPENSE_FIELDS), today, turn)
         if after == before:
             raise Ignored(f"update of {expense_id} changes nothing")
     store.change_expense(before, after, action=kind, by=by, at=at, source_message_id=trigger_id)
@@ -192,7 +253,7 @@ def _expense_action(store, business, action, kind, trigger_id, by, group_id, now
     return AppliedAction(type=kind, expense_id=after.id, expense=after, changes=changes)
 
 
-def _new_expense(store, business, action, trigger_id, by, group_id, today: date, at) -> AppliedAction:
+def _new_expense(store, business, action, trigger_id, by, group_id, today: date, at, turn: _Turn) -> AppliedAction:
     amount = _amount(action.get("amount"))
     what = _label(action, "what")
     if not what:
@@ -205,46 +266,82 @@ def _new_expense(store, business, action, trigger_id, by, group_id, today: date,
     first = store.message(group_id, sources[0])
     sender = (first or {}).get("sender") if (first or {}).get("sender") not in (None, "Jarvis") else by
     named = _str(action, "paid_by")
-    paid_by = _payer(business, named) if named and named.strip() else sender
+    member = business.find_member(named) if named and named.strip() else None
+    paid_by = member.name if member is not None else sender  # a payer who is no member: the sender, and a note below
 
-    ref = _label(action, "ref")
-    known = store.expense_with_ref(ref)
-    if known is not None:  # the same receipt forwarded a second time
-        raise Ignored(f"an expense with reference {ref!r} is already recorded as {known.id}")
+    ref = _ref(action)
+    paid_to, method = _label(action, "paid_to"), (_label(action, "method") or "").lower() or None
+    same_ref: list[Expense] = []  # entries with this reference and ANOTHER amount: recorded, and the owner is told
     for other in store.expenses(status="ok"):
-        if (other.amount == amount and _loose(other.what) == _loose(what)
-                and set(other.source_message_ids) & set(sources)):
-            raise Ignored(f"the same expense from the same message is already recorded as {other.id}")
+        shares_ref = bool(ref and other.ref and other.ref.lower() == ref.lower())
+        if shares_ref and other.amount != amount:
+            same_ref.append(other)
+        if other.amount != amount:
+            continue
+        shares_message = bool(set(other.source_message_ids) & set(sources))
+        if other.id in turn.fresh:
+            # Written by this very answer: one message may list two things at the same price, so
+            # only the same thing (or the same receipt) twice is a repeat. Nothing to tell anyone.
+            if shares_ref or (shares_message and _loose(other.what) == _loose(what)):
+                raise Ignored(f"the same expense is already recorded as {other.id} by this answer")
+        elif shares_ref or shares_message:
+            # From an earlier turn: the same receipt sent again, or the receipt photo of a line that
+            # was typed before. Whatever the model calls it now, it is that entry; counting it twice
+            # is the worse mistake. (Two different purchases at the same price in ONE message that
+            # are recorded in two separate turns are taken for one. That is rare; see DESIGN.md.)
+            fill = {key: value for key, value in (("paid_to", paid_to), ("method", method), ("ref", ref))
+                    if value and getattr(other, key) is None}
+            raise Duplicate(f"already recorded as {other.id}", other, fill)
 
     expense = Expense(id="", spent_on=spent_on, amount=amount, what=what,
                       category=(_label(action, "category") or "").lower() or None, paid_by=paid_by,
-                      paid_to=_label(action, "paid_to"), method=(_label(action, "method") or "").lower() or None,
+                      paid_to=paid_to, method=method,
                       ref=ref, note=_label(action, "note"), group_id=group_id, source_message_ids=sources)
     store.create_expense(expense, by=by, at=at, source_message_id=trigger_id)
+    turn.fresh.add(expense.id)
     for message_id in sources:
         store.set_handled_note(group_id, message_id, f"saved as {expense.id}")
+    if named and named.strip() and member is None:
+        turn.notes.append(("expense_payer_unknown",
+                           f'{expense.id} ({rupiah(amount)} {what}): pembayar yang disebut, "{_quoted(named)}", bukan '
+                           f"anggota. Dicatat atas nama {paid_by or 'tanpa pembayar'}."))
+    if same_ref:
+        others = ", ".join(f"{e.id} ({rupiah(e.amount)})" for e in same_ref)
+        turn.notes.append(("expense_same_ref",
+                           f"{expense.id} ({rupiah(amount)}) memakai nomor referensi yang sama dengan {others}, tetapi "
+                           "jumlahnya berbeda. Semuanya dicatat; cek apakah ada yang keliru."))
     return AppliedAction(type="new_expense", expense_id=expense.id, expense=expense)
 
 
 def _update_expense(store: BusinessStore, business: Business, expense: Expense, changes: dict,
-                    today: date) -> dict[str, Any]:
+                    today: date, turn: _Turn) -> dict[str, Any]:
     """Change `expense` in place. Returns what really changed. A field left
     out (or null, "" or 0) stays as it is; "none" empties an optional one."""
     was = {key: getattr(expense, key) for key in EXPENSE_FIELDS}
     if changes.get("amount") not in (None, 0, ""):
         expense.amount = _amount(changes["amount"])
-    if _label(changes, "what"):
+    if _label(changes, "what") and not _is_clear(changes["what"]):  # an expense always says what it was for
         expense.what = _label(changes, "what")
     if changes.get("spent_on") not in (None, ""):
         expense.spent_on = _spent_on(changes["spent_on"], today)
     payer = _str(changes, "paid_by")
     if payer is not None and payer.strip():
-        expense.paid_by = None if _is_clear(payer) else _payer(business, payer)
+        member = business.find_member(payer)
+        if _is_clear(payer):
+            expense.paid_by = None
+        elif member is not None:
+            expense.paid_by = member.name
+        else:  # not a member: the payer stays, the other changes go through, and the owner is told
+            turn.notes.append(("expense_payer_unknown",
+                               f'{expense.id}: pembayar baru yang disebut, "{_quoted(payer)}", bukan anggota. '
+                               "Pembayarnya tidak diubah."))
     for key in ("category", "paid_to", "method", "ref", "note"):
         value = _str(changes, key)
         if value is None or not value.strip():
             continue
-        new = None if _is_clear(value) else _label(changes, key)
+        new = None if _is_clear(value) else _ref(changes) if key == "ref" else _label(changes, key)
+        if key == "ref" and new is None and not _is_clear(value):
+            continue  # not a usable reference: the one that is there stays
         if new and key in ("category", "method"):
             new = new.lower()
         if new and key == "ref":
@@ -286,11 +383,19 @@ def _spent_on(value: Any, today: date) -> str | None:
     return day.isoformat()
 
 
-def _payer(business: Business, value: str) -> str:
-    member = business.find_member(value)
-    if member is None:
-        raise Rejected(f"paid_by {value!r} is not a member of this business")
-    return member.name
+def _ref(holder: dict) -> str | None:
+    """The reference of a receipt, or None when what was given cannot be
+    one: fewer than 4 letters and digits, or with a "…" in it (a number
+    that was masked somewhere on the way is no reference any more)."""
+    ref = _label(holder, "ref")
+    if ref is None or "…" in ref or sum(c.isalnum() for c in ref) < 4:
+        return None
+    return ref
+
+
+def _quoted(value: str) -> str:
+    """What the model wrote, as it may be shown in a note for the owner: one line, no long number, short."""
+    return " ".join(mask_long_numbers(_text(value)).split())[:60]
 
 
 def _label(holder: dict, key: str) -> str | None:
@@ -320,11 +425,13 @@ def mask_long_numbers(text: Any) -> str:
       "rek", "hp", "wa" and the like. A longer such code goes as a whole, word included.
 
     Then every run of digit groups joined by ONE space, dot or hyphen (a
-    leading "+" included) is masked when it holds 8 or more digits; a run
-    that is joined by a space somewhere needs 10 ("kabel 100 200 300 m" and
-    "2026 14.05" stay), and below that each of its space-separated pieces is
-    judged alone. So a number of 8 or more digits with no separators is masked
-    unless it was set aside as an amount above; under 8 digits nothing is masked.
+    leading "+" included) is looked at. Each piece between two spaces that
+    holds 8 or more digits is masked ("0812-3456-7890", "731.025.4899", a
+    plain number of 8 or more digits that was not set aside as an amount).
+    Neighbouring pieces with fewer than 8 digits each are masked together
+    when they hold 10 or more ("0812 3456 7890", "+62 812 3456 7890", a card
+    in groups of four); with fewer they stay ("kabel 100 200 300 m", "2026
+    14.05"). Under 8 digits nothing is ever masked.
 
     What this cannot tell apart: an account number written exactly like an
     amount ("123.456.789") stays, and so does a number of 8 to 11 digits right
@@ -350,14 +457,25 @@ def mask_long_numbers(text: Any) -> str:
         return _KEPT
 
     def mask(found: re.Match) -> str:
-        run = found.group(0)
+        out: list[str] = []
+        short: list[str] = []  # neighbours with under 8 digits each: together they may be one number
 
         def digits(piece: str) -> int:
             return sum(c.isdigit() for c in piece)
 
-        if digits(run) >= (10 if " " in run else 8):
-            return "…"
-        return " ".join("…" if digits(piece) >= 8 else piece for piece in run.split(" "))
+        def settle() -> None:
+            if short:
+                out.extend(["…"] if sum(map(digits, short)) >= 10 else short)
+                short.clear()
+
+        for piece in found.group(0).split(" "):
+            if digits(piece) >= 8:
+                settle()
+                out.append("…")
+            else:
+                short.append(piece)
+        settle()
+        return " ".join(out)
 
     masked = _LONG_NUMBER.sub(mask, _NOT_PRIVATE.sub(aside, text.replace(_KEPT, "")))
     pieces = iter(kept)

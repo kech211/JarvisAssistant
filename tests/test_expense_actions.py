@@ -80,10 +80,11 @@ def test_what_is_needed_and_must_be_text(root):
     assert bs.expenses() == [] and len(res.rejected) == 3
 
 
-def test_paid_by_must_be_a_member_and_nicknames_resolve(root):
+def test_paid_by_resolves_nicknames_and_a_non_member_falls_back_to_the_sender_with_a_note(root):
     res, bs = run(root, [new_expense(paid_by="pak bayu"), new_expense(50000, "bensin", paid_by="Pak Lurah")])
-    assert [(e.what, e.paid_by) for e in bs.expenses()] == [("kabel", "Bayu")]
-    assert "paid_by" in res.rejected[0]["reason"] and "Pak Lurah" in res.rejected[0]["reason"]
+    assert [(e.what, e.paid_by) for e in bs.expenses()] == [("kabel", "Bayu"), ("bensin", "Rini")]
+    assert res.rejected == [] and [n[0] for n in notes(bs)] == ["expense_payer_unknown"]
+    assert "Pak Lurah" in notes(bs)[0][1]
 
 
 def test_paid_by_falls_back_to_the_sender_of_the_first_source_message(root):
@@ -100,7 +101,8 @@ def test_paid_by_falls_back_to_the_sender_of_the_first_source_message(root):
 
 
 def test_a_receipt_reference_already_recorded_is_ignored_not_saved_twice(root):
-    res, bs = run(root, [new_expense(701000, "tiket", ref="trx-991 ")], seed=[{"ref": "TRX-991"}])
+    # The same reference AND the same amount; what the model calls it does not matter.
+    res, bs = run(root, [new_expense(250000, "tiket", ref="trx-991 ")], seed=[{"ref": "TRX-991"}])
     assert len(bs.expenses()) == 1 and res.actions == [] and res.rejected == [] and bs.attention() == []
 
 
@@ -168,11 +170,11 @@ def test_none_clears_an_optional_field_and_the_nested_shape_works_too(root):
 
 
 @pytest.mark.parametrize("change, word", [({"amount": "275rb"}, "amount"), ({"amount": -1}, "amount"),
-                                          ({"spent_on": "2027-03-01"}, "spent_on"), ({"paid_by": "Pak Lurah"}, "paid_by"),
-                                          ({"spent_on": "none"}, "spent_on"), ({"ref": "R2"}, "E2")])
+                                          ({"spent_on": "2027-03-01"}, "spent_on"),
+                                          ({"spent_on": "none"}, "spent_on"), ({"ref": "R-200"}, "E2")])
 def test_an_update_is_checked_like_a_new_expense(root, change, word):
     res, bs = run(root, [{"type": "update_expense", "expense_id": "E1", **change}],
-                  seed=[{}, {"ref": "R2", "what": "bensin"}])
+                  seed=[{}, {"ref": "R-200", "what": "bensin"}])
     assert word in res.rejected[0]["reason"] and len(bs.expense_history("E1")) == 1
     assert bs.get_expense("E1").amount == 250000
 

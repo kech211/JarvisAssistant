@@ -134,7 +134,8 @@ def test_with_the_feature_the_prompts_and_the_schema_carry_the_expense_parts(roo
     assert router["system"].rstrip().endswith("`reason` is a few words.")
     assert "<expenses>" not in router["user"]  # the router's short look has no use for the book
     assert "## Expenses" in assistant["system"] and "{{" not in assistant["system"]
-    assert assistant["system"].index("## Expenses") < assistant["system"].index("## What you return")
+    # After the task actions and `reply` are explained: the expense fields build on both.
+    assert assistant["system"].index("## What you return") < assistant["system"].index("## Expenses")
     for taught in ("new_expense", "update_expense", "void_expense", "1,5jt", "701.000", "sejuta", "image_shows",
                    "bahan, alat, transport, upah, makan, operasional, lainnya", "A shopping list to buy later is a task",
                    "Bank account, card and phone numbers are never copied"):

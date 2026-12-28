@@ -1073,17 +1073,48 @@ proposes; it never does the bookkeeping.
 | `what` missing | rejected |
 | `spent_on` not a real date, more than 1 day ahead, or more than 366 days back | rejected, with the reason |
 | `spent_on` left out | the local date of the trigger message |
-| `paid_by` given and not a member | rejected |
+| `paid_by` given and not a member | the expense is kept with the sender as payer, and an `attention` row `expense_payer_unknown` says which name was not a member (the name passes the long-number mask first). In an `update_expense`: the payer stays as it was, the other changes apply, the same note |
 | `paid_by` left out | the sender of the first source message (as `asked_by` for tasks) |
 | `source_message_ids` | only messages that exist in the group count; none left: the trigger |
-| `ref` equals the `ref` of an expense that counts (any letter case) | ignored: the same receipt sent twice |
-| same source message, same amount, same `what` as an expense that counts | ignored (several different expenses from one message are fine) |
-| a long number in `what`, `paid_to`, `note`, `category`, `method` (8+ digits, or three groups of 3 to 4 digits) | replaced by "…": account, card and phone numbers are never stored. `ref` keeps its digits |
+| `ref` with fewer than 4 letters and digits, or with a "…" in it | no reference: stored as null (in an update: the reference that is there stays) |
+| `ref` AND `amount` equal those of an expense that counts (any letter case) | a duplicate: the same receipt sent twice. Not recorded |
+| `ref` equal, `amount` different | recorded, and an `attention` row `expense_same_ref` names both entries and both amounts for the owner |
+| same `amount` and a shared source message as an expense that counts, written in an EARLIER turn | a duplicate whatever `what` says: the receipt photo of a line typed before. Not recorded |
+| same `amount`, shared source message, same `what` as an expense written by THIS answer | ignored quietly (several different expenses from one message, also at the same price, are fine) |
+| a duplicate of an earlier turn that carries a `ref`, `paid_to` or `method` the entry lacks | those are filled in on the entry (`change_expense`, action `update_expense`, reported as an applied `update_expense`); nothing the entry already has is overwritten |
+| an account, card or phone number in `what`, `paid_to`, `note`, `category`, `method` | replaced by "…" (`actions.mask_long_numbers`, see below): never stored. `ref` keeps its digits |
+| the reason of a rejected action (it quotes the model's amount, payer, reference) | passes the same mask before it is written to `attention` |
 | `update_expense` / `void_expense` on an id that does not exist | rejected |
 | `update_expense` on a void expense | rejected |
 | `update_expense` that changes nothing; `void_expense` on a void expense | ignored |
-| `update_expense` field `""` or 0 | unchanged; `"none"` empties category, paid_by, paid_to, method, ref, note |
+| `update_expense` field `""` or 0 | unchanged; `"none"` empties category, paid_by, paid_to, method, ref, note. `what: "none"` is ignored: an expense always says what it was for |
 | any expense action, business without the feature | rejected |
+
+**Duplicates are handed back.** `validate_and_apply` returns the applied
+actions as `actions.Applied`, a list that also carries `duplicates` (the
+existing entries that a `new_expense` of this answer repeated; a repeat
+inside one answer is not among them) and `expense_only` (the business has
+the feature and every proposed action was an expense action). The reply
+policy reads both, so no caller changed. Known limit: two different
+purchases at the same price in ONE message that are recorded in two
+separate turns are taken for one (in one answer both are recorded); and a
+receipt photo is only recognised as the receipt of a typed line when the
+model cites the typed message too, which the prompt tells it to.
+
+**The long-number mask** (`actions.mask_long_numbers`, the one rule, also
+used by the photo reader and for notes). Set aside and kept first: dates
+("28-12-2026", "2026-12-28"), times ("12:26", "14.05"), amounts with dots
+for the thousands ("701.000", "Rp 2.350.000"), a number of 8 to 11 digits
+without dots right after a money word (Rp, IDR, total, subtotal, DP,
+jumlah, nominal, harga, sebesar, senilai, biaya, bayar, tagihan, sisa) or
+right before "rupiah" / "Rp" / "IDR" / ",-", and a short code on a word
+("INV-2026-001-123": groups of at most 4 digits, at most 12 in all, the
+word not a bank, wallet, "rek", "hp", "wa"; a longer one goes whole). Then
+in every run of digit groups joined by one space, dot or hyphen, a piece
+between two spaces with 8 or more digits is masked, and neighbouring
+shorter pieces are masked together when they hold 10 or more ("0812 3456
+7890"; "kabel 100 200 300 m" stays). It cannot tell an account written exactly like an amount
+("123.456.789") from an amount.
 
 Amounts in words ("1,5jt") are never worked out in code: text in `amount`
 is rejected. Each source message of a new expense gets the handled note
@@ -1091,7 +1122,9 @@ is rejected. Each source message of a new expense gets the handled note
 
 **Prompts.** Three parts in prompts/parts/, each filled in only with the
 feature on, through a placeholder set right behind the text before it (so
-it fills to nothing otherwise): `expense_actions.md` in assistant.md (what
+it fills to nothing otherwise): `expense_actions.md` in assistant.md, after
+"What you return" and before the examples, so the expense fields build on
+the task actions and `reply` explained there (what
 is and is not an expense, Indonesian amount forms, lists, receipt
 descriptions, corrections and cancels, tasks next to expenses, how to
 speak, the fields); `expense_router.md` in router.md (chat with a spent
@@ -1107,10 +1140,17 @@ receipt photo with no caption needs nothing more.
 
 **Speaking** (reply_policy.py). Expense actions follow the task table:
 not mentioned and only expense actions applied: no text, a 🧾 reaction
-(`EXPENSE_REACTION`); a task saved in the same answer: the 📝 as before
+(`EXPENSE_REACTION`), and a `question` is dropped when every proposed
+action was an expense action (`expense_only`): Jarvis asks about money
+only when spoken to. With no action at all, or a task action next to it,
+the task rule decides as for every business (one question is allowed), so
+there only the prompt keeps Jarvis quiet about money; a task saved in the same answer: the 📝 as before
 (one message, one reaction); a task closed in the same answer: the
 one-line ack as before; mentioned: a short text, and when the model gave
-none, "Oke, aku catat pengeluaran: Rp45.000 lakban".
+none, "Oke, aku catat pengeluaran: Rp45.000 lakban". Mentioned, and a new
+expense was a duplicate of an earlier turn: the model's line ("Dicatat")
+is not used; code says "Sudah tercatat sebelumnya: Rp45.000 lakban.",
+after its own line about whatever else was applied. A `question` is kept.
 
 **The free route** answers clear questions with no model call, only for a
 business with the feature (rules `expenses_total`, `expenses_list`):
@@ -1176,13 +1216,18 @@ the feature, not yet tried:
    `{"kind": "receipt" | "other", "text": "..."}`. The kind of picture is
    told from its first bytes, not from what WAHA calls it; only JPEG, PNG,
    WebP and GIF are sent.
-3. *Keep.* `text` becomes one line, every long run of digits (an account,
-   card or phone number, NIK) is replaced by "…" with the same rule
-   actions.py uses for expense fields (`_LONG_NUMBER`), the number right
-   after the literal word "ref" keeps its digits (the prompt has the model
-   put the reference there), and the line is cut at
+3. *Keep.* `text` becomes one line, a balance ("saldo 12.345.678") is
+   taken out, every account, card or phone number (NIK too) is replaced by
+   "…" with the same rule actions.py uses for expense fields
+   (`mask_long_numbers`, see "Expenses"), ONE word of at most 24 letters,
+   digits, "/", "-", "." right after the literal word "ref" keeps its
+   digits (the prompt has the model put the reference there; a second
+   number after it is masked), and the line is cut at
    `caps.max_image_shows_chars` (400). The prompt also tells the model not
-   to copy such numbers or a balance in the first place.
+   to copy such numbers or a balance in the first place, to write the
+   amount with dots ("Rp701.000"), and to say "uang keluar" or "uang
+   masuk" when the proof shows which way the money went; money that came
+   in is not an expense (expense_actions.md).
 
 `events.to_incoming` passes the description on as `image_shows`, so it is
 stored with the message and shown in its chat line as always.

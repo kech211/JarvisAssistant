@@ -238,6 +238,8 @@ the expense and remembers the entry's `updated_at` at the time of drawing.
   says so (`page_conflict`). The owner can tick again.
 - Something other than a tick in the cell is refused out loud
   (`page_rejected_edit`).
+- A row whose expense no longer exists is reported (`page_rejected_edit`)
+  only when its box was ticked; a row left alone needs no note.
 - A row counts only when its tag and its "ID" cell agree (and its "Bisnis"
   cell, with more than one business), and only for a business with the
   feature.
@@ -247,7 +249,11 @@ the expense and remembers the entry's `updated_at` at the time of drawing.
 When the feature is switched off again, the tab stays in the Sheet as it
 was last drawn and is no longer read or redrawn; delete it by hand. If the
 expense book cannot be read in some round, the task tabs are drawn without
-it and the tab keeps its last drawing.
+it and the tab keeps its last drawing; the fault is logged with its
+traceback and one note of kind `page_expenses_unreadable` is written for
+each business with the feature, once per distinct fault. The notes tab
+also has words for the two notes the expense book itself writes:
+`expense_same_ref` and `expense_payer_unknown` (DESIGN.md, "Expenses").
 
 To see it without Google: `python -m jarvis.page preview --demo --expenses`
 (pretend expenses, the feature switched on for the picture only).
