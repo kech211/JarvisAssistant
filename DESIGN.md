@@ -1206,11 +1206,11 @@ the feature, not yet tried:
    used and asked of the configured WAHA server, with the key as a header.
    A path that does not start with `/api/files/` is refused before any
    request, a redirect is never followed (the key must not travel), and
-   reading stops at `caps.max_photo_bytes` (5 MB): a larger file is not
+   reading stops at `caps.max_photo_bytes` (3.7 MB, a precaution: the API's own limit may count the base64 size): a larger file is not
    kept. It is one GET: the two locks at the top of waha.py hold.
 2. *Read.* `PhotoReader.read(model, data, mime)` (jarvis/photo_reader.py),
    one model call of the role **`photo_reader`** (settings.json:
-   `claude-haiku-5-5`, effort `low`, `max_output_tokens` 1200, because the
+   `claude-haiku-5-5`, effort `low`, `max_output_tokens` 2000, because the
    model's thinking counts against that ceiling). The fixed instruction is
    `prompts/photo_reader.md`; the answer is strict JSON
    `{"kind": "receipt" | "other", "text": "..."}`. The kind of picture is
@@ -1267,7 +1267,12 @@ never an address. Two reasons are the same for every photo of a day ("WAHA
 gives no file", "daily limit reached"), so those are written once per
 business per day, not once per photo.
 
-**Once only.** The connection keeps one row per photo in its own table
+**Limits per round.** The spending limit is checked before a photo is fetched. The photo reader has its own short
+time limit (`api_overrides.photo_reader` in settings.json). At most `caps.max_photo_reads_per_burst` photos are read in
+one round of the worker, and after the first failed fetch or read the rest of that round stay unread with one note,
+so a burst of photos cannot hold up the group's other messages.
+
+**Once only.** For groups whose business has the feature (and only those), the connection keeps one row per photo in its own table
 `wa_photos` (state.py): `state` `new` | `trying` | `receipt` | `other` |
 `unread`, the address until it was tried, and the description. `trying` is
 written before the fetch, so a photo is never read (and paid for) twice: a

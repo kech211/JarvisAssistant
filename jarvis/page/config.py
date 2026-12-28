@@ -99,7 +99,7 @@ WORDS = {
                   # from the WhatsApp connection
                   "send_failed": "gagal kirim", "reply_not_sent": "balasan tidak terkirim",
                   "connection_gap": "sempat terputus", "message_not_stored": "pesan tidak tersimpan",
-                  "photo_unread": "foto tidak terbaca",
+                  "photo_unread": "foto tidak terbaca", "member_learned": "anggota baru dikenali",
                   # from the expense book
                   "expense_same_ref": "nomor referensi sama, jumlah beda",
                   "expense_payer_unknown": "pembayar bukan anggota",
@@ -178,7 +178,7 @@ WORDS = {
                   "routine_missed": "routine missed", "routines_unreadable": "routine list unreadable",
                   "send_failed": "sending failed", "reply_not_sent": "reply not sent",
                   "connection_gap": "was disconnected", "message_not_stored": "message not stored",
-                  "photo_unread": "photo not read",
+                  "photo_unread": "photo not read", "member_learned": "member learned",
                   "expense_same_ref": "same reference, other amount",
                   "expense_payer_unknown": "payer is not a member",
                   "page_expenses_unreadable": "expense book unreadable"},
