@@ -105,3 +105,30 @@ def test_tasks_filter_by_status():
     assert [t.name for t in bs.tasks()] == ["A", "B"]
     assert [t.name for t in bs.tasks(status="done")] == ["B"]
     assert [t.name for t in bs.tasks(status=["open", "maybe"])] == ["A"]
+
+
+def test_an_older_database_without_the_knowledge_box_opens_and_keeps_its_tasks(tmp_path):
+    path = tmp_path / "old.db"
+    Store(path).for_business("alpha").seed_task(name="Kirim cat", owner="Adi")
+    import sqlite3
+    old = sqlite3.connect(path)
+    old.execute("DROP TABLE box_notes")  # the file as it was before the box existed
+    old.commit()
+    old.close()
+    bs = Store(path).for_business("alpha")
+    assert [t.name for t in bs.tasks()] == ["Kirim cat"] and bs.box_notes() == []
+
+
+def test_box_notes_are_replaced_whole_and_stay_with_their_business(tmp_path):
+    store = Store(tmp_path / "j.db")
+    alpha, beta = store.for_business("alpha"), store.for_business("beta")
+    assert alpha.replace_box_notes([("Retur", "10 hari"), ("Ongkir", "gratis \ud83d")], "2027-01-05T03:00:00+00:00")
+    assert beta.replace_box_notes([("Retur", "3 hari")], "2027-01-05T03:00:00+00:00")
+    assert alpha.box_notes() == [("Retur", "10 hari"), ("Ongkir", "gratis ?")]  # half an emoji is still stored
+    assert not alpha.replace_box_notes([("Retur", "10 hari"), ("Ongkir", "gratis ?")], "2027-01-06T03:00:00+00:00")
+    assert alpha._rows("SELECT DISTINCT updated_at FROM box_notes WHERE business='alpha'") == [
+        {"updated_at": "2027-01-05T03:00:00+00:00"}]  # unchanged: not written again
+    assert alpha.replace_box_notes([("Ongkir", "gratis")], "2027-01-06T03:00:00+00:00")
+    assert alpha.box_notes() == [("Ongkir", "gratis")] and beta.box_notes() == [("Retur", "3 hari")]
+    assert alpha.replace_box_notes([], "2027-01-07T03:00:00+00:00") and alpha.box_notes() == []
+    assert Store(tmp_path / "j.db").for_business("beta").box_notes() == [("Retur", "3 hari")]

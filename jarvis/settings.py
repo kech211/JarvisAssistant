@@ -27,12 +27,25 @@ DEFAULT_CAPS = {
     "max_notes_shown_per_task": 3,  # the latest ones
     "max_user_prompt_chars": 24000,  # over this, the oldest chat lines are left out
     "max_knowledge_chars": 60000,  # knowledge documents in a prompt; over this, later documents are left out whole
+    "max_box_row_chars": 600,  # one row of the knowledge box on the page; a longer row is not used
+    "max_box_chars": 4000,  # all used rows of one business's knowledge box; rows past this are not used
     "max_search_results": 4,  # web results shown to the Researcher
     "max_search_result_chars": 300,  # each of them is cut at this length
     "free_route": True,  # clear questions about the task list are answered by fixed code, no model call
     "sqlite_busy_timeout_ms": 5000,  # how long a write waits when another program holds the database
 }
 CACHE_TTLS = ("5m", "1h", "off")
+# How long Jarvis waits for the model API, used when settings.json leaves "api" (or a part of it) out.
+# One request that hangs would otherwise hold up every message behind it.
+DEFAULT_API = {
+    # One request; after this it counts as failed and is NOT tried again (the same long answer would
+    # time out again and may be billed twice). Generous on purpose: how long the calls really take
+    # is only measured from this version on (python -m jarvis.costs --detail, "Retries and speed").
+    "timeout_seconds": 240,
+    "max_attempts": 3,  # the first try and at most two more, only for trouble that passes (see anthropic_client.py)
+    "retry_wait_seconds": 2,  # the pause before the second try; it doubles for the third (2 s, then 4 s)
+    "total_seconds": 500,  # the whole call, with every try and pause: no new try or pause starts past this
+}
 
 
 @dataclass
@@ -47,6 +60,8 @@ class Settings:
     prices: dict[str, dict[str, float]] = field(default_factory=dict)
     # USD for each web search the search step makes ("web_search_per_use" in the prices table), on top of its tokens.
     web_search_per_use: float = 0.0
+    # The time limits for one model call: see DEFAULT_API.
+    api: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_API))
 
 
 def load_settings(root: Path | str) -> Settings:
@@ -61,10 +76,15 @@ def load_settings(root: Path | str) -> Settings:
     _check_whole_number(caps, "max_web_searches_per_lookup", 1, 3)
     _check_whole_number(caps, "max_web_lookups_per_day", 0, None)
     prices = dict(data.get("prices", {}))
+    api = {**DEFAULT_API, **data.get("api", {})}
+    _check_api(api)
     return Settings(
+        api=api,
         cache_ttl=cache_ttl,
         web_search_per_use=float(prices.pop("web_search_per_use", 0)),  # a fee per search, not a model
-        prices={model: dict(price) for model, price in prices.items()},
+        # An entry that is not a table of prices is kept as written: it is never used as a price
+        # (costs.py), so that model counts as one without a price instead of stopping the start.
+        prices={model: dict(price) if isinstance(price, dict) else price for model, price in prices.items()},
         models=dict(data.get("models", {})),
         effort=dict(data.get("effort", {})),
         max_output_tokens=dict(data.get("max_output_tokens", {})),
@@ -77,3 +97,21 @@ def _check_whole_number(caps: dict[str, Any], name: str, lowest: int, highest: i
     if type(value) is not int or value < lowest or (highest is not None and value > highest):
         allowed = f"{lowest} to {highest}" if highest is not None else f"{lowest} or more"
         raise ValueError(f"settings.json: caps.{name} is {value!r}; use a whole number, {allowed}")
+
+
+def _check_api(api: dict[str, Any]) -> None:
+    """A wrong time limit is said at the start, not found out on the first slow request."""
+    def number(value: Any) -> bool:
+        return type(value) in (int, float)
+
+    wrong = None
+    if not number(api["timeout_seconds"]) or api["timeout_seconds"] <= 0:
+        wrong = ("timeout_seconds", "a number of seconds above 0")
+    elif type(api["max_attempts"]) is not int or api["max_attempts"] < 1:
+        wrong = ("max_attempts", "a whole number, 1 or more")
+    elif not number(api["retry_wait_seconds"]) or api["retry_wait_seconds"] < 0:
+        wrong = ("retry_wait_seconds", "a number of seconds, 0 or more")
+    elif not number(api["total_seconds"]) or api["total_seconds"] <= 0:
+        wrong = ("total_seconds", "a number of seconds above 0")
+    if wrong:
+        raise ValueError(f"settings.json: api.{wrong[0]} is {api[wrong[0]]!r}; use {wrong[1]}")

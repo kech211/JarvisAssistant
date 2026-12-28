@@ -3,10 +3,12 @@ name = "jarvis"
 version = "0.1.0"
 description = "Jarvis: an AI project manager for WhatsApp staff groups (the brain, run against a simulator)"
 requires-python = ">=3.11"
-dependencies = ["anthropic"]
+# cryptography: the sealed business bundle and the sealed backups (jarvis/backup.py)
+dependencies = ["anthropic", "cryptography"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
+page = ["google-auth", "requests"]  # only for the real Google Sheet (see PAGE.md)
 
 [tool.setuptools.packages.find]
 include = ["jarvis*"]

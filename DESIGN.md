@@ -128,6 +128,9 @@ to `attention` as soon as the database can be written again.
 
 A mentioned message that fails gets one apology line. Delivered again and
 failing again, it gets no second apology and no second `attention` row.
+A message nobody addressed to Jarvis gets no apology; delivered again and
+failing again in the same way, it gets no second `attention` row either:
+one row per kind of failure and message id.
 
 "Mentioned" is decided in code: `mentions_jarvis` is true, or `reply_to`
 points at a message Jarvis sent. This holds for the message itself and for
@@ -185,12 +188,14 @@ jarvis/
   reply_policy.py   what Jarvis may say, decided in code
   pipeline.py       Jarvis.handle(msg) -> Result
   sim.py            command-line chat simulator
+  routines.py       routine duties: a repeating duty becomes a task on its day (no model call)
   costs.py          command-line cost report, read from the `model_calls` table
   evals/            adapter, grader, runner, report
 businesses/
   example-toko/     an invented template business: copy it to add a real one
     business.json
     persona.md
+    routines.json   optional: the routine duties
     knowledge/01-people.md ... 05-facts-that-change.md
 prompts/
   router.md                 the first look at chat nobody addressed to Jarvis (may say quiet)
@@ -302,14 +307,16 @@ Another program (the WhatsApp connection) writes to the same file, so:
   at, kind (`unknown_sender` | `model_error` | `rejected_action` |
   `budget_exceeded` | `internal_error` | `knowledge_gap` |
   `knowledge_too_large` | `knowledge_unreadable` | `search_blocked` |
-  `search_not_configured` | `search_limit_reached`), detail, message_id.
+  `search_not_configured` | `search_limit_reached` | `routine_missed` |
+  `routines_unreadable`), detail, message_id.
   `knowledge_too_large` and `knowledge_unreadable` describe the business's
   files, not one message: each distinct detail is written once per
   business, not on every message. `search_limit_reached` has the date in
   its detail and is written the same way, so once per day.
 - `model_calls`: business, message_id, role, model, input_tokens,
-  output_tokens, cached_tokens, at, cache_write_tokens, ok, web_searches.
-  One row per
+  output_tokens, cached_tokens, at, cache_write_tokens, ok, web_searches,
+  attempts, seconds, called_at (the last three: see "Time limits, spending
+  limits and the detailed report"). One row per
   model call, also a failed one (`ok` = 0; its tokens are 0 unless the
   model did answer and the answer was unusable). `input_tokens` is the
   whole prompt; `cached_tokens` (read from the prompt cache) and
@@ -317,6 +324,90 @@ Another program (the WhatsApp connection) writes to the same file, so:
   how many web searches the server ran for that call (only `searcher` rows
   have any). `BusinessStore.web_lookups_between(start, end) -> int` counts
   the business's `searcher` rows from `start` up to, not including, `end`.
+- `routine_runs`: business, routine_key, due_date (YYYY-MM-DD), task_id,
+  created_at. Primary key (business, routine_key, due_date): one task per
+  duty per day. See "Routine duties".
+- `box_notes`: business, position, topic, text, updated_at. What the owner
+  typed into the knowledge box of the page (PAGE.md), replaced whole per
+  business by the page sync. Only the SOP expert reads it, through the
+  `{{box}}` placeholder of its prompt; an empty box adds nothing to it.
+
+## Routine duties
+
+A business has work that repeats: closing the till on some weekdays, a
+check on fixed days of the month. Fixed code in `jarvis/routines.py` turns
+such a duty into an ordinary task on the day it is due. There is no model
+call and no prompt change. Jarvis never sends a message about it. Staff
+close the task by chatting, like any task, and the owner's page shows it.
+
+The file is `<business folder>/routines.json`. It is optional. No file
+means no routines.
+
+```json
+{"routines": [
+  {"key": "tutup-kasir", "name": "Tutup kasir", "owner": "Wulan",
+   "notes": ["Hitung uang laci"], "when": {"weekdays": ["tue", "thu", "sat"]}},
+  {"key": "cek-stok", "name": "Cek stok gudang", "when": {"month_days": [10, 20, "last"]}}
+]}
+```
+
+- `key`: unique in the business, made of a-z, 0-9 and `-`.
+- `owner`: optional. It must be the name of a member of that business.
+- `notes`: optional list of texts, copied to the task.
+- `when`: exactly one of `weekdays` (`mon` to `sun`) or `month_days`
+  (numbers 1 to 31, and `"last"` for the last day of that month). A number
+  the month does not have, like 31 in April, is not due that month.
+
+`ensure_routines(bs, business, now) -> list[Task]` does the work and
+returns the tasks it made. "Today" is `now` in the business's time zone.
+
+- It is called by `Jarvis.handle` for a stored message of a known member,
+  before the model is asked, so the Assistant sees today's duty among the
+  open tasks. A fault inside it is logged and never breaks the message.
+- `handle` calls it only when the message's own time is within 6 hours of
+  the real clock (`_wall_clock()` in pipeline.py), and then passes the
+  message's time. A message delivered late, or one with a wrong date, is
+  skipped silently. Otherwise a backlog would make duties for past days
+  and call them missed. So the simulator and the evals, which use made-up
+  dates, never make routine tasks.
+- The owner's page service is the main maker. It calls `ensure_routines`
+  on the real clock every 30 seconds.
+- For each duty due today with no `routine_runs` row for today, it makes
+  one task: name, owner and notes from the file, deadline today, status
+  `open`, group the first group of the business. The history line has
+  `by` = `ROUTINE_ACTOR` ("Jarvis (rutin)") and `source_message_id` =
+  `routine:<key>:<date>`.
+- The row in `routine_runs` is what says "made". So a second call the same
+  day makes nothing, and a task a person closed is not made again that day.
+- Earlier days are never made up for.
+- The missed rule is a separate step, run on every call. It looks at each
+  duty that has a run for today, and only from 06:00 local time
+  (`MISSED_AFTER_HOUR = 6`). Every task of an earlier run of that duty
+  that is still `open` is set to `cancelled` with the extra note
+  `MISSED_NOTE` ("terlewat, tidak ditandai selesai"), and an `attention`
+  row of kind `routine_missed` is written: "<name> (<old date>) tidak
+  ditandai selesai". So staff who close last night's duty after midnight
+  and before 06:00 are not called late.
+- The note on the task says "already called missed". A missed task that a
+  person opened again is never cancelled again, and each missed task gets
+  one `attention` row however often the function is called. A task that
+  is done, cancelled or `maybe` is left alone.
+- Making one duty's task is one transaction, and closing one duty's
+  missed tasks is one transaction. Two programs may call the function at
+  the same moment. The check for the row is made again inside the
+  transaction, and a primary key clash counts as "already made".
+- A `routines.json` that cannot be read or is filled in wrongly makes no
+  task. It writes an `attention` row of kind `routines_unreadable` with
+  the plain reason, once per distinct reason. The reason names the file
+  as "routines.json" and never holds a folder path. `load_routines(business)`
+  raises `RoutinesError` with that reason; `is_due(routine, day)` is pure.
+
+Store methods: `routine_runs(routine_key=None) -> list[dict]` (oldest due
+date first), `add_routine_run(routine_key=..., due_date=..., task_id=...,
+at=...)`, `routine_task_ids() -> set[str]`.
+
+The business bundle packs each business folder whole, so `routines.json`
+travels with it.
 
 ## Cost
 
@@ -376,6 +467,107 @@ Measured on the live group (24 Dec 2026): Indonesian chat and these prompts come
 
 Tried on 24 Dec 2026 and not kept: letting the router pick one or two documents for a rule question. In the test it picked a single document 21 times out of 22 and four answers lost a needed detail.
 If retried: require descriptions ('About:' lines) in each document and score it before shipping.
+
+### Time limits, spending limits and the detailed report
+
+**The `api` block of `settings.json`** (defaults in `jarvis/settings.py`,
+`DEFAULT_API`; a wrong value is a `ValueError` when settings are loaded):
+
+    "api": {"timeout_seconds": 240, "max_attempts": 3, "retry_wait_seconds": 2, "total_seconds": 500}
+
+Jarvis has one worker, so one request that hangs holds up every message
+behind it. The SDK's own hidden retries are off (`max_retries=0`) and
+`jarvis/anthropic_client.py` (`send`) does this in the open, for model calls
+and for the web search step alike:
+
+- `timeout_seconds`: the limit of one request, given to the SDK client and
+  again on every `messages.create(..., timeout=...)`. **A timeout is never
+  tried again**: the same long answer would time out again, and the model
+  may have run, and been billed, both times. 240 is generous on purpose: no
+  production figures on how long calls take existed when it was chosen. The
+  detailed report now measures it ("Retries and speed"); lower it from those
+  numbers.
+- `max_attempts`: the first try plus the retries, for trouble that passes
+  only: a connection that failed before an answer, 429, and 500 and up
+  (with 529). A refused key (401), 403, 404 and a rejected request (400) are
+  never tried again.
+- `retry_wait_seconds`: the pause before the second try. It doubles for the
+  third (2 s, then 4 s). When the error carries a `retry-after` header with
+  a number of seconds, that is waited instead. No pause is longer than 30
+  seconds. (A `retry-after` given as a date is not understood; our own
+  pause is used.)
+- `total_seconds`: the whole call. No pause is started that would reach it,
+  and a later try only gets the time that is left as its timeout. It is
+  "about" this long, not exactly: the SDK applies the timeout to each phase
+  of a request (connecting, sending, waiting for the next piece of the
+  answer), not to the request as a whole, and the connect phase has no
+  shorter limit of its own. Bounding it apart needs the HTTP library's own
+  timeout type, which this code does not import.
+
+Every way the call can fail is a `ModelError` with a plain sentence, which
+carries `attempts`, `seconds`, `timed_out_attempts` (how many requests ran
+into the timeout) and `maybe_billed`. A `ModelReply` carries `attempts`,
+`seconds` and `timed_out_attempts` too.
+
+**New columns of `model_calls`** (added to an older file when it is opened;
+the upgrade takes the write lock first, so several programs opening the same
+old file at once do not trip over each other):
+
+- `attempts` (default 1): how many requests the call took.
+- `seconds`: how long the call took, with every try and pause. Empty for
+  rows written before the column existed: unknown, not zero.
+- `called_at`: the moment the call was made, on the server's clock, UTC
+  text. `at` stays what it was: the time of the *message* the call was made
+  for. They differ whenever a message is handled late (a backlog, a second
+  delivery). Empty for older rows. A web lookup's requests all carry the
+  moment the lookup started.
+
+**The spending counter** (`jarvis/whatsapp/budget.py`) prices every call
+with the same function and the same `prices` table as the report
+(`costs.cost_at`), so the two cannot drift apart. It keeps its totals in
+`wa_status`: `spent_usd`, `spend_limit_usd` and `business_spend`
+(`{"<business key>": {"spent": dollars, "limit": dollars or null}}`); the
+overall total and a business's total are written in one transaction.
+
+- `JARVIS_SPEND_LIMIT_USD`: the overall cap (5 when not set). It always
+  applies. Anything but a finite number of 0 or more stops the start.
+- `JARVIS_SPEND_LIMITS_USD="alpha=3,beta=1.5"` (business keys): an optional
+  limit per business. A business at its own limit gets no more model calls
+  or web searches; the others keep working. A business without an entry
+  has only the overall cap. A malformed value, or a key that is no
+  business, stops the start with a plain sentence.
+- `JARVIS_SPEND_RECOUNT=<any label>`: an existing total is never changed
+  silently. With this set, and the label different from the one stored
+  from the last recount, the overall total and each business's total are
+  set once to what the call log adds up to at today's prices; the log shows
+  before and after. The same label later does nothing. Without it, each
+  start only logs one line comparing the counter with the call log.
+- What is charged when the cost is not known: a model with no price is
+  charged like the dearest (never as free), and so are old call-log rows of
+  such a model when a business's total is first made or recounted; the
+  start logs one line naming those models and the dollars they were counted
+  as, so nobody recounts blindly. A price entry that lacks `input` or
+  `output` is filled from the dearest price and named once in the log; it
+  never stops the worker or the start. Every request that timed out, and
+  every answer that could not be used, is charged one generous guess, also
+  when a later try was answered and also in the web search step.
+
+**`python -m jarvis.costs --detail`** prints the table above and then, as
+sums only (business keys, role and model names, groups as "group 1",
+"group 2", ... per business; no message text, names, group ids or message
+ids): cost and tokens by business, group, role and model; what each
+specialist call led to (task change, reply only, neither, failed) with the
+headline share of Assistant calls that led to neither; router calls that
+went on or stayed quiet; cost per message that changed a task; time
+between calls; retries and speed; answers by the free route. The worker
+prints the same once a day in its log.
+
+"Time between calls" is measured between the moments two calls in a row
+were made (`called_at`), per business and role; every call counts, also a
+failed one and a second call for the same message. A row from before
+`called_at` existed is placed at the time of its message instead, two such
+rows for one message are not counted as a gap, and the report says how many
+gaps were measured that way.
 
 ## The model contract
 
@@ -879,7 +1071,14 @@ The connection is a thin adapter around the two calls above. Its contract:
   `sent_at` of the message, in the business's timezone. Pass the real time
   of each message, with its timezone.
 - `log_model_call(...)` took a new optional argument, `web_searches=0`;
-  calling it without still works.
+  calling it without still works. The same holds for `attempts`, `seconds`
+  and `called_at`.
+- At the start of `serve` the connection prints one line about WAHA's
+  message store ("WAHA message store: enabled=..., full sync=..."), read
+  from the session info it fetches anyway (`config.noweb.store.enabled`
+  and `.fullSync`). It is there to judge whether messages missed during an
+  outage could be read afterwards (that needs both). It only reads;
+  nothing in `waha.py` can change the session.
 
 ## For the owner's page
 
@@ -889,7 +1088,11 @@ another. What it uses:
 
 - read: `tasks(status=None)`, `get_task(id)`, `task_history(id=None)`,
   `attention()`, `recent_messages(group_id, until, hours, limit)`,
-  `latest_message_at()`;
+  `latest_message_at()`, `routine_task_ids()` (which tasks came from a
+  routine duty);
+- routine duties: the page service calls `ensure_routines(bs, business, now)`
+  from `jarvis/routines.py` on the real clock every 30 seconds, so today's
+  duties are there even when nobody has written yet (see "Routine duties");
 - write: `change_task(before, after, action=..., by=..., at=...,
   source_message_id=None)` (keeps before/after in `task_history`, so the
   page's edits can be undone like Jarvis's own), `add_attention(kind=...,

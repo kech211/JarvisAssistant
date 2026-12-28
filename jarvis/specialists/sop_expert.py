@@ -14,6 +14,15 @@ from jarvis.store import clean
 SCHEMA = base.schema_with(knowledge_gap={"type": ["string", "null"]})
 
 
+def _box(turn: base.Turn) -> list[tuple[str, str]]:
+    """The owner's notes from the knowledge box of the page. A store that
+    cannot give them means an answer without notes, never a failed answer."""
+    try:
+        return turn.store.box_notes()
+    except Exception:
+        return []
+
+
 class SopExpert:
     name = "sop_expert"
     route_description = ("answers questions about this company's own rules, procedures, approvals, prices, "
@@ -23,7 +32,8 @@ class SopExpert:
     answer_is_kept = True  # see reply_policy: its answer survives a save that did not work
 
     def run(self, turn: base.Turn) -> dict[str, Any]:
-        system = prompt_parts.system_prompt(turn.root, self.name, turn.business, turn.knowledge, turn.settings)
+        system = prompt_parts.system_prompt(turn.root, self.name, turn.business, turn.knowledge, turn.settings,
+                                            box=_box(turn))
         base.note_knowledge_problems(turn, self.name)  # before the model call, so a failing call keeps the note
         user = prompt_parts.user_prompt(turn.business, turn.store, turn.trigger, turn.mentioned, turn.settings)
         answer = turn.model.complete(role=self.name, system=system, user=user, schema=SCHEMA)

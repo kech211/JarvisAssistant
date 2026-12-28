@@ -1,0 +1,6 @@
+{
+  "session": "default",
+  "listen_groups": ["<group id>@g.us"],
+  "dry_run": true,
+  "limits": {}
+}

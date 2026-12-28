@@ -48,13 +48,27 @@ CREATE TABLE IF NOT EXISTS model_calls (
   id INTEGER PRIMARY KEY, business TEXT NOT NULL, message_id TEXT, role TEXT, model TEXT,
   input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, at TEXT,
   cache_write_tokens INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 1,
-  web_searches INTEGER NOT NULL DEFAULT 0);
+  web_searches INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 1, seconds REAL,
+  called_at TEXT);
+CREATE TABLE IF NOT EXISTS routine_runs (
+  business TEXT NOT NULL, routine_key TEXT NOT NULL, due_date TEXT NOT NULL, task_id TEXT NOT NULL,
+  created_at TEXT, PRIMARY KEY (business, routine_key, due_date));
+CREATE TABLE IF NOT EXISTS box_notes (
+  business TEXT NOT NULL, position INTEGER NOT NULL, topic TEXT, text TEXT, updated_at TEXT,
+  PRIMARY KEY (business, position));
 """
 
 # Columns added after the first databases were made: an older file gets them on opening.
 ADDED_COLUMNS = {"model_calls": {"cache_write_tokens": "INTEGER NOT NULL DEFAULT 0",
                                  "ok": "INTEGER NOT NULL DEFAULT 1",
-                                 "web_searches": "INTEGER NOT NULL DEFAULT 0"}}
+                                 "web_searches": "INTEGER NOT NULL DEFAULT 0",
+                                 # `seconds` has no default: for a call logged before the column
+                                 # existed, how long it took is not known, which is not the same as 0.
+                                 "attempts": "INTEGER NOT NULL DEFAULT 1", "seconds": "REAL",
+                                 # `at` is the time of the MESSAGE the call was made for. `called_at` is the
+                                 # moment the call itself was made, on the server's clock, in UTC. Empty for
+                                 # calls logged before the column existed.
+                                 "called_at": "TEXT"}}
 DEFAULT_BUSY_TIMEOUT_MS = 5000
 
 
@@ -70,6 +84,15 @@ def clean(text: Any) -> Any:
 def _utc(moment: datetime) -> str:
     """Times are stored in UTC so that text order is time order."""
     return moment.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _missing_columns(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
+    """(table, column, type) for every column of ADDED_COLUMNS the file does not have yet."""
+    missing = []
+    for table, columns in ADDED_COLUMNS.items():
+        have = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}  # row[1] is the column's name
+        missing += [(table, name, kind) for name, kind in columns.items() if name not in have]
+    return missing
 
 
 class Store:
@@ -88,11 +111,32 @@ class Store:
             # property of the file and stays on. (Memory databases cannot use it.)
             self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
-        for table, columns in ADDED_COLUMNS.items():
-            have = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})")}
-            for name, kind in columns.items():
-                if name not in have:
+        self._add_columns()
+
+    def _add_columns(self) -> None:
+        """Give an older file the columns of ADDED_COLUMNS.
+
+        Several programs can open the same old file at the same moment (the
+        worker, the guard, the cost report). Each would see a column missing
+        and add it, and all but the first would stop with "duplicate column
+        name". So the columns are added while holding the write lock, after
+        looking again once the lock is held: whoever comes second finds them
+        there. A file that already has every column is not locked at all."""
+        if not _missing_columns(self._conn):
+            return
+        self._conn.execute("BEGIN IMMEDIATE")  # waits (up to the busy timeout) for another program doing the same
+        try:
+            for table, name, kind in _missing_columns(self._conn):
+                try:
                     self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+                except sqlite3.OperationalError as err:
+                    # "duplicate column name": it is there already, which is all that was wanted.
+                    if "duplicate column name" not in str(err):
+                        raise
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
 
     def for_business(self, key: str) -> "BusinessStore":
         return BusinessStore(self._conn, key)
@@ -107,6 +151,26 @@ class Store:
         over all businesses. Only for the cost report."""
         return [r["sent_at"] for r in self._conn.execute(
             "SELECT sent_at FROM messages WHERE sender IS NULL OR sender<>'Jarvis'")]
+
+    def cost_detail_rows(self, apology: str) -> dict[str, list[dict[str, Any]]]:
+        """What the detailed cost report (jarvis/costs.py, `detail`) needs
+        besides the call log, over all businesses: which message is in which
+        group, which messages changed a task, and which got a reply. No
+        message text, no reply text and no names are read: whether a reply
+        is the fixed apology (`apology`) is decided here, in the query."""
+        def rows(sql: str, args: tuple = ()) -> list[dict[str, Any]]:
+            return [dict(r) for r in self._conn.execute(sql, args)]
+
+        return {
+            "messages": rows("SELECT id, business, group_id, message_id, sent_at,"
+                             " COALESCE(sender = 'Jarvis', 0) AS from_jarvis,"
+                             " COALESCE(handled_note LIKE 'free_route:%', 0) AS free_route FROM messages ORDER BY id"),
+            "task_changes": rows("SELECT business, source_message_id AS message_id, at FROM task_history"
+                                 " WHERE source_message_id IS NOT NULL ORDER BY id"),
+            "replies": rows("SELECT business, group_id, in_reply_to AS message_id, at FROM outbox"
+                            " WHERE in_reply_to IS NOT NULL AND kind IN ('text', 'reaction')"
+                            " AND NOT (kind = 'text' AND text = ?) ORDER BY id", (apology,)),
+        }
 
     def close(self) -> None:
         self._conn.close()
@@ -303,6 +367,46 @@ class BusinessStore:
             r["after"] = json.loads(r["after"]) if r["after"] else None
         return [r for r in rows if task_id is None or r["task_id"] == task_id]
 
+    # --- routine duties (jarvis/routines.py) ----------------------------
+    def routine_runs(self, routine_key: str | None = None) -> list[dict[str, Any]]:
+        """Which duty was turned into which task on which day, oldest due date first."""
+        sql, args = "SELECT * FROM routine_runs WHERE business=?", [self._business]
+        if routine_key is not None:
+            sql, args = sql + " AND routine_key=?", args + [routine_key]
+        return self._rows(sql + " ORDER BY due_date, routine_key", args)
+
+    def add_routine_run(self, *, routine_key: str, due_date: str, task_id: str, at: str) -> None:
+        """One row per duty per day. A second row for the same duty and day
+        fails (sqlite3.IntegrityError): the task was already made."""
+        self._run("INSERT INTO routine_runs (business, routine_key, due_date, task_id, created_at)"
+                  " VALUES (?,?,?,?,?)", (self._business, routine_key, due_date, task_id, at))
+
+    def routine_task_ids(self) -> set[str]:
+        """The ids of the tasks that were made from a routine duty."""
+        return {r["task_id"] for r in self._rows("SELECT task_id FROM routine_runs WHERE business=?",
+                                                 (self._business,))}
+
+    # --- the knowledge box ----------------------------------------------
+    def box_notes(self) -> list[tuple[str, str]]:
+        """What the owner typed into the knowledge box of the page, as
+        (topic, text), in the order of the page."""
+        return [(r["topic"] or "", r["text"] or "") for r in self._rows(
+            "SELECT topic, text FROM box_notes WHERE business=? ORDER BY position", (self._business,))]
+
+    def replace_box_notes(self, notes: list[tuple[str, str]], now: datetime | str) -> bool:
+        """This business's box becomes exactly `notes`. Nothing is written
+        when it already is. True when something changed."""
+        wanted = [(clean(str(topic)), clean(str(text))) for topic, text in notes]
+        if wanted == self.box_notes():
+            return False
+        at = _utc(now) if isinstance(now, datetime) else now
+        with self.transaction():
+            self._run("DELETE FROM box_notes WHERE business=?", (self._business,))
+            for position, (topic, text) in enumerate(wanted):
+                self._run("INSERT INTO box_notes (business, position, topic, text, updated_at) VALUES (?,?,?,?,?)",
+                          (self._business, position, topic, text, at))
+        return True
+
     # --- outbox, attention, model calls --------------------------------
     def add_outbox(self, *, group_id: str, kind: str, text: str, in_reply_to: str | None, at: str) -> None:
         self._run("INSERT INTO outbox (business, group_id, at, kind, text, in_reply_to) VALUES (?,?,?,?,?,?)",
@@ -322,20 +426,32 @@ class BusinessStore:
         return bool(self._rows("SELECT 1 FROM attention WHERE business=? AND kind=? AND detail=? LIMIT 1",
                                (self._business, kind, detail)))
 
+    def has_attention_for(self, kind: str, message_id: str) -> bool:
+        """Is there already a note of this kind about this message? (A
+        message that fails is handed to Jarvis again; one note is enough.)"""
+        return bool(self._rows("SELECT 1 FROM attention WHERE business=? AND kind=? AND message_id=? LIMIT 1",
+                               (self._business, kind, message_id)))
+
     def attention(self) -> list[dict[str, Any]]:
         return self._rows("SELECT * FROM attention WHERE business=? ORDER BY id", (self._business,))
 
     def log_model_call(self, *, message_id: str, role: str, model: str, input_tokens: int, output_tokens: int,
                        cached_tokens: int, at: str, cache_write_tokens: int = 0, ok: bool = True,
-                       web_searches: int = 0) -> None:
+                       web_searches: int = 0, attempts: int = 1, seconds: float | None = None,
+                       called_at: str | None = None) -> None:
         """One model call, for the cost report. `input_tokens` is the whole
         prompt; `cached_tokens` (read from the cache) and `cache_write_tokens`
         (written to it) are parts of it. `ok` is False for a call that failed.
-        `web_searches` is how many web searches the server ran for the call."""
+        `web_searches` is how many web searches the server ran for the call.
+        `attempts` is how many requests the call took, `seconds` how long it
+        took in all (None: not measured). `at` is the time of the message
+        the call was made for; `called_at` the moment the call was made, on
+        the real clock, as UTC text (None: not recorded)."""
         self._run("INSERT INTO model_calls (business, message_id, role, model, input_tokens, output_tokens,"
-                  " cached_tokens, at, cache_write_tokens, ok, web_searches) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                  " cached_tokens, at, cache_write_tokens, ok, web_searches, attempts, seconds, called_at)"
+                  " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (self._business, message_id, role, model, input_tokens, output_tokens, cached_tokens, at,
-                   cache_write_tokens, int(ok), web_searches))
+                   cache_write_tokens, int(ok), web_searches, int(attempts or 1), seconds, called_at))
 
     def web_lookups_between(self, start: datetime, end: datetime) -> int:
         """How many web lookups this business made from `start` up to, not
