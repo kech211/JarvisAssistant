@@ -10,7 +10,9 @@ The other actions in the same reply still go through.
 
 A new expense that is already in the book is ignored too, but that one is
 handed back (`Applied.duplicates`), so the reply can say "already recorded"
-instead of repeating the model's "recorded".
+instead of repeating the model's "recorded". The same goes for marking an
+expense as paid back when it already was (`Applied.already_reimbursed`) or
+when nobody is owed for it (`Applied.not_owed`).
 """
 
 from __future__ import annotations
@@ -36,8 +38,14 @@ NOTE_FOR = {"new_task": "saved as", "update_task": "updated", "done_task": "clos
 STATUS_AFTER = {"done_task": "done", "cancel_task": "cancelled"}
 
 # Expenses: only for a business that has "expenses" in its features.
-EXPENSE_NOTE_FOR = {"new_expense": "saved as", "update_expense": "updated", "void_expense": "voided"}
+EXPENSE_NOTE_FOR = {"new_expense": "saved as", "update_expense": "updated", "void_expense": "voided",
+                    "reimburse_expense": "reimbursed"}
 EXPENSE_FIELDS = ("amount", "what", "spent_on", "category", "paid_by", "paid_to", "method", "ref", "note")
+# What an update_expense may carry besides the fields above: `reimburse` ("yes" | "no": whose
+# money it was) and `reimbursed` ("none": it was not paid back after all).
+EXPENSE_UPDATE_KEYS = EXPENSE_FIELDS + ("reimburse", "reimbursed")
+# What an update can change on the stored expense, for "what really changed".
+EXPENSE_STORED = EXPENSE_FIELDS + ("reimburse_to", "reimbursed_at")
 MAX_AMOUNT = 10_000_000_000  # Rupiah. Above this it is a typing slip or a misread receipt, not a purchase.
 MAX_DAYS_AHEAD, MAX_DAYS_BACK = 1, 366  # how far from today the day of an expense may lie
 # How long a stored text may get. Longer is cut: these are labels, not stories.
@@ -84,18 +92,40 @@ class Duplicate(Ignored):
         self.existing, self.fill = existing, fill
 
 
+class AlreadyReimbursed(Ignored):
+    """A reimburse_expense on an `expense` that was marked as paid back before."""
+
+    def __init__(self, why: str, expense: Expense):
+        super().__init__(why)
+        self.expense = expense
+
+
+class NotOwed(Rejected):
+    """A reimburse_expense on an `expense` nobody is owed for."""
+
+    def __init__(self, why: str, expense: Expense):
+        super().__init__(why)
+        self.expense = expense
+
+
 class Applied(list):
     """The applied actions (a plain list of AppliedAction), with what the
     reply policy needs to stay honest about expenses:
     - `duplicates`: the entries of the book that a new_expense of this
       answer repeated, so nothing was recorded for it;
     - `expense_only`: the business keeps an expense book and every action
-      the model proposed was an expense action (there was at least one)."""
+      the model proposed was an expense action (there was at least one);
+    - `already_reimbursed`: the expenses a reimburse_expense of this answer
+      named that were marked as paid back before (nothing changed);
+    - `not_owed`: the expenses a reimburse_expense named for which nobody
+      is owed anything (that action was rejected)."""
 
     def __init__(self, *items: AppliedAction):
         super().__init__(items)
         self.duplicates: list[Expense] = []
         self.expense_only = False
+        self.already_reimbursed: list[Expense] = []
+        self.not_owed: list[Expense] = []
 
 
 class _Turn:
@@ -141,7 +171,11 @@ def validate_and_apply(store: BusinessStore, business: Business, proposed: list[
             applied.duplicates.append(entry)
         except Ignored as why:
             log.debug("ignored an action for message %s: %s", trigger_id, why)
+            if isinstance(why, AlreadyReimbursed) and why.expense.id not in {e.id for e in applied.already_reimbursed}:
+                applied.already_reimbursed.append(why.expense)
         except (Rejected, *MALFORMED) as why:
+            if isinstance(why, NotOwed) and why.expense.id not in {e.id for e in applied.not_owed}:
+                applied.not_owed.append(why.expense)
             turn.notes = []  # the action left nothing behind, so there is nothing to explain
             reason = str(why) if isinstance(why, Rejected) else f"malformed action ({type(why).__name__}: {why})"
             shown = dict(action) if isinstance(action, dict) else {"raw": repr(action)}
@@ -242,10 +276,20 @@ def _expense_action(store, business, action, kind, trigger_id, by, group_id, now
         if before.status == "void":
             raise Ignored(f"{expense_id} is already void")
         after.status = "void"
+    elif kind == "reimburse_expense":
+        # "Sudah diganti": the business paid the member back. Only an entry that counts and
+        # that somebody is owed for can be paid back, and only once.
+        if before.status == "void":
+            raise Rejected(f"{expense_id} is void; a cancelled expense is owed to nobody")
+        if before.reimbursed_at:
+            raise AlreadyReimbursed(f"{expense_id} is already marked as paid back", before)
+        if not before.reimburse_to:
+            raise NotOwed(f"nobody is owed for {expense_id}; there is nothing to pay back", before)
+        after.reimbursed_at = at  # the time of the message that said so
     else:
         if before.status == "void":
             raise Rejected(f"{expense_id} is void; a cancelled expense cannot be changed")
-        changes = _update_expense(store, business, after, _changes_of(action, EXPENSE_FIELDS), today, turn)
+        changes = _update_expense(store, business, after, _changes_of(action, EXPENSE_UPDATE_KEYS), today, turn)
         if after == before:
             raise Ignored(f"update of {expense_id} changes nothing")
     store.change_expense(before, after, action=kind, by=by, at=at, source_message_id=trigger_id)
@@ -296,7 +340,8 @@ def _new_expense(store, business, action, trigger_id, by, group_id, today: date,
     expense = Expense(id="", spent_on=spent_on, amount=amount, what=what,
                       category=(_label(action, "category") or "").lower() or None, paid_by=paid_by,
                       paid_to=paid_to, method=method,
-                      ref=ref, note=_label(action, "note"), group_id=group_id, source_message_ids=sources)
+                      ref=ref, note=_label(action, "note"), group_id=group_id, source_message_ids=sources,
+                      reimburse_to=owed_to(business, paid_by, _whose_money(action)))
     store.create_expense(expense, by=by, at=at, source_message_id=trigger_id)
     turn.fresh.add(expense.id)
     for message_id in sources:
@@ -317,7 +362,14 @@ def _update_expense(store: BusinessStore, business: Business, expense: Expense, 
                     today: date, turn: _Turn) -> dict[str, Any]:
     """Change `expense` in place. Returns what really changed. A field left
     out (or null, "" or 0) stays as it is; "none" empties an optional one."""
-    was = {key: getattr(expense, key) for key in EXPENSE_FIELDS}
+    was = {key: getattr(expense, key) for key in EXPENSE_STORED}
+    whose = _whose_money(changes)  # read first: a value that is not understood rejects the whole update
+    undo = _str(changes, "reimbursed")
+    if undo is not None and undo.strip():
+        if not _is_clear(undo):
+            raise Rejected(f'reimbursed can only be "none" (it was not paid back after all), not {undo!r}; '
+                           "an expense is marked as paid back with reimburse_expense")
+        expense.reimbursed_at = None  # only that: who is owed stays
     if changes.get("amount") not in (None, 0, ""):
         expense.amount = _amount(changes["amount"])
     if _label(changes, "what") and not _is_clear(changes["what"]):  # an expense always says what it was for
@@ -349,7 +401,60 @@ def _update_expense(store: BusinessStore, business: Business, expense: Expense, 
             if other is not None and other.id != expense.id:
                 raise Rejected(f"reference {new!r} is already on {other.id}")
         setattr(expense, key, new)
-    return {key: getattr(expense, key) for key in EXPENSE_FIELDS if getattr(expense, key) != was[key]}
+
+    # Who is owed. Decided here, by the one rule (`owed_to`), never by the model.
+    if expense.reimbursed_at:
+        # Paid back already: the money went where `reimburse_to` says, and that is history.
+        # The entry may still be corrected, but the owner must hear of it: what was paid
+        # back may no longer be what was owed, or it went to someone who did not pay.
+        if whose and owed_to(business, expense.paid_by, whose) != expense.reimburse_to:
+            raise Rejected(f"{expense.id} is already marked as paid back to {expense.reimburse_to}; "
+                           'undo that first (reimbursed: "none")')
+        if expense.amount != was["amount"]:
+            turn.notes.append(("expense_reimbursed_changed",
+                               f"{expense.id} ({expense.what}) sudah ditandai diganti ke {expense.reimburse_to}, lalu "
+                               f"jumlahnya diubah dari {rupiah(was['amount'])} jadi {rupiah(expense.amount)}. "
+                               "Cek apakah yang diganti sudah pas."))
+        if expense.paid_by != was["paid_by"]:
+            turn.notes.append(("expense_reimbursed_changed",
+                               f"{expense.id} ({expense.what}) sudah ditandai diganti ke {expense.reimburse_to}, lalu "
+                               f"pembayarnya diubah jadi {expense.paid_by or 'tidak ada'}. "
+                               "Cek uangnya diganti ke orang yang benar."))
+    elif whose:
+        expense.reimburse_to = owed_to(business, expense.paid_by, whose)
+    elif expense.paid_by != was["paid_by"]:
+        expense.reimburse_to = owed_to(business, expense.paid_by)  # a new payer: the rule again, for them
+    return {key: getattr(expense, key) for key in EXPENSE_STORED if getattr(expense, key) != was[key]}
+
+
+def owed_to(business: Business, paid_by: str | None, whose_money: str = "") -> str | None:
+    """The member who is owed an expense back, or None when nobody is. THE
+    rule, in the owner's words: "by default, sender is payer. otherwise,
+    reimburse to mentioned."
+
+    - nobody paid (no payer known)                       -> nobody is owed
+    - the message said it was the payer's own money
+      (`whose_money` "yes")                              -> the payer
+    - the message said it was the business's money ("no") -> nobody
+    - nothing said: the payer, unless they are one of
+      `business.pays_from_business` (the finance people,
+      who pay out of the business's own money)           -> the payer, or nobody"""
+    if not paid_by or whose_money == "no":
+        return None
+    if whose_money == "yes":
+        return paid_by
+    return None if paid_by in business.pays_from_business else paid_by
+
+
+def _whose_money(holder: dict) -> str:
+    """The `reimburse` field of an expense action: "yes" (the payer's own
+    money), "no" (the business's money) or "" (not said). Anything else is
+    not understood and rejects the action: guessing here would decide who
+    is owed money."""
+    value = (_str(holder, "reimburse") or "").strip().lower()
+    if value not in ("", "yes", "no"):
+        raise Rejected(f'reimburse must be "yes", "no" or left empty, not {value!r}')
+    return value
 
 
 def _amount(value: Any) -> int:

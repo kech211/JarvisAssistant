@@ -6,32 +6,37 @@ and the page is what it was before this file existed.
 
 Top to bottom: a title; for each business with the feature a small block
 (today, this week, this month, last month, then this month per category
-and per payer); then one list of the expenses of this month and last
-month, newest first. Each business is read through its own BusinessStore
-and counted by its own clock, and every row is tagged with the business it
-came from. Void expenses are neither listed nor counted.
+and per payer, then who is still owed money back); then one list of the
+expenses of this month and last month, newest first, followed by older
+ones that are still owed. Each business is read through its own
+BusinessStore and counted by its own clock, and every row is tagged with
+the business it came from. Void expenses are neither listed nor counted.
 
-One cell per row is the owner's: the "Batal" box (see edits.py).
+Two cells per row can be the owner's: the "Batal" box on every row, and
+the "Sudah diganti" box on a row that somebody is still owed for (see
+edits.py). A row that was paid back shows the day instead of a box: a
+tick box in a Sheet can always be clicked, so a set one that must not be
+changed is written as text.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from jarvis.context import Business, Registry
 from jarvis.free_route import period_days
 from jarvis.money import rupiah
 from jarvis.page.config import PageConfig, words
-from jarvis.page.model import (CHECKBOX, EXPENSE_COLUMNS, E_VOID, HEADER, MONEY, NOTE, SECTION, TEXT, TITLE, Cell,
-                               RowTag, Tab)
+from jarvis.page.model import (CHECKBOX, EXPENSE_COLUMNS, E_REIMBURSED, E_VOID, HEADER, MONEY, NOTE, SECTION, TEXT,
+                               TITLE, Cell, RowTag, Tab)
 from jarvis.store import Store
 from jarvis.types import Expense
 
 FEATURE = "expenses"
-WIDTHS = (20, 80, 280, 110, 110, 110, 160, 90, 220, 50, 60, 150)
+WIDTHS = (20, 80, 280, 110, 110, 110, 160, 90, 220, 50, 60, 110, 110, 150)
 LIST_HEADER = ("h_date", "h_what", "h_amount", "h_category", "h_paid_by", "h_paid_to", "h_method", "h_note", "h_id",
-               "h_void")
+               "h_void", "h_reimburse_to", "h_reimbursed")
 
 
 def keeps_expenses(business: Business) -> bool:
@@ -65,6 +70,7 @@ class Book:
     business: Business
     today: date
     found: list[Expense]  # status "ok", from the first day of last month on, oldest first
+    owed: list[Expense] = field(default_factory=list)  # status "ok" and still to be paid back, however old
 
     def total(self, period: str) -> tuple[int, int, date]:
         """(Rupiah, number of entries, first day) of "hari ini", "minggu ini", "bulan ini" or "bulan lalu"."""
@@ -73,9 +79,13 @@ class Book:
         return sum(e.amount for e in inside), len(inside), start
 
     def listed(self) -> list[Expense]:
-        """This month and last month. (The week's last days can lie in next month; those are counted, not listed.)"""
+        """This month and last month (the week's last days can lie in next
+        month; those are counted, not listed), and whatever older is still
+        owed: a debt does not drop off the page because the month turned."""
         end = period_days("bulan ini", self.today)[1].isoformat()
-        return [e for e in self.found if e.spent_on <= end]
+        recent = [e for e in self.found if e.spent_on <= end]
+        shown = {e.id for e in recent}
+        return [e for e in self.owed if e.id not in shown and e.spent_on <= end] + recent
 
     def this_month(self) -> list[Expense]:
         start, end = period_days("bulan ini", self.today)
@@ -91,8 +101,9 @@ def read_books(businesses: list[Business], store: Store, now: datetime) -> dict[
         today = now.astimezone(business.tz).date()
         first = period_days("bulan lalu", today)[0]
         last = max(period_days("bulan ini", today)[1], period_days("minggu ini", today)[1])
-        found = store.for_business(business.key).expenses(status="ok", start=first.isoformat(), end=last.isoformat())
-        books[business.key] = Book(business, today, found)
+        bs = store.for_business(business.key)
+        found = bs.expenses(status="ok", start=first.isoformat(), end=last.isoformat())
+        books[business.key] = Book(business, today, found, bs.expenses_owed())
     return books
 
 
@@ -136,6 +147,8 @@ def _block(book: Book, w: dict) -> list[list[Cell]]:
     if month:
         rows += _subtotals(w["exp_by_category"], month, lambda e: e.category or w["exp_no_category"], w)
         rows += _subtotals(w["exp_by_payer"], month, lambda e: e.paid_by or w["exp_no_payer"], w)
+    if book.owed:  # over the whole book, not this month only: what is owed stays owed
+        rows += _subtotals(w["exp_owed"], book.owed, lambda e: e.reimburse_to, w)
     return rows
 
 
@@ -150,12 +163,32 @@ def _expense_row(business: Business, e: Expense, w: dict, draw_id: str, name_bus
         shown = f"{day.day} {w['months'][day.month - 1]}"
     except (ValueError, TypeError):
         shown = str(e.spent_on or "")
-    tag = RowTag(business=business.key, task_id=e.id, draw_id=draw_id, fields={E_VOID: "void"},
-                 drawn={E_VOID: False}, base=base_of(e), kind="expense")
+    fields, drawn = {E_VOID: "void"}, {E_VOID: False}
+    if e.reimburse_to and not e.reimbursed_at:
+        # Still owed: the one case where the box is the owner's to tick.
+        fields[E_REIMBURSED], drawn[E_REIMBURSED] = "reimbursed", False
+        paid_back = Cell(False, CHECKBOX, editable=True)
+    elif e.reimburse_to:
+        paid_back = Cell(w["exp_reimbursed_on"].format(day=_day_of(e.reimbursed_at, business, w)).strip())
+    else:
+        paid_back = Cell()  # nobody is owed: nothing to tick
+    # "cols" says which layout the row was drawn in (see E_BUSINESS_BEFORE in model.py).
+    tag = RowTag(business=business.key, task_id=e.id, draw_id=draw_id, fields=fields, drawn=drawn,
+                 base={**base_of(e), "cols": EXPENSE_COLUMNS}, kind="expense")
     return _pad([Cell(tag.dump()), Cell(shown), Cell(e.what), Cell(str(e.amount), MONEY), Cell(e.category or ""),
                  Cell(e.paid_by or ""), Cell(e.paid_to or ""), Cell(e.method or ""), Cell(e.note or ""),
-                 Cell(e.id), Cell(False, CHECKBOX, editable=True),
+                 Cell(e.id), Cell(False, CHECKBOX, editable=True), Cell(e.reimburse_to or ""), paid_back,
                  Cell(business.name if name_business else "")])
+
+
+def _day_of(moment: str | None, business: Business, w: dict) -> str:
+    """A stored time as "28 Des" on the business's own clock; "" when it cannot be read."""
+    try:
+        at = datetime.fromisoformat(moment)
+        local = at.astimezone(business.tz) if at.tzinfo else at
+        return f"{local.day} {w['months'][local.month - 1]}"
+    except (ValueError, TypeError):
+        return ""
 
 
 def expenses_tab(books: dict[str, Book], config: PageConfig, draw_id: str, name_business: bool) -> Tab:

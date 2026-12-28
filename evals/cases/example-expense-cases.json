@@ -24,13 +24,13 @@
   }
  ],
  "how_to_read": {
-  "input": "As in example-cases.json, plus 'expenses': what is already in the expense book at that moment, in id order (E1, E2, ...).",
+  "input": "As in example-cases.json, plus 'expenses': what is already in the expense book at that moment, in id order (E1, E2, ...). An entry may carry 'reimburse_to' (the member who is owed it back) and 'reimbursed_at' (when it was paid back).",
   "outcome": "expense | new_task | update | done | ask | answer | quiet. 'expense' = only the expense book changed. A closed task wins ('done'), then a new task ('new_task').",
-  "actions": "The task actions, and new_expense, update_expense (with 'expense_id' and 'changes'), void_expense (with 'expense_id'). All listed actions must happen and no others."
+  "actions": "The task actions, and new_expense, update_expense (with 'expense_id' and 'changes'), void_expense (with 'expense_id'), reimburse_expense (with 'expense_id', one per entry that was paid back). All listed actions must happen and no others."
  },
  "grading": {
   "expense.amount": "exact, in whole Rupiah. A new expense is matched to a written one by its amount.",
-  "expense.spent_on / paid_by / category / method / ref / paid_to": "exact, only when the case names the field",
+  "expense.spent_on / paid_by / category / method / ref / paid_to / reimburse_to": "exact, only when the case names the field",
   "expense.what_keywords": "every word must appear in 'what' (any letter case)",
   "update_expense.changes": "each named field must be what the expense holds afterwards",
   "everything else": "as in example-cases.json"
@@ -433,6 +433,111 @@
     "handler": "assistant"
    },
    "why": "Nothing is paid yet, and no amount was said.",
+   "source": "invented",
+   "status": "decided"
+  },
+  {
+   "id": "X09",
+   "title": "Someone else paid: the expense is owed to that person",
+   "tags": [
+    "expense",
+    "reimburse"
+   ],
+   "now": "2027-03-02T13:40:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "13.40",
+     "from": "Rini",
+     "type": "text",
+     "text": "freon R410 satu tabung 950rb barusan, tadi pak Bayu yang bayarin dulu"
+    }
+   ],
+   "expected": {
+    "outcome": "expense",
+    "actions": [
+     {
+      "type": "new_expense",
+      "expense": {
+       "amount": 950000,
+       "paid_by": "Bayu",
+       "reimburse_to": "Bayu",
+       "what_keywords": [
+        "freon"
+       ]
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": "Rini reports it, but Bayu paid. The payer is the one named, and the program owes it back to him.",
+   "source": "invented",
+   "status": "decided"
+  },
+  {
+   "id": "X10",
+   "title": "Paid back: the two owed entries are marked, nothing new is recorded",
+   "tags": [
+    "expense",
+    "reimburse"
+   ],
+   "now": "2027-03-03T16:20:00+08:00",
+   "open_tasks": [],
+   "expenses": [
+    {
+     "id": "E1",
+     "spent_on": "2027-03-01",
+     "amount": 250000,
+     "what": "kabel power 20 m",
+     "paid_by": "Rini",
+     "reimburse_to": "Rini"
+    },
+    {
+     "id": "E2",
+     "spent_on": "2027-03-02",
+     "amount": 50000,
+     "what": "bensin motor",
+     "paid_by": "Rini",
+     "reimburse_to": "Rini"
+    },
+    {
+     "id": "E3",
+     "spent_on": "2027-03-02",
+     "amount": 85000,
+     "what": "solar genset",
+     "paid_by": "Joko"
+    }
+   ],
+   "chat": [
+    {
+     "time": "16.20",
+     "from": "Joko",
+     "type": "text",
+     "text": "rin, uang kabel power sama bensin motor udah kutransfer 300rb ke rekeningmu ya"
+    }
+   ],
+   "expected": {
+    "outcome": "expense",
+    "actions": [
+     {
+      "type": "reimburse_expense",
+      "expense_id": "E1"
+     },
+     {
+      "type": "reimburse_expense",
+      "expense_id": "E2"
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": "Joko paid Rini back for both entries (250 + 50 = 300). That is not a new expense: the money went to a member.",
    "source": "invented",
    "status": "decided"
   }

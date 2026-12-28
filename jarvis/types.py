@@ -67,6 +67,9 @@ class Expense:
     created_at: str | None = None
     updated_at: str | None = None
     recorded_by: str | None = None  # the member whose message made Jarvis write it down
+    # Reimbursement: someone paid with their own money and the business owes it back.
+    reimburse_to: str | None = None  # the member who is owed this amount back, or None when nobody is
+    reimbursed_at: str | None = None  # ISO time when it was paid back; None: still owed (or nobody is owed)
 
 
 @dataclass
@@ -78,7 +81,7 @@ class AppliedAction:
     look at `type` (or test for None) before using either."""
 
     # "new_task" | "update_task" | "done_task" | "cancel_task" | "reopen_task"
-    # | "new_expense" | "update_expense" | "void_expense"
+    # | "new_expense" | "update_expense" | "void_expense" | "reimburse_expense"
     type: str
     task_id: str | None = None
     task: Task | None = None  # the task as it is after the action

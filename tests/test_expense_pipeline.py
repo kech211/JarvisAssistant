@@ -143,7 +143,8 @@ def test_with_the_feature_the_prompts_and_the_schema_carry_the_expense_parts(roo
     assert "<expenses>\nThis month (Januari 2027) so far: Rp0 in 0 expenses.\n(nothing recorded yet)\n</expenses>" \
         in assistant["user"]
     action = assistant["schema"]["properties"]["actions"]["items"]
-    assert action["properties"]["type"]["enum"][-3:] == ["new_expense", "update_expense", "void_expense"]
+    assert action["properties"]["type"]["enum"][-4:] == ["new_expense", "update_expense", "void_expense",
+                                                         "reimburse_expense"]
     assert action["properties"]["amount"] == {"type": "integer"}
     assert set(action["required"]) == set(action["properties"]) and action["additionalProperties"] is False
     # The task part of the schema is what every business gets.

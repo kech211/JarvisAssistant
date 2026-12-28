@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS expenses (
   business TEXT NOT NULL, id TEXT NOT NULL, group_id TEXT, spent_on TEXT NOT NULL, amount INTEGER NOT NULL,
   what TEXT NOT NULL, category TEXT, paid_by TEXT, paid_to TEXT, method TEXT, ref TEXT, note TEXT,
   status TEXT NOT NULL DEFAULT 'ok', source_message_ids TEXT, created_at TEXT, updated_at TEXT,
-  recorded_by TEXT, PRIMARY KEY (business, id));
+  recorded_by TEXT, reimburse_to TEXT, reimbursed_at TEXT, PRIMARY KEY (business, id));
 CREATE TABLE IF NOT EXISTS expense_history (
   id INTEGER PRIMARY KEY, expense_id TEXT NOT NULL, business TEXT NOT NULL, at TEXT, by TEXT, action TEXT,
   before TEXT, after TEXT, source_message_id TEXT);
@@ -76,7 +76,11 @@ ADDED_COLUMNS = {"model_calls": {"cache_write_tokens": "INTEGER NOT NULL DEFAULT
                                  # `at` is the time of the MESSAGE the call was made for. `called_at` is the
                                  # moment the call itself was made, on the server's clock, in UTC. Empty for
                                  # calls logged before the column existed.
-                                 "called_at": "TEXT"}}
+                                 "called_at": "TEXT"},
+                 # Reimbursement. Both empty on every row written before the columns existed: nobody
+                 # is owed for those. Only ever added, never renamed, so an older version of the
+                 # code (which names the columns it reads and writes) still works on the file.
+                 "expenses": {"reimburse_to": "TEXT", "reimbursed_at": "TEXT"}}
 DEFAULT_BUSY_TIMEOUT_MS = 5000
 
 
@@ -401,7 +405,7 @@ class BusinessStore:
                        source_message_id: str | None) -> Expense:
         """Save a changed expense (`after`) and keep before/after in
         `expense_history` with who (`by`), when (`at`), the `action`
-        ("update_expense", "void_expense") and the message that caused it,
+        ("update_expense", "void_expense", "reimburse_expense") and the message that caused it,
         so a wrong amount or a wrong cancel can always be traced and put back."""
         with self.transaction():
             after.updated_at = at
@@ -433,6 +437,24 @@ class BusinessStore:
                 sql, args = sql + clause, args + [value]
         return int(self._rows(sql, args)[0]["total"])
 
+    def expenses_owed(self, to: str | None = None) -> list[Expense]:
+        """The expenses somebody still has to be paid back for, oldest day
+        first: they count (status "ok"), name who is owed (`reimburse_to`)
+        and were not paid back yet. A void expense is owed to nobody.
+        `to` keeps only what is owed to that one member."""
+        return [e for e in self.expenses(status="ok")
+                if e.reimburse_to and not e.reimbursed_at and (to is None or e.reimburse_to == to)]
+
+    def owed_totals(self) -> list[tuple[str, int, int]]:
+        """(member, Rupiah still owed, number of entries) for everyone who
+        is still owed something, the largest sum first (then by name)."""
+        sums: dict[str, list[int]] = {}
+        for e in self.expenses_owed():
+            pair = sums.setdefault(e.reimburse_to, [0, 0])
+            pair[0], pair[1] = pair[0] + e.amount, pair[1] + 1
+        return sorted(((name, total, count) for name, (total, count) in sums.items()),
+                      key=lambda row: (-row[1], row[0]))
+
     def expense_with_ref(self, ref: str | None) -> Expense | None:
         """The expense that counts (status "ok") and carries this bank
         reference, in any letter case, or None. Used to see that the same
@@ -453,15 +475,18 @@ class BusinessStore:
 
     def _write_expense(self, e: Expense, insert: bool) -> None:
         values = (e.group_id, e.spent_on, int(e.amount), e.what, e.category, e.paid_by, e.paid_to, e.method, e.ref,
-                  e.note, e.status, json.dumps(e.source_message_ids), e.created_at, e.updated_at, e.recorded_by)
+                  e.note, e.status, json.dumps(e.source_message_ids), e.created_at, e.updated_at, e.recorded_by,
+                  e.reimburse_to, e.reimbursed_at)
         if insert:
             self._run("INSERT INTO expenses (group_id, spent_on, amount, what, category, paid_by, paid_to, method,"
-                      " ref, note, status, source_message_ids, created_at, updated_at, recorded_by, business, id)"
-                      " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values + (self._business, e.id))
+                      " ref, note, status, source_message_ids, created_at, updated_at, recorded_by, reimburse_to,"
+                      " reimbursed_at, business, id)"
+                      " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values + (self._business, e.id))
         else:
             self._run("UPDATE expenses SET group_id=?, spent_on=?, amount=?, what=?, category=?, paid_by=?,"
                       " paid_to=?, method=?, ref=?, note=?, status=?, source_message_ids=?, created_at=?,"
-                      " updated_at=?, recorded_by=? WHERE business=? AND id=?", values + (self._business, e.id))
+                      " updated_at=?, recorded_by=?, reimburse_to=?, reimbursed_at=? WHERE business=? AND id=?",
+                      values + (self._business, e.id))
 
     def _expense_history(self, expense_id: str, at: str, by: str | None, action: str, before: Expense | None,
                          after: Expense, source_message_id: str | None) -> None:
@@ -593,4 +618,5 @@ def _expense(row: dict[str, Any]) -> Expense:
         ref=row["ref"], note=row["note"], status=row["status"], group_id=row["group_id"],
         source_message_ids=json.loads(row["source_message_ids"] or "[]"), created_at=row["created_at"],
         updated_at=row["updated_at"], recorded_by=row["recorded_by"],
+        reimburse_to=row["reimburse_to"], reimbursed_at=row["reimbursed_at"],
     )

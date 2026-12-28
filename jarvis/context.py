@@ -49,6 +49,10 @@ class Business:
     folder: Path
     private_terms: tuple[str, ...] = ()  # words that must never leave in a web search (see privacy.py)
     features: tuple[str, ...] = ()  # opt-in extras, each one of KNOWN_FEATURES ("expenses", "photos")
+    # Members whose payments normally come out of the business's own money (the finance people):
+    # an expense they pay is owed back to nobody. Everyone else is owed what they paid (see
+    # DESIGN.md, "Reimbursement"). Only read for a business with the "expenses" feature.
+    pays_from_business: tuple[str, ...] = ()
 
     @property
     def tz(self) -> ZoneInfo:
@@ -264,6 +268,20 @@ def _features(wanted: object, key: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(wanted))
 
 
+def _pays_from_business(wanted: object, members: list[Member], key: str) -> tuple[str, ...]:
+    """The optional "pays_from_business" list of business.json as member
+    names. A name that is no member would silently leave that person owed
+    money for everything they pay, so it stops loading."""
+    if not isinstance(wanted, list) or not all(isinstance(name, str) for name in wanted):
+        raise RegistryError(f"business {key}: \"pays_from_business\" must be a list of member names, not {wanted!r}")
+    known = {_plain(m.name): m.name for m in members}
+    unknown = [name for name in wanted if _plain(name) not in known]
+    if unknown:
+        raise RegistryError(f"business {key}: \"pays_from_business\" names {unknown}, who are not members."
+                            f" Members: {sorted(known.values())}")
+    return tuple(dict.fromkeys(known[_plain(name)] for name in wanted))
+
+
 def _build(data: dict, folder: Path, extra: dict) -> Business:
     try:
         key = data["key"]
@@ -292,6 +310,7 @@ def _build(data: dict, folder: Path, extra: dict) -> Business:
             members=tuple(members), specialists=tuple(data.get("specialists", ["assistant"])),
             folder=folder, private_terms=tuple(data.get("private_terms", [])),
             features=_features(data.get("features", []), key),
+            pays_from_business=_pays_from_business(data.get("pays_from_business", []), members, key),
         )
     except KeyError as missing:
         raise RegistryError(f"{folder / 'business.json'} is missing {missing}") from None

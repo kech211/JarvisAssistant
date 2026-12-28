@@ -29,7 +29,7 @@ from jarvis.knowledge import Knowledge
 from jarvis.money import rupiah
 from jarvis.settings import Settings
 from jarvis.store import BusinessStore
-from jarvis.types import IncomingMessage, Task
+from jarvis.types import Expense, IncomingMessage, Task
 
 DAYS = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
 MONTHS = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September",
@@ -250,7 +250,14 @@ def expenses_block(store: BusinessStore, today: date, shown: int, max_chars: int
     """What the model knows of the expense book: this month's total and
     count, and the `shown` entries written down last (newest at the bottom),
     so it can correct or cancel one and can see that something is already
-    there. Voided entries are not shown: there is nothing left to do with them."""
+    there. Voided entries are not shown: there is nothing left to do with them.
+
+    Reimbursement: each listed entry says who is owed it back ("owed to")
+    or that it was paid back ("paid back to"); an entry nobody is owed for
+    says neither. When anyone is still owed, one line gives the sum per
+    person over the whole book, and still-owed entries too old to be among
+    the latest are listed as well (at most `shown`), so "sudah diganti"
+    can be matched to the right entries."""
     month_start = today.replace(day=1).isoformat()
     month_end = today.replace(day=calendar.monthrange(today.year, today.month)[1]).isoformat()
     this_month = store.expenses(status="ok", start=month_start, end=month_end)
@@ -263,12 +270,28 @@ def expenses_block(store: BusinessStore, today: date, shown: int, max_chars: int
     lines.append("The latest entries, newest last:")
     if len(recorded) > len(latest):
         lines.append(f"({len(recorded) - len(latest)} earlier entries not shown)")
-    for e in latest:
-        bits = [e.id, e.spent_on, rupiah(e.amount), _cut(e.what, max_chars), f"paid by: {e.paid_by or 'not known'}"]
-        if e.ref:
-            bits.append(f"ref: {_cut(e.ref, max_chars)}")
-        lines.append(_safe(" | ".join(bits)))
+    lines += [_expense_line(e, max_chars) for e in latest]
+    owed = store.owed_totals()
+    if owed:
+        lines.append("Still owed to members (not paid back yet), whole book: " + "; ".join(
+            f"{name} {rupiah(total)} in {count} entr{'y' if count == 1 else 'ies'}" for name, total, count in owed))
+        listed = {e.id for e in latest}
+        older = [e for e in recorded if e.reimburse_to and not e.reimbursed_at and e.id not in listed]
+        if older:
+            lines.append("Earlier entries that are still owed:")
+            if len(older) > shown:
+                lines.append(f"({len(older) - shown} more not shown)")
+            lines += [_expense_line(e, max_chars) for e in older[-shown:]]
     return "\n".join(lines)
+
+
+def _expense_line(e: Expense, max_chars: int) -> str:
+    bits = [e.id, e.spent_on, rupiah(e.amount), _cut(e.what, max_chars), f"paid by: {e.paid_by or 'not known'}"]
+    if e.ref:
+        bits.append(f"ref: {_cut(e.ref, max_chars)}")
+    if e.reimburse_to:
+        bits.append(f"{'paid back to' if e.reimbursed_at else 'owed to'}: {e.reimburse_to}")
+    return _safe(" | ".join(bits))
 
 
 def _cut(text: str, max_chars: int) -> str:

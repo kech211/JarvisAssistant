@@ -67,9 +67,13 @@ def seed_expenses(registry: Registry, store: Store, now: datetime) -> None:
         business = businesses[index % len(businesses)]  # dealt out in turn, like the tasks
         people = [m.name for m in business.members] or [None]
         moment = now - timedelta(days=age)
+        payer = people[index % len(people)]
+        # For the picture: two in three were paid with someone's own money, and half of those were paid back.
+        owed = payer if index % 3 else None
         store.for_business(business.key).create_expense(
             Expense(id="", spent_on=moment.astimezone(business.tz).date().isoformat(), amount=amount, what=what,
-                    category=category, paid_by=people[index % len(people)], paid_to=paid_to, method=method),
+                    category=category, paid_by=payer, paid_to=paid_to, method=method, reimburse_to=owed,
+                    reimbursed_at=moment.isoformat(timespec="seconds") if owed and index % 3 == 2 else None),
             by="demo", at=moment.isoformat(timespec="seconds"), source_message_id=None)
 
 

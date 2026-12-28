@@ -20,6 +20,11 @@ the same table. Recording, correcting or voiding one is like saving a task:
                                          existing entry; the model's "recorded" is not used
   not mentioned, every proposed action an expense action, a question
                                       -> no text: Jarvis asks about money only when spoken to
+Marking an expense as paid back ("sudah diganti") is one more expense action
+and follows the same lines. When it could not be marked, the model's "marked"
+is not used either:
+  mentioned, it was marked before     -> "Sudah ditandai diganti sebelumnya: ..."
+  mentioned, nobody is owed for it    -> "Tidak ada yang perlu diganti untuk: ..."
 """
 
 from __future__ import annotations
@@ -31,7 +36,7 @@ from jarvis.types import AppliedAction, Expense, Reply
 
 SAVED_REACTION = "📝"
 EXPENSE_REACTION = "🧾"  # put on a message when all Jarvis did with it was keep the expense book
-EXPENSE_ACTIONS = {"new_expense", "update_expense", "void_expense"}
+EXPENSE_ACTIONS = {"new_expense", "update_expense", "void_expense", "reimburse_expense"}
 CLOSING = {"done_task", "cancel_task", "reopen_task"}
 
 # Short lines used when the model gave no usable text. Kept plain on purpose.
@@ -44,9 +49,13 @@ PHRASE = {
     "new_expense": "aku catat pengeluaran: {names}",
     "update_expense": "aku ubah pengeluaran: {names}",
     "void_expense": "aku batalkan pengeluaran: {names}",
+    "reimburse_expense": "aku tandai sudah diganti: {names}",
 }
 # Said instead of the model's line when a new expense was already in the book.
 ALREADY_RECORDED = "Sudah tercatat sebelumnya: {names}."
+# Said instead of the model's line when an expense could not be marked as paid back.
+ALREADY_REIMBURSED = "Sudah ditandai diganti sebelumnya: {names}."
+NOT_OWED = "Tidak ada yang perlu diganti untuk: {names} (tidak tercatat pakai uang pribadi)."
 NOTHING_UNDERSTOOD = "Maaf, aku belum nangkep maksudnya 🙏 Bisa diulang?"
 SOMETHING_FAILED = "Maaf, ada yang belum berhasil aku simpan 🙏 Coba diulang ya."
 # Added under an answer that is kept although the save next to it did not work.
@@ -57,15 +66,19 @@ TROUBLE = "Maaf, aku lagi ada gangguan sebentar. Coba ulangi ya 🙏"
 
 def apply(*, mentioned: bool, applied: list[AppliedAction], rejected: list[dict], proposed: dict[str, Any] | None,
           max_chars: int, keep_answer: bool = False, duplicates: list[Expense] | None = None,
-          expense_only: bool | None = None) -> Reply:
+          expense_only: bool | None = None, already_reimbursed: list[Expense] | None = None,
+          not_owed: list[Expense] | None = None) -> Reply:
     """`keep_answer`: the specialist's text is an answer someone asked for
     (the SOP expert's rule, the Researcher's findings). It is posted even
     when a save next to it was rejected, with one line saying so.
-    `duplicates` and `expense_only` are read from `applied` when it is what
-    actions.validate_and_apply returned (see actions.Applied); a plain list
-    has neither, and nothing changes."""
+    `duplicates`, `expense_only`, `already_reimbursed` and `not_owed` are
+    read from `applied` when it is what actions.validate_and_apply returned
+    (see actions.Applied); a plain list has none of them, and nothing changes."""
     proposed = proposed or {}
     duplicates = list(getattr(applied, "duplicates", [])) if duplicates is None else duplicates
+    if already_reimbursed is None:
+        already_reimbursed = list(getattr(applied, "already_reimbursed", []))
+    not_owed = list(getattr(applied, "not_owed", [])) if not_owed is None else not_owed
     expense_only = bool(getattr(applied, "expense_only", False)) if expense_only is None else expense_only
     kind = proposed.get("kind") or "none"
     text = (proposed.get("text") or "").strip()
@@ -81,17 +94,24 @@ def apply(*, mentioned: bool, applied: list[AppliedAction], rejected: list[dict]
         # about money uninvited, whatever the model wrote.
         kind, text = "none", ""
 
-    if duplicates and not (kind == "question" and text):
+    # What the model claimed and did not happen, each said as it is: an expense that was
+    # already in the book, one that was already marked as paid back, one nobody is owed for.
+    facts = [phrase.format(names=", ".join(_expense_name(e) for e in found))
+             for phrase, found in ((ALREADY_RECORDED, duplicates), (ALREADY_REIMBURSED, already_reimbursed),
+                                   (NOT_OWED, not_owed)) if found]
+    if facts and not (kind == "question" and text):
         # The model wrote "recorded" for an expense that was already there and was not
-        # written again. Say what is true: name the entry that exists. (A question claims
-        # nothing and is kept, as below.)
+        # written again (or "marked" for one that could not be marked). Say what is true:
+        # name the entry that exists. (A question claims nothing and is kept, as below.)
         again = {e.id for e in duplicates}
         rest = [a for a in applied if a.expense_id not in again]
         if mentioned:
             said = _ack_line(rest)
-            line = ALREADY_RECORDED.format(names=", ".join(_expense_name(e) for e in duplicates))
+            line = " ".join(facts)
             line = f"{said}. {line}" if said else line
-            return _cut(Reply("answer", f"{line} {SOMETHING_FAILED}" if rejected else line), max_chars)
+            # `not_owed` actions are among the rejected ones, and were just explained.
+            failed = len(rejected) > len(not_owed)
+            return _cut(Reply("answer", f"{line} {SOMETHING_FAILED}" if failed else line), max_chars)
         if closed_something:
             return _cut(Reply("ack", _ack_line(rest)), max_chars)
         return Reply("none", reaction=reaction)

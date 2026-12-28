@@ -195,11 +195,14 @@ Demo Teknik Pendingin
             Bulan ini per pembayar
             Rini                     Rp725.000    2 catatan
             Bayu                     Rp95.000     2 catatan
+            Belum diganti
+            Rini                     Rp1.975.000  3 catatan
 
-Daftar bulan ini dan bulan lalu
-Tanggal | Keterangan     | Jumlah    | Kategori | Dibayar oleh | Dibayar ke        | Cara     | Catatan | ID | Batal | Bisnis
-5 Jan   | Kabel 50 meter | Rp425.000 | bahan    | Rini         | Toko Listrik Maju | transfer |         | E2 | [ ]   |
-27 Des  | Sewa tangga    | Rp150.000 | alat     | Joko         |                   | transfer |         | E6 | [ ]   |
+Daftar bulan ini dan bulan lalu (yang lebih lama hanya kalau belum diganti)
+Tanggal | Keterangan     | Jumlah    | Kategori | Dibayar oleh | Dibayar ke        | Cara     | Catatan | ID | Batal | Diganti ke | Sudah diganti | Bisnis
+5 Jan   | Kabel 50 meter | Rp425.000 | bahan    | Rini         | Toko Listrik Maju | transfer |         | E2 | [ ]   | Rini       | [ ]           |
+5 Jan   | Bensin motor   | Rp50.000  | transport| Bayu         | SPBU              | tunai    |         | E1 | [ ]   |            |               |
+27 Des  | Sewa tangga    | Rp150.000 | alat     | Joko         |                   | transfer |         | E6 | [ ]   | Joko       | ✓ 27 Des      |
 ```
 
 - One block per business with the feature: today, this week (Monday to
@@ -210,7 +213,18 @@ Tanggal | Keterangan     | Jumlah    | Kategori | Dibayar oleh | Dibayar ke     
   "Rp1.250.000" whatever the Sheet's region is.
 - "Today" and the months are the business's own: a business in Makassar is
   in the new month an hour before one in Jakarta.
-- The list holds this month and last month, newest day first, and within a
+- "Belum diganti" (only when somebody is owed): one line per member who
+  paid with their own money and was not paid back yet, with the sum and the
+  number of entries, largest first. It counts the whole book, not this
+  month only, and never a void entry (DESIGN.md, "Reimbursement").
+- "Diganti ke" names the member who is owed the entry back; empty when
+  nobody is. "Sudah diganti" is a blue tick box only on a row that is
+  still owed. A row that was paid back shows the day instead ("✓ 28 Des",
+  the business's own day): a tick box in a Sheet can always be clicked, so
+  a set one that must not be changed is written as text. A row nobody is
+  owed for has an empty cell there.
+- The list holds this month and last month, plus older entries that are
+  still owed (so they can be ticked), newest day first, and within a
   day the entry written last first. At most `max_expense_rows` rows (300,
   in the `"page"` block of settings.json); when more exist, a line says
   how many are not shown. The totals always count every entry.
@@ -221,11 +235,17 @@ Tanggal | Keterangan     | Jumlah    | Kategori | Dibayar oleh | Dibayar ke     
 - Void expenses are not listed and not counted.
 - The first tab gets one line under the summary of each such business:
   "Pengeluaran hari ini: Rp…, bulan ini: Rp…".
-- The tab is 12 columns wide (the others are 9). `python -m jarvis.page`
-  tells the Google Sheet reader so (`GoogleSheet(wide=...)`), which changes
-  the range read for this one tab only.
+- The tab is 14 columns wide (the others are 9; it was 12 before the two
+  reimbursement columns). `python -m jarvis.page` tells the Google Sheet
+  reader so (`GoogleSheet(wide=...)`, from `EXPENSE_COLUMNS` in
+  model.py), which changes the range read for this one tab only: `A:N`.
+  The first round after the change reads the 12-column tab at `A:N`,
+  finds it different from what it would draw, and redraws it 14 wide in
+  the usual single write. A tick the owner put on a 12-column row just
+  before is still read: such a row's tag has no `"cols"` in its base, so
+  its "Bisnis" cell is looked for where it stood then.
 
-**The one blue cell: "Batal".** Ticking it voids the expense. It goes
+**The first blue cell: "Batal".** Ticking it voids the expense. It goes
 through the same machinery as a task edit: the hidden tag (with
 `"k":"expense"`; a task tag is written as before) names the business and
 the expense and remembers the entry's `updated_at` at the time of drawing.
@@ -246,21 +266,51 @@ the expense and remembers the entry's `updated_at` at the time of drawing.
 - A void cannot be undone from the page: unticking does nothing. The chat
   cannot undo one either; the entry is written again.
 
+**The second blue cell: "Sudah diganti".** Ticking it marks the expense
+as paid back, through the same machinery (the tag names the cell with the
+meaning `reimbursed`; only a row that is still owed has it).
+
+- The expense is paid back already (the chat, or this page a round ago):
+  nothing happens.
+- The expense is as it was drawn: `reimbursed_at` becomes the time of that
+  round, through `change_expense`, action `reimburse_expense`, by
+  "`<owner> (page)`", source `page:<draw id>`. The row is redrawn with the
+  day instead of the box, and the entry leaves "Belum diganti". It still
+  counts as spent.
+- The expense was changed in the chat after the row was drawn (another
+  amount, another payer, "pakai uang toko"): it is **not** marked, the box
+  is emptied, and the first tab says so (`page_conflict`). The owner can
+  tick again.
+- "Batal" and "Sudah diganti" ticked on one row: the expense is voided and
+  nothing more (a void expense is owed to nobody).
+- A change this page itself saved from the same drawing (the redraw after
+  it failed) is not "changed in the chat": a second tick on that old row
+  is judged as if the row were fresh.
+- Something other than a tick is refused out loud (`page_rejected_edit`).
+- It cannot be undone from the page: unticking does nothing. The chat can
+  ("eh belum diganti ding").
+
 When the feature is switched off again, the tab stays in the Sheet as it
 was last drawn and is no longer read or redrawn; delete it by hand. If the
 expense book cannot be read in some round, the task tabs are drawn without
 it and the tab keeps its last drawing; the fault is logged with its
 traceback and one note of kind `page_expenses_unreadable` is written for
 each business with the feature, once per distinct fault. The notes tab
-also has words for the two notes the expense book itself writes:
-`expense_same_ref` and `expense_payer_unknown` (DESIGN.md, "Expenses").
+also has words for the notes the expense book itself writes:
+`expense_same_ref`, `expense_payer_unknown` and
+`expense_reimbursed_changed` (DESIGN.md, "Expenses").
 
 To see it without Google: `python -m jarvis.page preview --demo --expenses`
 (pretend expenses, the feature switched on for the picture only).
 
 Not proven on a real Sheet yet: the number format of "Jumlah", the tick box
-in the eleventh column, reading the tab at 12 columns, and making the tab
-in a Sheet that has only the default "Sheet1".
+in the eleventh column, and making the tab in a Sheet that has only the
+default "Sheet1". And since the two reimbursement columns: reading a tab that is still 12 columns
+wide at `A:N` in the first round after the change (Google is expected to
+answer with the columns that exist), the redraw from 12 to 14 columns, and
+the tick box in the thirteenth column turning into the text "✓ 28 Des"
+(the write clears the cell's tick-box rule, as it does for every cell it
+redraws).
 
 ## Try it without Google
 

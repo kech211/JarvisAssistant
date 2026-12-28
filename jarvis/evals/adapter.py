@@ -114,7 +114,8 @@ def seed_expenses(jarvis: Any, case: dict[str, Any], business_key: str) -> None:
         made = store.create_expense(
             Expense(id="", spent_on=row["spent_on"], amount=int(row["amount"]), what=row["what"],
                     category=row.get("category"), paid_by=row.get("paid_by"), paid_to=row.get("paid_to"),
-                    method=row.get("method"), ref=row.get("ref"), status=row.get("status", "ok")),
+                    method=row.get("method"), ref=row.get("ref"), status=row.get("status", "ok"),
+                    reimburse_to=row.get("reimburse_to"), reimbursed_at=row.get("reimbursed_at")),
             by=row.get("paid_by"), at=case["now"], source_message_id=None)
         if row.get("id") and row["id"] != made.id:
             raise ValueError(f"case expenses must be listed in id order: expected {made.id}, found {row['id']}")

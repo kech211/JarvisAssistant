@@ -29,11 +29,16 @@ BUSINESS_COL, TASK_COL = 1, 2  # where a task row shows its business and its tas
 COLUMNS = 9  # every tab is this wide, hidden column included
 MEANINGS = ("done", "push", "owner", "deadline", "decision", "reopen")  # what an edit in a blue cell can mean
 # The expenses tab ("Pengeluaran") is wider than the others. Its columns:
-E_DATE, E_WHAT, E_AMOUNT, E_CATEGORY, E_PAID_BY, E_PAID_TO, E_METHOD, E_NOTE, E_ID, E_VOID, E_BUSINESS = range(1, 12)
-EXPENSE_COLUMNS = 12  # hidden column included
+(E_DATE, E_WHAT, E_AMOUNT, E_CATEGORY, E_PAID_BY, E_PAID_TO, E_METHOD, E_NOTE, E_ID, E_VOID, E_REIMBURSE_TO,
+ E_REIMBURSED, E_BUSINESS) = range(1, 14)
+EXPENSE_COLUMNS = 14  # hidden column included
+# Before the two reimbursement columns existed the tab was 12 wide and the business stood right
+# after "Batal". A row drawn then (its tag's base has no "cols") is still read that way once.
+E_BUSINESS_BEFORE = 11
+EXPENSE_MEANINGS = ("void", "reimbursed")  # what a tick in a blue cell of an expense row can mean
 # What a tag may point at, per kind of row: (the meanings, the first column after the cells that name the row,
 # the width of the tab). A task row and an expense row are told apart by the tag's kind, never by guessing.
-ROW_KINDS = {"task": (MEANINGS, TASK_COL, COLUMNS), "expense": (("void",), E_ID, EXPENSE_COLUMNS)}
+ROW_KINDS = {"task": (MEANINGS, TASK_COL, COLUMNS), "expense": (EXPENSE_MEANINGS, E_ID, EXPENSE_COLUMNS)}
 MAX_TAG_CHARS = 2000  # a real tag is a few hundred; anything far longer is not ours
 
 

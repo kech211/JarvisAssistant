@@ -182,7 +182,9 @@ def play(j: Jarvis, msg: IncomingMessage, store_only: bool = False) -> Result:
         if a.expense is not None:  # an expense action has no task
             e = a.expense
             print(f"      + {a.type} {e.id} \"{e.what}\" {rupiah(e.amount)} on {e.spent_on}"
-                  f" paid_by={e.paid_by} status={e.status}")
+                  f" paid_by={e.paid_by} status={e.status}"
+                  + (f" owed_to={e.reimburse_to}" if e.reimburse_to else "")
+                  + (" (paid back)" if e.reimbursed_at else ""))
             continue
         t = a.task
         items = ", ".join(f"{i['name']} {i.get('qty') or ''} {i.get('unit') or ''}".strip() for i in t.items)

@@ -13,5 +13,6 @@
      "ids": ["sim:joko"], "display_names": ["Joko"], "called": ["jok", "ko joko"]}
   ],
   "specialists": ["assistant"],
-  "features": ["expenses"]
+  "features": ["expenses"],
+  "pays_from_business": ["Joko"]
 }

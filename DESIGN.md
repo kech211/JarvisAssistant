@@ -261,7 +261,10 @@ stops loading with "business folder not found" and the path.
 
 `features` is optional too: `"features": ["expenses"]` switches the expense
 book on (see "Expenses"), `"photos"` lets Jarvis read photos (see "Photos");
-a business can name both. `private_terms` is optional: words that must never appear in a web search
+a business can name both. With the expense book, `"pays_from_business":
+["Name", ...]` names the members who pay out of the business's own money,
+so nothing is owed back to them (see "Reimbursement"); every name must be a
+member. `private_terms` is optional: words that must never appear in a web search
 (a supplier, a project name). Loading fails loudly if two businesses claim
 the same group id. Real WhatsApp ids come from a git-ignored `local/ids.json`
 overlay keyed by business and member name (optional file). The live program
@@ -1048,16 +1051,21 @@ per business like tasks):
   `expense_with_ref(ref)`, `expense_history(expense_id=None)`,
   `next_expense_id()`.
 - The two tables are made with CREATE TABLE IF NOT EXISTS when a file is
-  opened, and no older table got a new column, so an older file gains
-  them on opening and an older version of the code still opens a newer file.
+  opened, so an older file gains them on opening. `expenses` later got two
+  columns (`reimburse_to`, `reimbursed_at`, see "Reimbursement"); a file
+  made before them gets them on opening through `ADDED_COLUMNS`, like the
+  columns added to `model_calls`. Columns are only ever added, never
+  renamed or dropped, and the code names every column it reads and
+  writes, so an older version of the code still works on a newer file.
 
-**Actions.** Three more action types, only accepted for a business with
+**Actions.** Four more action types, only accepted for a business with
 the feature (for any other they are rejected with an `attention` row):
 `new_expense`, `update_expense` (with `expense_id`), `void_expense` (with
-`expense_id`). The Assistant's schema for such a business is
+`expense_id`), `reimburse_expense` (with `expense_id`; see
+"Reimbursement"). The Assistant's schema for such a business is
 `base.schema_for(business)`: the flat task action plus `expense_id`,
 `amount`, `what`, `spent_on`, `category`, `paid_by`, `paid_to`, `method`,
-`ref` and the three type names; `note` and `source_message_ids` are shared
+`ref`, `reimburse`, `reimbursed` and the four type names; `note` and `source_message_ids` are shared
 with tasks. The new fields are plain text or a plain integer, never "this
 or null": unused is `""` or `0`, which `check_output` drops. (A strict
 schema allows only so many two-kind fields, and the task fields use most.)
@@ -1089,6 +1097,75 @@ proposes; it never does the bookkeeping.
 | `update_expense` that changes nothing; `void_expense` on a void expense | ignored |
 | `update_expense` field `""` or 0 | unchanged; `"none"` empties category, paid_by, paid_to, method, ref, note. `what: "none"` is ignored: an expense always says what it was for |
 | any expense action, business without the feature | rejected |
+
+**Reimbursement.** People pay business costs with their own money and
+are paid back later. The owner's rule: "by default, sender is payer.
+otherwise, reimburse to mentioned." The model reads who paid and what was
+paid back; who is owed is decided by code.
+
+- Data: `Expense.reimburse_to` (the member who is owed this amount back,
+  or null when nobody is) and `Expense.reimbursed_at` (ISO time it was
+  paid back; null: still owed). Rows written before the columns existed
+  have both null: nobody is owed for them.
+- business.json may name `"pays_from_business": ["Name", ...]`
+  (`Business.pays_from_business`): the members whose payments normally
+  come out of the business's own money (the finance people). A name that
+  is not a member stops loading (`RegistryError`). Not named: nobody.
+- THE rule, `actions.owed_to(business, paid_by, whose_money)`:
+
+| Case | Owed to |
+|---|---|
+| no payer known | nobody |
+| the action says `reimburse: "yes"` (the message said it was the payer's own money, "pakai uang pribadi dulu") | the payer, also when they are on the list |
+| the action says `reimburse: "no"` ("pakai uang toko / kas / rekening usaha") | nobody |
+| `reimburse` left "" and the payer is on `pays_from_business` | nobody |
+| `reimburse` left "" and the payer is anyone else | the payer |
+
+  `reimburse` holding anything else rejects the action.
+- `new_expense`: the payer is found as before (the named member, else the
+  sender), then the rule.
+- `update_expense`, not yet paid back: a changed `paid_by` applies the
+  rule again for the new payer (corrected from a finance person to the
+  owner: now owed to the owner); `reimburse` "yes"/"no" sets or clears
+  `reimburse_to`. Already paid back: `reimburse_to` and `reimbursed_at`
+  stay whatever else changes; a changed amount or payer is allowed and
+  writes an `attention` row `expense_reimbursed_changed`; a `reimburse`
+  that would change who is owed is rejected. `reimbursed: "none"` takes
+  the paid-back mark off again and touches nothing else (any other value
+  is rejected: marking is `reimburse_expense`'s job).
+- `reimburse_expense` (one action per expense): the id must exist
+  (else rejected); a void expense is rejected; an expense with no
+  `reimburse_to` is rejected ("nobody is owed for E3"); one that is
+  already paid back is ignored. Otherwise `reimbursed_at` becomes the
+  time of the trigger message, with a line in `expense_history` (action
+  `reimburse_expense`) and the handled note `reimbursed E<n>`.
+- Totals: `BusinessStore.expenses_owed(to=None)` and `owed_totals()`
+  count only entries that are `ok`, name `reimburse_to` and have no
+  `reimbursed_at`. A void expense is owed to nobody. What was spent
+  (`expense_total`) does not change when something is paid back.
+- The `<expenses>` block shows per listed entry `owed to: <name>` or
+  `paid back to: <name>` (neither when nobody is owed), one line with the
+  sum still owed per person over the whole book, and still-owed entries
+  too old to be among the latest (at most `max_expenses_shown`).
+- Speaking: a mark follows the expense rules (not addressed: the 🧾 and
+  no text). Addressed, a mark that did not happen is never claimed: for
+  one already paid back code says "Sudah ditandai diganti sebelumnya: …",
+  for one nobody is owed for "Tidak ada yang perlu diganti untuk: …"
+  (`Applied.already_reimbursed`, `Applied.not_owed`, read by the reply
+  policy like `duplicates`).
+- The free route (rule `expenses_owed`): "yang belum diganti berapa",
+  "belum direimburse apa aja", "rekap reimburse", "utang reimburse
+  berapa" give the sum still owed and one line per person, largest first;
+  with one member's name ("utang reimburse ke Rini berapa", "rekap
+  reimburse Rini", "reimburse aku berapa") that member's entries, oldest
+  first, at most 15, then "+N lagi". A second name, a period, a name that
+  is no member, a tagged person, or a statement ("yang kabel sudah
+  diganti"): no match, the model answers.
+- The page: PAGE.md, "The expenses tab".
+- Known limits: nothing is paid back in part (an entry is owed or it is
+  not); a payment back to a member is not itself an expense and is not
+  recorded as a transfer; the money is always owed to the payer, never to
+  a third person.
 
 **Duplicates are handed back.** `validate_and_apply` returns the applied
 actions as `actions.Applied`, a list that also carries `duplicates` (the
@@ -1126,14 +1203,14 @@ it fills to nothing otherwise): `expense_actions.md` in assistant.md, after
 "What you return" and before the examples, so the expense fields build on
 the task actions and `reply` explained there (what
 is and is not an expense, Indonesian amount forms, lists, receipt
-descriptions, corrections and cancels, tasks next to expenses, how to
+descriptions, who paid and paying people back, corrections and cancels, tasks next to expenses, how to
 speak, the fields); `expense_router.md` in router.md (chat with a spent
 amount or a receipt description is handed over, also unaddressed);
 `expense_router_mentioned.md` in router_mentioned.md. The user prompt of a
 specialist (not the router's short one) gains an `<expenses>` block: this
 month's total and count, and the `max_expenses_shown` (12) entries written
-last with id, day, amount, what, payer and reference, so the model can
-correct or cancel one and can see what is already there. Voided entries
+last with id, day, amount, what, payer, reference and who is owed, so the
+model can correct or cancel one and can see what is already there. Voided entries
 are not shown. A photo's `image_shows` was always part of its chat line,
 for the trigger and the recent lines, cut at `max_message_chars`; a
 receipt photo with no caption needs nothing more.
@@ -1163,18 +1240,20 @@ or a subtotal per category, largest first, for a month total. A category,
 a person, another period or any extra word: no match, the model answers.
 
 **The owner's page** gains a tab "Pengeluaran" when a business on it has
-the feature (totals, the list of this month and last month, and a "Batal"
-box that voids an entry); with none the page and its requests to Google
+the feature (totals, who is still owed, the list of this month and last
+month, a "Batal" box that voids an entry and a "Sudah diganti" box that
+marks one as paid back); with none the page and its requests to Google
 are unchanged. See PAGE.md, "The expenses tab".
 
 **Elsewhere.** The detailed cost report counts a call that wrote an
-expense under "task change" (a written expense is an outcome); the
+expense under "task change" (a written expense is an outcome, and so is one marked as paid back); the
 numbers of a business without expenses do not move. `AppliedAction` has
 `expense_id` and `expense` next to `task_id` and `task`, which are None for
 an expense action. The evals know the outcome word `expense` and check
 expense fields; invented cases are in `evals/cases/example-expense-cases.json`,
 written for the fixture business `tests/fixtures/expense_businesses/demo-teknik`.
-The owner's page does not show expenses yet.
+The evals also check `reimburse_to` of a new expense when a case names it,
+and a case's `expenses` may carry `reimburse_to` and `reimbursed_at`.
 
 ## Photos (an opt-in feature)
 

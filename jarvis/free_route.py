@@ -223,12 +223,79 @@ def _answer_expense_list(business: Business, store: BusinessStore, sender: Membe
     return _answer_expenses(business, store, now, match, lines=True)
 
 
+# --- what is still owed (reimbursement; same feature) -------------------------
+# "yang belum diganti berapa", "belum direimburse apa aja", "utang reimburse ke Rini berapa",
+# "rekap reimburse". With a member's name: that member's list. Anything else (a period, an
+# amount, a second name, "sudah diganti" as a statement) is not matched and goes to the model.
+_PAID_BACK = "(diganti|direimburse|di reimburse|dibalikin)"
+_ASK = f"({_HOW_MUCH}|apa( aja)?)"
+_TO = r"( (ke|kepada|buat|untuk)? ?(?P<name{n}>[\w ]+?))?"
+_OWED = re.compile(
+    rf"(yang )?belum {_PAID_BACK}{_TO.format(n=1)} {_ASK}"
+    rf"|{_ASK} (aja )?yang belum {_PAID_BACK}{_TO.format(n=2)}"
+    rf"|(utang|hutang|total|sisa) reimburse{_TO.format(n=3)}( {_HOW_MUCH})?"
+    rf"|reimburse{_TO.format(n=4)} (yang belum )?{_HOW_MUCH}"
+    rf"|rekap reimburse{_TO.format(n=5)}")
+_ME = {"aku", "saya", "ku", "gue", "gw"}
+
+
+def _match_owed(text: str, business: Business) -> Any:
+    """("all", None), ("member", Member) or ("me", None) when the question
+    asks what is still owed; None otherwise. A name must resolve to exactly
+    one member, else no match (the model reads it). Never matches for a
+    business without the feature."""
+    if "expenses" not in business.features:
+        return None
+    found = _OWED.fullmatch(text)
+    if not found:
+        return None
+    name = next((value for key, value in found.groupdict().items() if key.startswith("name") and value), None)
+    # "utang reimburse berapa": the question word is not a name.
+    name = re.sub(rf"(^| ){_HOW_MUCH}$", "", name).strip() or None if name else None
+    if name is None:
+        return ("all", None)
+    if name in _ME:
+        return ("me", None)
+    member = business.find_member(name)
+    if member is None and " " in name:  # "ke kak rini": the form of address in front of the name
+        title, rest = name.split(" ", 1)
+        member = business.find_member(rest)
+        if member is None or member.address_as.lower() != title:
+            return None
+    return ("member", member) if member is not None else None
+
+
+def _answer_owed(business: Business, store: BusinessStore, sender: Member, now: datetime, match: Any) -> str:
+    """The sum still owed and who it is owed to, largest first; for one
+    member, that member's entries (oldest first, capped like the expense lists)."""
+    scope, member = match
+    if scope == "all":
+        totals = store.owed_totals()
+        if not totals:
+            return "nggak ada yang belum diganti 👍"
+        head = (f"belum diganti: {rupiah(sum(total for _, total, _ in totals))} "
+                f"({sum(count for _, _, count in totals)} catatan)")
+        return "\n".join([head, *(f"- {_label(business, name)}: {rupiah(total)} ({count})"
+                                  for name, total, count in totals)])
+    who = sender if scope == "me" else member
+    label = _label(business, who.name)
+    found = store.expenses_owed(to=who.name)
+    if not found:
+        return f"nggak ada yang belum diganti ke {label} 👍"
+    shown = [f"- {date.fromisoformat(e.spent_on).day}/{date.fromisoformat(e.spent_on).month} "
+             f"{rupiah(e.amount)} {e.what}" for e in found[:MAX_EXPENSE_LINES]]
+    left = [f"+{len(found) - len(shown)} lagi"] if len(found) > len(shown) else []
+    return "\n".join([f"belum diganti ke {label}: {rupiah(sum(e.amount for e in found))} ({len(found)} catatan)",
+                      *shown, *left])
+
+
 RULES: list[Rule] = [
     Rule("all_open_tasks", _match_all, _answer_all),
     Rule("my_open_tasks", _match_mine, _answer_person),
     Rule("person_open_tasks", _match_person, _answer_person),
     Rule("expenses_total", _match_expense_total, _answer_expense_total),
     Rule("expenses_list", _match_expense_list, _answer_expense_list),
+    Rule("expenses_owed", _match_owed, _answer_owed),
 ]
 
 

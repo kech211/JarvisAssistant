@@ -90,7 +90,7 @@ def test_the_expense_cases_fit_the_fixture_business(cases):
     business = Registry.load(REPO, TEKNIK).get(data["business_key"])
     assert "expenses" in business.features
     people = {m.name for m in business.members} | {"Jarvis"}
-    assert len(cases) == 8 and len({c["id"] for c in cases}) == 8
+    assert len(cases) == 10 and len({c["id"] for c in cases}) == 10
     for case in cases:
         assert {line["from"] for line in case["chat"]} <= people, case["id"]
         got = derive_outcome([a["type"] for a in case["expected"]["actions"]], case["expected"]["reply"]["kind"])
@@ -107,7 +107,7 @@ def test_a_model_that_reads_every_case_right_passes_all_fixed_checks(cases):
 
 def test_a_model_that_records_nothing_fails_the_cases_that_expect_an_expense(cases):
     failed = {case["id"] for case in cases if not grade(case, play(case, right=False)).passed}
-    assert failed == {"X01", "X02", "X03", "X05", "X06", "X07", "X08"}  # X04 expects nothing
+    assert failed == {"X01", "X02", "X03", "X05", "X06", "X07", "X08", "X09", "X10"}  # X04 expects nothing
 
 
 def _result(*expenses, kind="none", types=None):

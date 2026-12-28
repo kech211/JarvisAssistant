@@ -171,6 +171,9 @@ A new business is a new folder, never new code.
    optionally `private_terms` (words that must never go into a web search).
    Add `"features": ["expenses"]` if Jarvis should also keep an expense book
    for this business (DESIGN.md, "Expenses"); without it nothing changes.
+   With the expense book, `"pays_from_business": ["Name", ...]` names the
+   members who pay out of the business's own money; everyone else is owed
+   back what they pay (DESIGN.md, "Reimbursement").
    Use made-up ids like `sim:name` here.
 3. Write `persona.md` (how Jarvis talks in this group) and the documents in
    `knowledge/` (any number of `.md` files; they are read in name order).

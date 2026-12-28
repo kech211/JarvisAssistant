@@ -21,9 +21,9 @@ from typing import Any
 
 from jarvis.types import AppliedAction, Result
 
-EXPENSE_TYPES = ("new_expense", "update_expense", "void_expense")
+EXPENSE_TYPES = ("new_expense", "update_expense", "void_expense", "reimburse_expense")
 # Expense fields a case may name; each one named must be exactly right.
-EXPENSE_CHECKED = ("amount", "spent_on", "paid_by", "category", "method", "ref", "paid_to")
+EXPENSE_CHECKED = ("amount", "spent_on", "paid_by", "category", "method", "ref", "paid_to", "reimburse_to")
 # Task fields that an update must leave alone unless the expected answer names them.
 PLAIN_FIELDS = ("name", "owner", "deadline", "deadline_time")
 

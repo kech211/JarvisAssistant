@@ -115,11 +115,11 @@ def test_with_the_feature_the_tab_is_drawn_after_the_other_four(solo):
     assert solo.sheet.grid[TAB][0][1] == "Pengeluaran"
     tag, row = solo.listed()[0]
     assert row[1:E_BUSINESS + 1] == ["5 Jan", "kabel NYM 50 m", "250000", "bahan", "Rini", "Toko Listrik Maju",
-                                     "transfer", "untuk proyek ruko", "E1", False, ""]
+                                     "transfer", "untuk proyek ruko", "E1", False, "", "", ""]
     assert (tag.kind, tag.business, tag.task_id, tag.fields) == ("expense", "demo-teknik", "E1", {E_VOID: "void"})
     header = next(row for row in solo.sheet.grid[TAB] if row[1] == "Tanggal")
     assert header[1:] == ["Tanggal", "Keterangan", "Jumlah", "Kategori", "Dibayar oleh", "Dibayar ke", "Cara",
-                          "Catatan", "ID", "Batal", ""]
+                          "Catatan", "ID", "Batal", "Diganti ke", "Sudah diganti", ""]
 
 
 def test_the_cells_of_a_row_have_the_right_kinds(solo):
@@ -517,7 +517,7 @@ def test_the_wide_tab_is_read_and_made_at_its_full_width(solo):
     sheet = GoogleSheet("sheet-id", google, wide=wide_tabs(solo.registry, solo.config))
     grid = sheet.read()
     url = google.calls[1][1]
-    assert "ranges='Hari ini'!A:I" in url and f"ranges='{TAB}'!A:L" in url and "ranges='Milik owner'!A:I" in url
+    assert "ranges='Hari ini'!A:I" in url and f"ranges='{TAB}'!A:N" in url and "ranges='Milik owner'!A:I" in url
     assert grid[TAB][0][E_AMOUNT] == "250000" and grid[TAB][0][E_VOID] is True
 
     page = draw(solo.registry, solo.store, solo.now, solo.config, draw_id="d1")

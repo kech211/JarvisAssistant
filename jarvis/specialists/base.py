@@ -125,10 +125,13 @@ SPECIALIST_SCHEMA = {
 # of these is "this or null": an unused text is "" and an unused amount is 0
 # (check_output drops both). Strict JSON schemas only allow so many fields
 # that can be two kinds of thing, and the task fields have used most of them.
-EXPENSE_TYPES = ["new_expense", "update_expense", "void_expense"]
+EXPENSE_TYPES = ["new_expense", "update_expense", "void_expense", "reimburse_expense"]
+# `reimburse` ("yes" | "no") and `reimbursed` ("none", in an update: undo "paid back") are plain
+# text like the rest, "" when unused. What they may hold is checked in actions.py, not here.
 _EXPENSE_FIELDS = {"expense_id": {"type": "string"}, "amount": {"type": "integer"}, "what": {"type": "string"},
                    "spent_on": {"type": "string"}, "category": {"type": "string"}, "paid_by": {"type": "string"},
-                   "paid_to": {"type": "string"}, "method": {"type": "string"}, "ref": {"type": "string"}}
+                   "paid_to": {"type": "string"}, "method": {"type": "string"}, "ref": {"type": "string"},
+                   "reimburse": {"type": "string"}, "reimbursed": {"type": "string"}}
 _EXPENSE_ACTION = {
     **_ACTION,
     "properties": {**_ACTION["properties"],
