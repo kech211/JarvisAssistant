@@ -89,6 +89,30 @@ def health_reader(db: Path | str, every: timedelta = timedelta(seconds=60)):
     return read
 
 
+LOOK_AGAIN_SECONDS = 5
+
+
+def wait_for_businesses(folder: Path) -> None:
+    """Come back once the business folders are there.
+
+    On a new install this program starts at the same moment as the WhatsApp
+    program, which first has to unpack the private business folders. Until
+    then the folder is missing. Stopping would only make the server start
+    this program again, with an error in its log each time, so it says so
+    once and looks again every few seconds, for as long as it takes.
+
+    "There" means: the folder holds at least one business. Jarvis puts the
+    unpacked folder in place in one step, so a folder that is there is whole.
+    Anything else that is wrong with it is not waited for: loading stops
+    with its own message, as before."""
+    said = False
+    while not (folder.is_dir() and any(folder.glob("*/business.json"))):
+        if not said:
+            print("The business folders are not there yet; the page waits for Jarvis to unpack them.", flush=True)
+            said = True
+        idle(LOOK_AGAIN_SECONDS)
+
+
 def missing_settings() -> list[str]:
     """Which of the settings for the real Sheet are not there."""
     import os
@@ -114,7 +138,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     root = Path(args.root)
-    registry = Registry.load(root, args.businesses or businesses_dir(root))
+    folder = Path(args.businesses or businesses_dir(root))
+    if args.command == "sync" and not args.once:
+        wait_for_businesses(folder)  # only the program that keeps running; a person at a keyboard is told at once
+    registry = Registry.load(root, folder)
     config = load_page_config(root)
     settings = load_settings(root)  # the knowledge box takes its size limits from the caps
     now = datetime.now(timezone.utc)
