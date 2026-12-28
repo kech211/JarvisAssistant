@@ -37,6 +37,11 @@ from jarvis.whatsapp.waha import MediaRefused, WahaError
 
 log = logging.getLogger("jarvis.whatsapp")
 
+PHONE_RETRY_SECONDS = 600.0  # how often the phone match is tried again while somebody still waits
+MEMBER_LEARNED = "member_learned"  # the attention kind for a name somebody took with the code words
+# What the owner reads on the page about it (their language; the name only, never an id or a number).
+MEMBER_LEARNED_NOTE = ("{name} sekarang dikenali Jarvis karena menulis kata perkenalan di grup."
+                       " Kalau itu bukan {name} yang sebenarnya, segera beri tahu pengelola Jarvis")
 PHOTOS = "photos"  # the feature in business.json that lets Jarvis read photos
 PHOTO_UNREAD = "photo_unread"  # the attention kind for a photo that was not read
 # Why a photo was not read, as the owner reads it on the page (their language; never an address).
@@ -192,6 +197,7 @@ class Connection:
         self._map_groups()
         self.sender = Sender(cfg, state, waha, self._attention, sleep, self.rng, self.now)
         self._signal_written = float("-inf")
+        self._phone_retry_at: float | None = self.now() + PHONE_RETRY_SECONDS
         reading = sorted({b.key for b in self._business.values() if PHOTOS in b.features})
         if reading:
             log.info("Photos are read for: %s (at most %s a day each).", ", ".join(reading),
@@ -219,36 +225,110 @@ class Connection:
 
     def _claim(self, business: Any, msg: events.WaMessage) -> str | None:
         """The name a message claims with the code words, when that is
-        allowed: the name is asked for and has no id at all, and the sender
-        is nobody yet. A taken name is never taken over, and somebody who is
-        known (under any form of their id) cannot become a second person."""
-        if not self._learn_names or msg.from_me:
+        allowed: the sender is nobody yet, and the name is open. Open is a
+        name that is asked for and has no id at all (or only a guessed one),
+        and a name whose ids all came from the phone number in the business
+        file: WhatsApp may call that person something the member list did
+        not show. A name the person took with the code words is never taken
+        over, and somebody who is known (under any form of their id) cannot
+        become a second person."""
+        if msg.from_me or not msg.text.lower().strip().startswith(learn.CODE + " "):
             return None
-        # Open: no id at all, or an id that was only worked out by elimination.
-        guessed = learn.guessed_names(self.jarvis.root, business.key)
+        root = self.jarvis.root
+        # Open: no id at all, or an id that was only worked out by elimination...
+        guessed = learn.guessed_names(root, business.key)
         open_names = {m.name.lower(): m.name for m in business.members
                       if (not learn.real_ids(m.ids) or m.name in guessed) and m.name.lower() in self._learn_names}
+        # ...or ids that all came from the phone number, whether the name was asked for or not.
+        phoned = learn.phone_names(root, business.key)
+        open_names.update({m.name.lower(): m.name for m in business.members
+                           if m.name in phoned and learn.real_ids(m.ids)})
         name = learn.claimed_name(msg.text, open_names)
         if name is None:
             return None
+        # Another form of the claimed person's own id is that person, not somebody else.
         known = {events.local_part(i) for i in learn.real_ids(business.jarvis_ids)} | {
-            events.local_part(i) for m in business.members for i in learn.real_ids(m.ids)}
+            events.local_part(i) for m in business.members if m.name != name for i in learn.real_ids(m.ids)}
         if business.member_by_sender(msg.sender_id) is not None or msg.sender_id in business.jarvis_ids:
             return None
         return None if events.local_part(msg.sender_id) in known else name
 
-    def _learn_late(self, business: Any, name: str, sender_id: str) -> None:
+    def _reload_people(self, business: Any) -> None:
+        self.jarvis.registry = Registry.load(self.jarvis.root, business.folder.parent)
+        self._map_groups()
+
+    def _learn_late(self, business: Any, name: str, sender_id: str, message_id: str | None = None) -> None:
         """Write the person down and read the people again, so the brain
-        knows this sender from the next message on."""
-        root = self.jarvis.root
+        knows this sender from the next message on. The owner's page gets a
+        note: a name was taken on somebody's word, and the owner should see it."""
         try:
-            learn.add_member_id(root, business.key, name, sender_id)  # False: on disk already, the reload still matters
-            self.jarvis.registry = Registry.load(root, business.folder.parent)
-            self._map_groups()
+            # False: on disk already, the reload still matters
+            fresh = learn.add_member_id(self.jarvis.root, business.key, name, sender_id)
+            self._reload_people(business)
         except Exception as err:  # a full disk, a broken file: Jarvis goes on as before
             log.warning("could not learn %s from the code words (%s)", name, type(err).__name__)
             return
         log.info("learned %s from the code words (late); nobody else changed", name)
+        if fresh:
+            try:
+                self._attention(business.key, MEMBER_LEARNED, MEMBER_LEARNED_NOTE.format(name=name), message_id)
+            except Exception as err:
+                log.warning("could not note that %s was learned (%s)", name, type(err).__name__)
+
+    def _learn_by_phone(self, business: Any, msg: events.WaMessage) -> str | None:
+        """An unknown sender whose id IS a phone number (the first part of
+        "...@c.us" / "...@s.whatsapp.net") that the business file gives to
+        exactly one member: that is this member, under a form of their id
+        nobody wrote down yet. The id is added to theirs and the people are
+        read again, so this very message is handled as theirs. Returns the
+        member's name, or None when nothing was learned."""
+        sender = msg.sender_id
+        if msg.from_me or sender.rpartition("@")[2] not in learn.PHONE_DOMAINS or sender in business.jarvis_ids \
+                or business.member_by_sender(sender) is not None:
+            return None
+        digits = events.local_part(sender)
+        owners = [m for m in business.members if digits in learn.member_phones(m)]
+        if len(owners) != 1:
+            return None  # nobody's number, or a number two members carry: nothing is taken on a guess
+        taken = {events.local_part(i) for i in learn.real_ids(business.jarvis_ids)} | {
+            events.local_part(i) for m in business.members if m is not owners[0] for i in learn.real_ids(m.ids)}
+        if digits in taken:
+            return None
+        name = owners[0].name
+        try:
+            learn.add_member_id(self.jarvis.root, business.key, name, [sender, *learn.phone_forms(digits)],
+                                by_phone=True)
+            self._reload_people(business)
+        except Exception as err:
+            log.warning("could not learn %s from the phone number (%s)", name, type(err).__name__)
+            return None
+        log.info("learned %s from the phone number in the business file (late); nobody else changed", name)
+        return name
+
+    def _retry_phones(self) -> None:
+        """Look once more for the members who wait to be found by their
+        phone number, when the member list could not be read before. At
+        most every PHONE_RETRY_SECONDS, one short request per group, every
+        fault swallowed; it stops for good once nobody waits. A member who
+        was looked for in a list that was read and not found may use the
+        code words from then on."""
+        if self._phone_retry_at is None or self.now() < self._phone_retry_at:
+            return
+        self._phone_retry_at = None
+        try:
+            businesses = {b.key: b for b in self._business.values()}
+            waiting = {m.name.lower() for b in businesses.values() for m in learn.waiting_for_phone(b)}
+            if not waiting - self._learn_names:
+                return  # nobody waits: WAHA is never asked again
+            self._phone_retry_at = self.now() + PHONE_RETRY_SECONDS
+            first = next(iter(businesses.values()))
+            opened = learn.label_by_phone(self.jarvis.root, first.folder.parent, self.cfg.listen_groups, self.waha)
+            if opened:
+                log.info("These names may be claimed with the code words: %s.", ", ".join(sorted(opened)))
+            self._learn_names |= {name.lower() for name in opened}
+            self._reload_people(first)
+        except Exception as err:
+            log.warning("the phone numbers could not be matched again (%s)", type(err).__name__)
 
     def tick(self) -> None:
         """One round of work. Safe to call as often as you like."""
@@ -262,6 +342,7 @@ class Connection:
         for rows in sorted(bursts.values(), key=lambda rows: rows[-1]["id"]):
             self._decide_burst(rows)
         self.sender.tick(self.now())
+        self._retry_phones()
         self.state.set_status(heartbeat_at=self.now())
         if self.now() - self._signal_written >= 60:
             self._write_signal()
@@ -308,12 +389,22 @@ class Connection:
         # Code words of a person who was away when the ids were learned are
         # taken out first: they are not chat, and must not wake or silence the rest.
         for row in list(rows):
-            name = self._claim(business, row["message"])
-            if name:
-                self._learn_late(business, name, row["message"].sender_id)
+            msg = row["message"]
+            # Somebody unknown whose number the business file gives to one member is known from here on:
+            # the number is the better proof, so it is asked before the code words.
+            name, by_number = None, self._learn_by_phone(business, msg)
+            business = self._business.get(msg.group_id, business)
+            if by_number:
+                if learn.claimed_name(msg.text, {by_number.lower(): by_number}) is None:
+                    continue  # an ordinary message of theirs: decided below, as theirs
+            else:
+                name = self._claim(business, msg)
+                if name:
+                    self._learn_late(business, name, msg.sender_id, msg.short_id)
+            if name or by_number:
                 self.state.finish_inbox(row["id"], "done")
                 rows.remove(row)
-                business = self._business.get(row["message"].group_id, business)
+                business = self._business.get(msg.group_id, business)
         if not rows:
             return
         own = lambda m: m.from_me or m.sender_id in business.jarvis_ids
