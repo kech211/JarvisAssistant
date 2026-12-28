@@ -104,6 +104,19 @@ def phone_names(root: Path, business: str) -> set[str]:
     return _marked(root, business, "by_phone")
 
 
+def open_names(root: Path, businesses: Iterable[Any], names: Iterable[str]) -> list[str]:
+    """Who of `names` can really be claimed with the code words right now:
+    a member without a WhatsApp id, or with one that was only guessed. For
+    the line the start prints; names only."""
+    wanted = {str(n).strip().lower() for n in names}
+    found = set()
+    for business in businesses:
+        guessed = guessed_names(root, business.key)
+        found |= {m.name for m in business.members
+                  if m.name.lower() in wanted and (not real_ids(m.ids) or m.name in guessed)}
+    return sorted(found)
+
+
 def add_member_id(root: Path, business: str, name: str, sender_id: str | list[str], guessed: bool = False,
                   by_phone: bool = False) -> bool:
     """Write one learned person (one id, or the forms of their id) into

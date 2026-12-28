@@ -100,8 +100,9 @@ def run(args: argparse.Namespace) -> int:
     # Somebody with a phone number who was looked for and not found in the group may still write the code
     # words. Nobody is added because WAHA had trouble: the connection then looks again later by itself.
     learn_names = [*late, *sorted(by_code_words)]
-    if learn_names:
-        print(f"These names may be claimed with the code words: {', '.join(sorted(set(learn_names)))}.", flush=True)
+    opened = learn.open_names(root, jarvis.registry.all(), learn_names)
+    if opened:  # names only; somebody named in JARVIS_SETUP_NAMES who has an id already is not open
+        print(f"These names may be claimed with the code words: {', '.join(opened)}.", flush=True)
     Connection(jarvis, cfg, waha, args.db, learn_names=learn_names).run_forever()
     return 0
 

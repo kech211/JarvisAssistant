@@ -66,7 +66,11 @@ While `discover` listens, each name is saved as it is heard
 A person named in `JARVIS_SETUP_NAMES` who was away can write the same code
 words later, while Jarvis runs: they are added to `local/ids.json` and
 nobody else has to write again. Only a name without any id can be learned
-this way, and only by a sender who is nobody yet.
+this way (or one whose ids all came from the phone number, see below), and
+only by a sender who is nobody yet. A name the person took with the code
+words is never taken over. Each time a name is taken this way the owner's
+page gets a note (attention kind `member_learned`, the name only), and the
+log says `learned <name> from the code words (late); nobody else changed`.
 
 At each start Jarvis also asks WAHA who is in the group (read only). When
 exactly one member has no name and exactly one name in `JARVIS_SETUP_NAMES`
@@ -86,22 +90,52 @@ The numbers are private. They live only in the business file (on a server:
 inside the sealed bundle) and are never shown in a prompt, a log line, an
 error, the owner's page or the cost report. Any usual spelling works:
 a leading `0` or a bare `8...` is read as Indonesian (`62...`); a number
-with `+` or `00` keeps its own country code.
+with `+` or `00` keeps its own country code; `62 0812...` and
+`+62 (0) 812...` lose the extra `0`. Spaces, dashes, dots, brackets,
+slashes and the invisible marks a number carries when it is copied out of
+WhatsApp are ignored. A number that still cannot be read stops the start
+with `business.json: a phone number of <name> cannot be read as a phone
+number ...`: the sentence names the member and never the number.
 
 At every start, before the step above, Jarvis looks for each member who
 has a phone number and no WhatsApp id in the member list of the groups it
 listens to (read only; when nobody is waiting, WAHA is not asked). A member
-is written to `local/ids.json`, under every id WAHA shows for that person,
-when the number shows on exactly one person in the group and that person is
-not Jarvis or somebody known already. The log then says
-`Rina is known now from the phone number in the business file.` Anything
-unclear changes nothing and the log says
+is written to `local/ids.json` when the number shows on exactly one person
+in the group (as the first part of an id, or bare under `pn`,
+`phoneNumber` or `phone`) and that person is not Jarvis or somebody known
+already. Stored are every id WAHA shows for that person plus the two plain
+forms of the number, `<digits>@c.us` and `<digits>@s.whatsapp.net`: the
+member list may show `628...:12@s.whatsapp.net` where a message says
+`628...@c.us`, and ids are compared as whole texts. The log then says
+`Rina is known now from the phone number in the business file.` and the
+name is marked in `local/ids.json` under `"by_phone"`.
+
+Three things keep such a member from ever staying unrecognised:
+
+- a message from an unknown sender whose id is a phone number
+  (`...@c.us`, `...@s.whatsapp.net`) that the business file gives to
+  exactly one member is that member's: the id is added and the message is
+  handled as theirs (`learned <name> from the phone number in the business
+  file (late); nobody else changed`);
+- a name whose ids ALL came from the phone number (the `"by_phone"` mark)
+  can still be claimed with the code words by a sender who is nobody yet,
+  whether or not it is in `JARVIS_SETUP_NAMES`. The id is added, the mark
+  goes, and the page gets the `member_learned` note;
+- a member who was looked for and not found may use the code words, see
+  the next paragraph.
+
+A member who was looked for in a member list that WAHA really gave, and
+was not found there, is opened to the code words; the log says
 `2 member(s) with a phone number were not found in the group's member list: each writes 'halo lab <name> @Jarvis' once.`
-Those members may use the code words while Jarvis runs, also when they are
-not named in `JARVIS_SETUP_NAMES`. WAHA does not show a phone number for
-every member of every group (it depends on the WAHA engine and on
-WhatsApp's privacy settings), so the code words stay the way that always
-works.
+When the list could NOT be read (WAHA down, an odd answer) nobody is
+opened: the log says `Nobody was matched by phone number (<error>). It is
+tried again later; no name was opened to the code words because of this.`
+and Jarvis asks again while it runs, at most every ten minutes, until
+nobody waits. At start one line names everybody who may use the code
+words: `These names may be claimed with the code words: <names>.` WAHA
+does not show a phone number for every member of every group (it depends
+on the WAHA engine and on WhatsApp's privacy settings), so the code words
+stay the way that always works.
 
 The first start of an install still needs `discover`: one person writes the
 code words once, which is how the group's id and Jarvis's own ids are
@@ -143,8 +177,11 @@ Jarvis never starts with another bundle in its place.
 The name of a business (on the owner's page, and the name Jarvis is told
 in its prompts) can be changed without sealing again: `JARVIS_BUSINESS_NAMES`, pairs `key=name` separated
 by `;`, for example `alpha=Toko Contoh & Kopi;beta=Other Name`. A name may
-hold `&`, `+` and spaces. A key no business has, or a pair without a name,
-stops the start with a plain sentence. Not set, the names are the ones in
+hold `&`, `+` and spaces. One pair of quotes around a name
+(`alpha="Toko Contoh"`, as some panels keep them) is taken off. A key no
+business has, a pair without a name, a name longer than 80 characters or
+one with a tab or another control character stops the start with a plain
+sentence. Not set, the names are the ones in
 `business.json`. The programs that read the business folders get it:
 `jarvis` and `page`.
 
@@ -181,6 +218,23 @@ is about WAHA.
    for Jarvis to fetch it: the group's pause (about 6 seconds) plus the
    time the worker needs, normally under a minute.
 
+**How long WAHA keeps a file.** WAHA deletes downloaded media after a
+while. The setting is `WHATSAPP_FILES_LIFETIME`, in seconds, in WAHA's own
+environment; its default is believed to be 180 seconds (**from memory,
+unverified**: look it up in WAHA's documentation for the version in use).
+Jarvis cannot set it. A photo is fetched when its burst is decided, so it
+arrives too late when the worker was busy for longer than that (a long
+model call for another message, many photos at once) or when Jarvis was
+not running while the photo was posted. What you then see: the log says
+`a photo could not be fetched: WAHA answered 404 to GET media file (WAHA
+no longer has the file)`, and the page shows, under "foto tidak terbaca",
+"Foto tidak bisa diambil dari WAHA, jadi tidak dibaca. Kalau itu bukti
+bayar, tulis jumlahnya di grup supaya tercatat". The other photos of the
+same round are then not tried (their files are as old) and get one note
+together: "Satu foto gagal diambil atau dibaca, jadi <n> foto lain yang
+dikirim bersamaan tidak dicoba dan tidak dibaca. ...". If this happens
+often, raise `WHATSAPP_FILES_LIFETIME` on the WAHA side.
+
 **UNVERIFIED until the first live photo.** None of this has been seen
 against the real server. Two things in particular are not known:
 
@@ -208,14 +262,160 @@ line `a photo was read (...)` in the log and a `photo_reader` row in the
 cost report; or a `photo_unread` note on the page. At the start the log
 names the businesses whose photos are read ("Photos are read for: ...").
 
-**Limits.** At most `caps.max_photo_reads_per_day` (40) reads per business
-per day and `caps.max_photo_bytes` (5 MB) per picture, both in
-settings.json; the spending cap below applies to photo reads like to every
-other model call. A photo is tried once, also across a restart. The
-picture is never written to disk, to the data file or to the log.
+**Limits.** All in settings.json:
+
+- `caps.max_photo_reads_per_day` (40) reads per business per day.
+- `caps.max_photo_bytes` (3,700,000) per picture. A picture is sent to the
+  model as base64, which makes it a third larger, and the API's limit of
+  5 MB per picture may be counted on the encoded size; 3.7 MB stays under
+  it either way. This is a precaution: which size the API counts is
+  **unverified**.
+- `caps.max_photo_reads_per_burst` (5): how many photos are read in one
+  round of the worker. The rest of that round stay history, with ONE note
+  ("Terlalu banyak foto dikirim sekaligus: hanya 5 foto pertama yang
+  dibaca, <n> foto lainnya tidak dibaca. ...").
+- `api_overrides.photo_reader`: the photo reader's own time limits, 45
+  seconds for the request, one try, 60 seconds in all (every other role
+  keeps `api`: 240 seconds, three tries, 500 seconds). Jarvis has one
+  worker, and a photo is read before its burst is decided.
+- After the first photo of a round that could not be fetched or read, the
+  other photos of that round are not tried and get one note together.
+- The download of one picture has 30 seconds in all (`waha.py`), not only
+  a timeout per read.
+- The spending cap below applies to photo reads like to every other model
+  call, and it is asked BEFORE the picture is fetched: at the limit nothing
+  is fetched, no call is logged, and the page gets one note per business
+  per day ("Batas biaya AI sudah tercapai, jadi foto tidak dibaca ...").
+
+A photo is tried once, also across a restart. The picture is never written
+to disk, to the data file or to the log. While a long read runs the
+heartbeat is written before and after it, so the connection signal does
+not say "not running" because of photos.
+
+**What is kept about a photo.** The address WAHA gives for a picture is
+kept (table `wa_photos`) only for groups whose business has the feature,
+and only until the photo was looked at. For a business without the feature
+nothing about a picture is written at all. An address that will never be
+used is dropped as soon as the burst is looked at: a photo from somebody
+off the roster, a video or a document, a sticker, Jarvis's own picture.
+Addresses an earlier version kept for other groups are dropped at start.
+A sticker is never read and never reported: it does not count as "WAHA
+gives no file".
 
 **Switching it off.** Take `"photos"` out of the business's `features` and
 restart; or set `caps.max_photo_reads_per_day` to 0.
+
+## Second install
+
+A second install is the same code as its own compose project (its own
+project name, its own data volume), for another business. Nothing is
+shared with the first install except the WAHA server, and nothing of the
+first install is changed.
+
+**Before the first start.** Seal the business folder to a file of its own
+under `deploy/` and commit that file (see "The private business folders on
+a server"). Members who should never have to introduce themselves carry
+`"phones"` in `business.json`.
+
+**Settings of the new project** (besides `JARVIS_COMMIT`,
+`ANTHROPIC_API_KEY`, `WAHA_URL`, `WAHA_API_KEY`, `WAHA_SESSION` and
+`WAHA_NETWORK`, which are as for the first install):
+
+| Setting | Value |
+| --- | --- |
+| `JARVIS_BUNDLE_FILE` | The sealed file of this install, a path under `deploy/`, for example `deploy/second-bundle.sealed`. |
+| `JARVIS_BUNDLE_KEY` | The key of that file (from the key file `seal` wrote). Not the first install's key. |
+| `JARVIS_SETUP_BUSINESS` | The `key` of the business in its `business.json`. First start only. |
+| `JARVIS_SETUP_GROUP_NAME` | The name of its group as written in `business.json` (`groups[].name`). First start only. |
+| `JARVIS_SETUP_NAMES` | The ONE person who will write the code words at the first start (more names, with commas, if more people will). `discover` ends as soon as all of them were heard. |
+| `JARVIS_BUSINESS_NAMES` | Optional: `key=Display Name`, to show another name than the one in the bundle. |
+| `JARVIS_SPEND_LIMIT_USD` | The cap on model spending of this install, in dollars (default 5). Each install counts its own. |
+| `JARVIS_SHEET_ID` | The owner's page of this install: a Google Sheet of its own. Empty: the page program waits and does nothing. |
+| `JARVIS_SHEET_KEY_JSON` | The contents of the robot account's key file. The Sheet must be shared with that account as editor. |
+| `JARVIS_DRY_RUN` | `true` for the first days: Jarvis listens, decides and saves, and sends nothing. `false` when it may answer. |
+| `JARVIS_PROJECT_LABEL` | A name for mail subjects that tells the installs apart, for example `Second`. |
+
+**The first start, in order.**
+
+1. Start the project. `jarvis` unpacks the bundle and, because
+   `local/whatsapp.json` does not exist yet, runs `discover`: it listens
+   (it cannot send) for up to 12 hours (`JARVIS_SETUP_MINUTES`, 720).
+2. The person named in `JARVIS_SETUP_NAMES` writes, once, **in the new
+   group and nowhere else**: `halo lab <name> @Jarvis`, tagging Jarvis for
+   real. `discover` listens to EVERY group of the WAHA session, and the
+   group it hears the words in becomes this install's group. Written in
+   another group that Jarvis's number is in (the first install's group,
+   for example), the words would make that group this install's group, or,
+   heard in two groups, stop the start with `WAITING, not running:
+   expected the code words from exactly one group, heard 2. Nothing was
+   written.` Nobody else writes anything.
+3. `discover` writes `local/whatsapp.json` and `local/ids.json` and `run`
+   starts. Everybody with a phone number in the business file is looked up
+   in the group's member list; who is not found is named in the log and
+   writes the code words once, whenever they like.
+4. Check the log against the lines below, and the page: a
+   `member_learned` note appears for each person who used the code words
+   after the start.
+
+**The log of a healthy first start**, in this order (`...` stands for
+values; lines with a time in front come from the logger):
+
+```
+Private business folders unpacked.
+WAHA version: ... Session '...' is WORKING.
+WAHA message store: enabled=..., full sync=... (reading old messages after an outage needs both)
+
+In the test group, each person now writes:  halo lab <name> @Jarvis   (tag Jarvis for real)
+Names: ..., ... Listening for 720 minutes, or until 1 people were heard.
+
+  got <name>
+
+Written: local/whatsapp.json and local/ids.json (1 people, ... ids for Jarvis).
+Sending is still OFF. Set "dry_run": false in local/whatsapp.json when you want Jarvis to answer.
+The Claude key works.
+<name> is known now from the phone number in the business file.
+... member(s) with a phone number were not found in the group's member list: each writes 'halo lab <name> @Jarvis' once.
+Everybody named in JARVIS_SETUP_NAMES has a WhatsApp id: nobody is left to label.
+<time> jarvis.whatsapp The spending counter says $0.00. The call log adds up to $0.00. (The log knows less about failed calls, so it is usually a little lower. Nothing was changed.)
+Jarvis is starting. Sending is OFF (dry run). Model spending so far $0.00 of $5.00.
+These names may be claimed with the code words: ...
+Jarvis model costs, all time
+No model calls are on record for this period.
+Detail of the model costs
+<time> jarvis.whatsapp Photos are read for: ... (at most 40 a day each).
+<time> jarvis.whatsapp listening to WAHA
+```
+
+Notes on these lines:
+
+- `<name> is known now from the phone number ...` comes once per member
+  found; the `... member(s) ... were not found ...` line only when
+  somebody was not found, and then `These names may be claimed with the
+  code words: ...` names them (a person in `JARVIS_SETUP_NAMES` who has an
+  id already is not in it); `Photos are read for: ...` only when the
+  business has the `photos` feature. The line about `"dry_run"` in
+  `local/whatsapp.json` is printed by `discover` always; on a server
+  `JARVIS_DRY_RUN` decides.
+- The cost report (the three lines from `Jarvis model costs, all time`,
+  with empty lines between them in the real log) is printed by its own
+  thread, so it can also come just after the two lines below it.
+- `Nobody was matched by phone number (...)` instead of the phone lines
+  means WAHA did not give the member list. Nothing is wrong yet: it is
+  asked again every ten minutes, and nobody was opened to the code words
+  because of it.
+- `WAITING, not running: ...` at any point names the setting to fix; fix
+  it and restart the project. `WAHA is not answering (...). Trying again
+  in a minute.` repeats by itself until WAHA is up.
+- Later, each person who uses the code words gives
+  `<time> jarvis.whatsapp learned <name> from the code words (late); nobody else changed`,
+  and a member recognised by their number while Jarvis runs gives
+  `<time> jarvis.whatsapp learned <name> from the phone number in the business file (late); nobody else changed`.
+
+**Before switching sending on** (`JARVIS_DRY_RUN=false`, then restart):
+`python -m jarvis.whatsapp status` says `Jarvis is connected and reading,
+but sending is switched off (dry run).`, the page shows the business under
+its right name, and nobody who writes in the group shows up as
+"pengirim tidak dikenal".
 
 ## The spending cap
 
