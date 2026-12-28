@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from jarvis.actions import _LONG_NUMBER  # the one rule for "an account, card or phone number"
+from jarvis.actions import mask_long_numbers  # the one rule for "an account, card or phone number"
 from jarvis.settings import DEFAULT_CAPS, Settings
 from jarvis.types import ModelClient, ModelError, ModelReply
 
@@ -33,9 +33,14 @@ SCHEMA: dict[str, Any] = {
 }
 # The words that go with the picture. Everything the model must know is in the prompt file.
 ASK = "Describe the photo above as the instructions say."
-# The reference number of a receipt: the first word after the literal word "ref". It keeps its digits.
-_REF = re.compile(r"\bref\b[\s:.#]{0,3}([0-9A-Za-z][0-9A-Za-z/_-]{0,63})", re.IGNORECASE)
-
+# The reference number of a receipt: ONE word of at most 24 characters after the literal word "ref".
+# It keeps its digits; what follows it is judged like any other text.
+_REF = re.compile(r"\bref\b[\s:.#]{0,3}([0-9A-Za-z][0-9A-Za-z/.-]{0,23})", re.IGNORECASE)
+# An account balance: the word, up to two words after it ("saldo akhir", "sisa saldo anda") and the figure.
+_BALANCE = re.compile(r"[\s,;]*\b(?:sisa\s+)?(?:saldo|balance)\b(?:\s+[A-Za-z]+){0,2}?[\s:=]*(?:(?:rp|idr)\.?\s*)?"
+                      r"\d[\d.,]*\d|[\s,;]*\b(?:sisa\s+)?(?:saldo|balance)\b[\s:=]*(?:(?:rp|idr)\.?\s*)?\d",
+                      re.IGNORECASE)
+_REF_KEPT = "\ue001"  # stands for a reference while the rest of the line is masked
 
 class Unreadable(Exception):
     """The picture is not of a kind that can be sent to the model. Nothing was sent."""
@@ -64,19 +69,23 @@ def image_type(data: bytes) -> str | None:
 
 
 def tidy(text: Any, max_chars: int) -> str:
-    """The description as it is stored: one line, every long run of digits
-    (an account, card or phone number; the rule actions.py uses for expense
-    fields) replaced by "…", cut at `max_chars`. The number right after the
-    word "ref" is the reference of a receipt and keeps its digits."""
-    line = " ".join(str(text if isinstance(text, str) else "").split())
-    kept = [found.span(1) for found in _REF.finditer(line)]
+    """The description as it is stored: one line, an account balance
+    ("saldo 12.345.678") taken out, every account, card or phone number
+    replaced by "…" (actions.mask_long_numbers, the rule for expense
+    fields), cut at `max_chars`. The ONE word right after the literal word
+    "ref" (at most 24 letters, digits, "/", "-", ".") is the reference of a
+    receipt and keeps its digits; a second number after it does not."""
+    line = " ".join(str(text if isinstance(text, str) else "").replace(_REF_KEPT, "").split())
+    line = _BALANCE.sub("", line).lstrip(" ,;")
+    refs: list[str] = []
 
-    def mask(found: re.Match) -> str:
-        inside = any(start <= found.start() and found.end() <= end for start, end in kept)
-        return found.group(0) if inside else "…"
+    def aside(found: re.Match) -> str:
+        refs.append(found.group(1))
+        return found.group(0)[:found.start(1) - found.start()] + _REF_KEPT
 
-    return _LONG_NUMBER.sub(mask, line)[:max(int(max_chars), 0)].strip()
-
+    line = mask_long_numbers(_REF.sub(aside, line))
+    kept = iter(refs)
+    return re.sub(_REF_KEPT, lambda _: next(kept), line)[:max(int(max_chars), 0)].strip()
 
 class PhotoReader:
     """`read(model, data)` -> Reading, by one model call of the role "photo_reader"."""

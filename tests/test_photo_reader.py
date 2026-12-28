@@ -102,7 +102,7 @@ def test_account_card_and_phone_numbers_are_masked_and_the_reference_stays():
 
 def test_the_reader_uses_the_same_rule_for_long_numbers_as_the_expense_fields():
     from jarvis import actions
-    assert photo_reader._LONG_NUMBER is actions._LONG_NUMBER
+    assert photo_reader.mask_long_numbers is actions.mask_long_numbers
 
 
 def test_the_description_is_one_line_and_cut_at_the_cap():

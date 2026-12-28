@@ -37,10 +37,26 @@ MAX_AMOUNT = 10_000_000_000  # Rupiah. Above this it is a typing slip or a misre
 MAX_DAYS_AHEAD, MAX_DAYS_BACK = 1, 366  # how far from today the day of an expense may lie
 # How long a stored text may get. Longer is cut: these are labels, not stories.
 EXPENSE_TEXT_CAPS = {"what": 120, "category": 30, "paid_to": 80, "method": 30, "ref": 64, "note": 300}
-# A bank account, card or phone number: 8 or more digits in a row, or three or more groups of 3 to 4
-# digits. Never stored in a field people read, whatever the model proposes. (Amounts are written
-# with dots and dates with two-digit groups, so neither is caught.)
-_LONG_NUMBER = re.compile(r"\d{8,}|\b\d{3,4}(?:[ -]\d{3,4}){2,}\b")
+# A bank account, card or phone number: never stored in a field people read, whatever the
+# model proposes. The whole rule is `mask_long_numbers` below; this is its "run of digits".
+_LONG_NUMBER = re.compile(r"(?<!\d)\+?\d+(?:[ .-]\d+)*")
+_MONEY_WORD = r"(?:rp|idr|total|subtotal|dp|jumlah|nominal|harga|sebesar|senilai|biaya|bayar|tagihan|sisa)"
+_AMOUNT_RUN = r"[1-9]\d{7,10}"  # a number with no dots that can be an amount: up to MAX_AMOUNT, no leading 0
+# What is NOT such a number, tried in this order at each place in the text.
+_NOT_PRIVATE = re.compile(
+    r"(?P<date>(?<![\d./-])(?:(?P<d>\d{1,2})(?P<s>[-/.])(?P<m>\d{1,2})(?P=s)\d{2,4}"
+    r"|\d{4}(?P<t>[-/])(?P<m2>\d{1,2})(?P=t)(?P<d2>\d{1,2}))(?!\d|[-/.]\d))"
+    r"|(?P<dotted>(?<![\d.])(?<!\d-)[1-9]\d{0,2}(?:\.\d{3})+(?!\d|[.-]\d))"
+    rf"|(?P<after>(?<![A-Za-z]){_MONEY_WORD}[\s.:=]{{0,3}}{_AMOUNT_RUN}(?!\d|[.-]\d))"
+    rf"|(?P<before>(?<![A-Za-z\d.,/-]){_AMOUNT_RUN}(?=\s{{0,2}}(?:rupiah|rp|idr)\b|,-))"
+    r"|(?P<time>(?<![\d.:])(?P<hh>\d{1,2})[.:](?P<mm>\d{2})(?!\d|[.:]\d))"
+    r"|(?P<code>(?<![A-Za-z0-9])(?P<word>[A-Za-z]{2,})[-/]\d{1,4}(?:[-/.]\d{1,4})*(?!\d|[-/.]\d))",
+    re.IGNORECASE)
+# A word that goes before an account or phone number: "BCA-123-456-7890" is not an invoice number.
+_ACCOUNT_WORDS = {"bca", "bri", "bni", "bsi", "btn", "mandiri", "cimb", "permata", "danamon", "jago", "dana", "ovo",
+                  "gopay", "shopeepay", "linkaja", "rek", "rekening", "norek", "wa", "hp", "tlp", "telp", "no",
+                  "nik", "ktp", "npwp", "kartu", "va"}
+_KEPT = "\ue000"  # stands for a kept piece while the rest is searched; never part of a stored text
 # What a field of the wrong kind raises if a check below misses it. Caught per
 # action, so the worst case is one rejected action, never a crash.
 MALFORMED = (TypeError, ValueError, AttributeError, KeyError, IndexError, OverflowError)
@@ -279,11 +295,73 @@ def _payer(business: Business, value: str) -> str:
 
 def _label(holder: dict, key: str) -> str | None:
     """A short text field of an expense: one line, long numbers taken out
-    (see _LONG_NUMBER; the reference keeps its digits), cut to its cap. None when empty."""
+    (see mask_long_numbers; the reference keeps its digits), cut to its cap. None when empty."""
     text = _text(_str(holder, key))
     if key != "ref":
-        text = " ".join(_LONG_NUMBER.sub("…", text).split())
+        text = " ".join(mask_long_numbers(text).split())
     return text[:EXPENSE_TEXT_CAPS[key]] or None
+
+
+def mask_long_numbers(text: Any) -> str:
+    """`text` with every bank account, card and phone number replaced by
+    "…". The one rule, used for the expense fields, for the description of
+    a photo (photo_reader.tidy) and for notes that quote what the model wrote.
+
+    First, what is clearly something else is set aside and kept:
+    - a date ("28-12-2026", "28/12/2026", "2026-12-28") and a time ("12:26", "14.05");
+    - an amount written with dots for the thousands ("701.000", "Rp 2.350.000"):
+      one to three digits, not starting with 0, then groups of exactly three;
+    - an amount written without dots, which only its neighbour gives away: 8 to 11
+      digits, not starting with 0, right after a money word (Rp, IDR, total,
+      subtotal, DP, jumlah, nominal, harga, sebesar, senilai, biaya, bayar,
+      tagihan, sisa) or right before "rupiah", "Rp", "IDR" or ",-";
+    - a short code hanging on a word ("INV-2026-001-123"): groups of at most 4
+      digits, at most 12 digits in all, and the word is not a bank, a wallet or
+      "rek", "hp", "wa" and the like. A longer such code goes as a whole, word included.
+
+    Then every run of digit groups joined by ONE space, dot or hyphen (a
+    leading "+" included) is masked when it holds 8 or more digits; a run
+    that is joined by a space somewhere needs 10 ("kabel 100 200 300 m" and
+    "2026 14.05" stay), and below that each of its space-separated pieces is
+    judged alone. So a number of 8 or more digits with no separators is masked
+    unless it was set aside as an amount above; under 8 digits nothing is masked.
+
+    What this cannot tell apart: an account number written exactly like an
+    amount ("123.456.789") stays, and so does a number of 8 to 11 digits right
+    after a money word."""
+    if not isinstance(text, str) or not text:
+        return ""
+    kept: list[str] = []
+
+    def aside(found: re.Match) -> str:
+        if found.group("date"):
+            day, month = found.group("d") or found.group("d2"), found.group("m") or found.group("m2")
+            if not (1 <= int(day) <= 31 and 1 <= int(month) <= 12):
+                return found.group(0)
+        elif found.group("time"):
+            if not (int(found.group("hh")) <= 24 and int(found.group("mm")) <= 59):
+                return found.group(0)
+        elif found.group("code"):
+            if found.group("word").lower() in _ACCOUNT_WORDS:
+                return found.group(0)
+            if sum(c.isdigit() for c in found.group(0)) > 12:
+                return "…"
+        kept.append(found.group(0))
+        return _KEPT
+
+    def mask(found: re.Match) -> str:
+        run = found.group(0)
+
+        def digits(piece: str) -> int:
+            return sum(c.isdigit() for c in piece)
+
+        if digits(run) >= (10 if " " in run else 8):
+            return "…"
+        return " ".join("…" if digits(piece) >= 8 else piece for piece in run.split(" "))
+
+    masked = _LONG_NUMBER.sub(mask, _NOT_PRIVATE.sub(aside, text.replace(_KEPT, "")))
+    pieces = iter(kept)
+    return re.sub(_KEPT, lambda _: next(pieces), masked)
 
 
 def _changes_of(action: dict, fields: tuple[str, ...] = CHANGE_FIELDS) -> dict:
