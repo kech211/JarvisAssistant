@@ -12,7 +12,11 @@ router's prompt by hand or with any model, without this program calling one:
 the user prompt exactly as the pipeline would send them to the router, and
 a line that says how to answer. It never holds the expected answer.
 Whoever answers writes `<id>.answer.json` ({"route": ..., "reason": ...})
-into a folder, and `score` compares those with the cases.
+into a folder, and `score` compares those with the cases. A route that is
+not exactly "quiet" or "assistant" is no answer. `score` prints everything
+and ends with exit code 1 when a case that had to be handed over was
+answered "quiet" (missed), or when a case has no usable answer; calls that
+were wasted leave it at 0.
 
 How a prompt is built: a fresh Jarvis on an empty in-memory store reads the
 business folder, the case's tasks and expenses are put in, the chat before
@@ -41,6 +45,7 @@ from jarvis.types import ModelReply
 DEFAULT_BUSINESSES = adapter.REPO_ROOT / "tests" / "fixtures" / "expense_businesses"
 SEPARATOR = "=" * 20 + " USER PROMPT (the system prompt is above this line) " + "=" * 20
 MAX_BURST = 3
+ROUTES = ("quiet", "assistant")  # what a case may expect and what an answer may say, exactly
 
 
 class _Recorder:
@@ -66,8 +71,11 @@ def check_case(case: dict[str, Any]) -> None:
         raise ValueError(f"case {name}: 'burst' must be 1 to {MAX_BURST} and no more than the chat has lines")
     if len({entry["from"] for entry in chat[-burst:]}) != 1:
         raise ValueError(f"case {name}: the bubbles of the burst must come from one sender")
-    if not case.get("expect") or not str(case.get("why") or "").strip():
-        raise ValueError(f"case {name}: needs 'expect' and a one-line 'why'")
+    expect = case.get("expect")
+    if not isinstance(expect, str) or expect not in ROUTES:
+        raise ValueError(f"case {name}: 'expect' must be \"quiet\" or \"assistant\", not {expect!r}")
+    if not str(case.get("why") or "").strip():
+        raise ValueError(f"case {name}: needs a one-line 'why'")
 
 
 def router_call(case: dict[str, Any], make_jarvis: Callable[[Any], Any]) -> dict[str, Any]:
@@ -116,30 +124,34 @@ def render(cases: list[dict[str, Any]], out: Path, businesses: Path | str) -> li
     return written
 
 
-def read_answer(path: Path) -> str | None:
-    """The route of one answer file, or None when the file is missing or is
-    not a JSON object with a `route`. Text around the JSON (a code fence) is
-    put up with."""
+def read_answer(path: Path) -> tuple[bool, Any]:
+    """(True, the `route` exactly as written) for an answer file that holds
+    a JSON object, (False, None) when the file is missing or is not one.
+    Text around the JSON (a code fence) is put up with. A file without a
+    `route` gives (True, None)."""
     try:
         text = path.read_text(encoding="utf-8")
         data = json.loads(text[text.index("{"):text.rindex("}") + 1])
-        route = data.get("route")
-    except (OSError, ValueError, AttributeError):
-        return None
-    return route.strip() if isinstance(route, str) and route.strip() else None
+    except (OSError, ValueError):
+        return False, None
+    return (True, data.get("route")) if isinstance(data, dict) else (False, None)
 
 
 def score(cases: list[dict[str, Any]], answers: Path) -> dict[str, Any]:
-    """Compare the answers with the cases. Any route other than "quiet" is
-    a hand-over (with one specialist there is only one place to go)."""
-    wasted, missed, unanswered = [], [], []
-    right_quiet = right_handed = 0
+    """Compare the answers with the cases. Only a route that is exactly one
+    of ROUTES counts as an answer: "Quiet", "silent", "none" or no route at
+    all is `invalid`, never a hand-over (it would hide a miss)."""
     for case in cases:
         check_case(case)
-        route = read_answer(answers / f"{case['id']}.answer.json")
+    wasted, missed, unanswered, invalid = [], [], [], []
+    right_quiet = right_handed = 0
+    for case in cases:
+        found, route = read_answer(answers / f"{case['id']}.answer.json")
         want_quiet = case["expect"] == "quiet"
-        if route is None:
+        if not found:
             unanswered.append(case)
+        elif not isinstance(route, str) or route not in ROUTES:
+            invalid.append({**case, "answered": route})
         elif want_quiet and route != "quiet":
             wasted.append(case)
         elif not want_quiet and route == "quiet":
@@ -150,13 +162,14 @@ def score(cases: list[dict[str, Any]], answers: Path) -> dict[str, Any]:
             right_handed += 1
     return {"total": len(cases), "expect_quiet": sum(c["expect"] == "quiet" for c in cases),
             "right_quiet": right_quiet, "right_handed": right_handed,
-            "wasted": wasted, "missed": missed, "unanswered": unanswered}
+            "wasted": wasted, "missed": missed, "unanswered": unanswered, "invalid": invalid}
 
 
 def score_text(s: dict[str, Any]) -> str:
-    answered = s["total"] - len(s["unanswered"])
+    answered = s["total"] - len(s["unanswered"]) - len(s["invalid"])
     right = s["right_quiet"] + s["right_handed"]
     expect_hand = s["total"] - s["expect_quiet"]
+    allowed = " or ".join(json.dumps(route) for route in ROUTES)
     lines = [
         f"Cases: {s['total']} ({s['expect_quiet']} should be quiet, {expect_hand} should be handed over). "
         f"Answered: {answered}.",
@@ -164,12 +177,24 @@ def score_text(s: dict[str, Any]) -> str:
         f"Handed over when it should be quiet (a wasted specialist call): {len(s['wasted'])} of {s['expect_quiet']}",
         f"Quiet when it should hand over (MISSED, the dangerous kind): {len(s['missed'])} of {expect_hand}",
     ]
-    for title, rows in (("MISSED", s["missed"]), ("Wasted", s["wasted"]), ("No usable answer file", s["unanswered"])):
+    for title, rows in (("MISSED", s["missed"]), ("Wasted", s["wasted"]),
+                        (f"Not an allowed route (it must be exactly {allowed}; counted as no answer)", s["invalid"]),
+                        ("No usable answer file", s["unanswered"])):
         if rows:
             lines.append("")
             lines.append(f"{title}:")
-            lines += [f"  {c['id']}" + (f" (pair {c['pair']})" if c.get("pair") else "") + f": {c['why']}" for c in rows]
+            for c in rows:
+                said = ""
+                if "answered" in c:
+                    said = " answered nothing," if c["answered"] is None else f" answered {json.dumps(c['answered'])},"
+                lines.append(f"  {c['id']}" + (f" (pair {c['pair']})" if c.get("pair") else "") + f":{said} {c['why']}")
     return "\n".join(lines)
+
+
+def exit_code(s: dict[str, Any]) -> int:
+    """1 when a case was missed (the dangerous kind) or has no usable
+    answer; wasted calls alone are a result, not a failure."""
+    return 1 if s["missed"] or s["unanswered"] or s["invalid"] else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -191,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     result = score(cases, args.answers)
     print(score_text(result))
-    return 1 if result["unanswered"] else 0  # an answer that is missing is not a result
+    return exit_code(result)
 
 
 if __name__ == "__main__":

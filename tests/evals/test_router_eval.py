@@ -27,8 +27,12 @@ def cases():
 
 
 def test_the_set_is_balanced_and_well_formed(cases):
-    assert len(cases) == 60 and len({c["id"] for c in cases}) == 60
-    assert Counter(c["expect"] for c in cases) == {"quiet": 30, "assistant": 30}
+    # R01-R60: 30 quiet, 30 handed over. R61 onwards are the dangerous side (things that must not
+    # be missed), so most of them are hand-overs.
+    assert len(cases) == 76 and len({c["id"] for c in cases}) == 76
+    assert [c["id"] for c in cases] == [f"R{n:02d}" for n in range(1, 77)]
+    assert Counter(c["expect"] for c in cases[:60]) == {"quiet": 30, "assistant": 30}
+    assert Counter(c["expect"] for c in cases) == {"quiet": 33, "assistant": 43}
     for case in cases:
         router_eval.check_case(case)
         assert not any(entry.get("mentions") == ["Jarvis"] or entry.get("reply_to") for entry in case["chat"])
@@ -102,11 +106,95 @@ def test_the_score_tells_wasted_calls_from_missed_ones(cases, tmp_path, capsys):
     assert [c["id"] for c in result["wasted"]] == [c["id"] for c in quiet[:2]]
     assert [c["id"] for c in result["missed"]] == [handed[0]["id"]]
     assert [c["id"] for c in result["unanswered"]] == [handed[2]["id"]]
-    assert (result["right_quiet"], result["right_handed"]) == (28, 28)
+    assert (result["right_quiet"], result["right_handed"]) == (len(quiet) - 2, len(handed) - 2)
     assert router_eval.main(["score", "--cases", str(CASES), "--answers", str(tmp_path)]) == 1  # one is unanswered
     said = capsys.readouterr().out
-    assert "wasted specialist call): 2 of 30" in said and "MISSED, the dangerous kind): 1 of 30" in said
+    assert f"wasted specialist call): 2 of {len(quiet)}" in said
+    assert f"MISSED, the dangerous kind): 1 of {len(handed)}" in said
     assert f"  {handed[0]['id']}" in said and handed[0]["why"] in said and quiet[0]["why"] in said
+
+
+def _answer_all_right(cases, folder):
+    for case in cases:
+        (folder / f"{case['id']}.answer.json").write_text(json.dumps({"route": case["expect"], "reason": "x"}))
+
+
+def _score_exit(folder):
+    return router_eval.main(["score", "--cases", str(CASES), "--answers", str(folder)])
+
+
+@pytest.mark.parametrize("route", ["Quiet", "QUIET", " quiet", "silent", "none", "", None, "Assistant", "task-list", 0, ["quiet"]])
+def test_a_route_that_is_not_an_allowed_value_is_never_a_hand_over(cases, tmp_path, capsys, route):
+    """"Quiet" on a case that must be handed over would otherwise count as
+    handed over, and hide a miss; on a quiet case it would be a wasted call
+    that never happened."""
+    quiet = next(c for c in cases if c["expect"] == "quiet")
+    handed = next(c for c in cases if c["expect"] == "assistant")
+    _answer_all_right(cases, tmp_path)
+    for case in (quiet, handed):
+        (tmp_path / f"{case['id']}.answer.json").write_text(json.dumps({"route": route, "reason": "x"}))
+    result = router_eval.score(cases, tmp_path)
+    assert [c["id"] for c in result["invalid"]] == [quiet["id"], handed["id"]]
+    assert result["wasted"] == [] and result["missed"] == [] and result["unanswered"] == []
+    assert result["right_quiet"] + result["right_handed"] == len(cases) - 2
+    assert _score_exit(tmp_path) == 1
+    said = capsys.readouterr().out
+    assert f"Answered: {len(cases) - 2}." in said
+    assert "Not an allowed route" in said
+    assert f"  {quiet['id']}" in said and f"  {handed['id']}" in said and ("answered nothing" if route is None else f"answered {json.dumps(route)}") in said
+
+
+def test_a_missing_route_is_invalid_and_a_missing_file_is_unanswered(cases, tmp_path, capsys):
+    _answer_all_right(cases, tmp_path)
+    (tmp_path / f"{cases[0]['id']}.answer.json").write_text('{"reason": "no route here"}')
+    (tmp_path / f"{cases[1]['id']}.answer.json").write_text("not json")
+    (tmp_path / f"{cases[2]['id']}.answer.json").unlink()
+    result = router_eval.score(cases, tmp_path)
+    assert [c["id"] for c in result["invalid"]] == [cases[0]["id"]]
+    assert [c["id"] for c in result["unanswered"]] == [cases[1]["id"], cases[2]["id"]]
+    assert _score_exit(tmp_path) == 1
+    assert "answered nothing" in capsys.readouterr().out
+
+
+def test_the_exit_code_is_1_for_a_missed_case_and_0_for_wasted_calls_alone(cases, tmp_path, capsys):
+    quiet = [c for c in cases if c["expect"] == "quiet"]
+    handed = [c for c in cases if c["expect"] == "assistant"]
+    _answer_all_right(cases, tmp_path)
+    assert _score_exit(tmp_path) == 0
+    for case in quiet[:3]:  # wasted calls cost cents
+        (tmp_path / f"{case['id']}.answer.json").write_text('{"route": "assistant", "reason": "unsure"}')
+    assert _score_exit(tmp_path) == 0
+    capsys.readouterr()
+    (tmp_path / f"{handed[0]['id']}.answer.json").write_text('{"route": "quiet", "reason": "chatter"}')
+    assert _score_exit(tmp_path) == 1  # a missed task or expense is lost for good
+    said = capsys.readouterr().out  # and everything is still printed
+    assert "MISSED, the dangerous kind): 1 of" in said and "wasted specialist call): 3 of" in said
+    assert f"  {handed[0]['id']}" in said and all(f"  {c['id']}" in said for c in quiet[:3])
+
+
+@pytest.mark.parametrize("expect", ["Quiet", "hand over", "handover", "silent", "", None, True])
+def test_a_case_whose_expect_is_not_quiet_or_assistant_is_an_error(cases, tmp_path, expect):
+    bad = {**cases[0], "expect": expect}
+    with pytest.raises(ValueError, match="'expect' must be"):
+        router_eval.check_case(bad)
+    with pytest.raises(ValueError, match="'expect' must be"):
+        router_eval.score([cases[1], bad], tmp_path)
+    for good in ("quiet", "assistant"):
+        router_eval.check_case({**cases[0], "expect": good})
+
+
+def test_the_router_part_names_what_must_not_be_missed():
+    part = (REPO / "prompts" / "parts" / "expense_router.md").read_text(encoding="utf-8")
+    for said in ("by name anywhere in the text", "a question {{jarvis_name}} just asked",  # Jarvis named without a tag
+                 "cannot tell whether money was spent or work was given, hand over",        # doubt
+                 "in words", "in another person's bubble", "or missing",                    # the amount
+                 "a shopping list", "still to pay", "nothing to do",                        # photos
+                 "a refund", "news on a listed task",                                      # money and tasks
+                 "A purchase or a correction without one is still open"):
+        assert said in part, said
+    # An un-noted chatty request is not a hand-over by itself (router.md: being done right now is quiet).
+    assert "A purchase, a request or a correction" not in part and "and the round is handed over" not in part
+    assert "with the amount stated" not in part
 
 
 def test_the_router_part_no_longer_waves_chatter_through():

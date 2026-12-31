@@ -1248,10 +1248,17 @@ because such a group chats a lot and a specialist call is not cheap, it
 replaces "lean towards handing over": hand over only when a reason is
 visible in the last messages, quiet for a bare "ya" or thanks to a message
 that needs nothing or already has a handled note, for name, price and plan
-talk, and for a photo that is not a receipt. The router test set
+talk, and for a photo that shows nothing to do. What must not be missed is
+named as a reason: Jarvis spoken to by name without a tag, a short answer
+to its question, money spent with the amount in words, in someone else's
+bubble or missing, a photo of an order, a shopping list or an unpaid bill,
+a refund, news on a listed task; and when it cannot tell whether money was
+spent or work was given, it hands over. The router test set
 `evals/cases/example-router-cases.json` and `python -m
 jarvis.evals.router_eval render | score` measure this part without a
-model call by this program);
+model call by this program; `score` ends with exit code 1 for a missed
+case or an answer that is not exactly an allowed route, 0 for wasted calls
+alone);
 `expense_router_mentioned.md` in router_mentioned.md. The user prompt of a
 specialist (not the router's short one) gains an `<expenses>` block: this
 month's total and count, and the `max_expenses_shown` (12) entries written

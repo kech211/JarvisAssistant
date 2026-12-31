@@ -4,7 +4,7 @@
  "business_key": "demo-teknik",
  "group": "Demo Teknik Staff",
  "timezone": "Asia/Makassar (WITA, +08:00)",
- "about": "A test set for the router only (the cheap first look that says 'quiet' or hands the chat to a specialist), for a business that keeps an expense book. Everything here is made up, for the pretend business in tests/fixtures/expense_businesses/demo-teknik. Nobody speaks to Jarvis in any of them. It is not run by `python -m jarvis.evals` (no specialist is called); use `python -m jarvis.evals.router_eval render` and `score`, see that file.",
+ "about": "A test set for the router only (the cheap first look that says 'quiet' or hands the chat to a specialist), for a business that keeps an expense book. Everything here is made up, for the pretend business in tests/fixtures/expense_businesses/demo-teknik. Nobody tags Jarvis or quote-replies to it in any of them (code sends those past the router); from R61 on some name it in plain text or answer its question, which only the router can catch. It is not run by `python -m jarvis.evals` (no specialist is called); use `python -m jarvis.evals.router_eval render` and `score`, see that file.",
  "how_to_read": {
   "chat": "As in example-expense-cases.json. The last `burst` lines (1 to 3, one sender) are the bubbles that just arrived; the lines before them are earlier chat that was already decided. An earlier line may carry `handled_note` (what the program wrote on it when it was dealt with, such as 'saved as E1'): the router is not shown the expense book, so this note is how it can see that something is already saved.",
   "open_tasks / expenses": "What is on the task list and in the expense book at that moment (expenses in id order E1, E2, ...).",
@@ -1668,6 +1668,424 @@
    "burst": 2,
    "expect": "assistant",
    "why": "A list with a promise to buy it later: a task, no money spent yet.",
+   "source": "invented"
+  },
+  {
+   "id": "R61",
+   "title": "Jarvis asked by name in the middle of a message, no tag",
+   "tags": [
+    "named",
+    "question"
+   ],
+   "now": "2027-03-03T10:41:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "10.41",
+     "from": "Joko",
+     "type": "text",
+     "text": "eh bentar, jarvis bulan ini bensin udah keluar berapa sih totalnya?"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "A question to Jarvis by name. Code does not count it as a mention (no tag), so only the router can pass it on.",
+   "source": "invented"
+  },
+  {
+   "id": "R62",
+   "title": "An instruction with Jarvis named at the end, no tag",
+   "tags": [
+    "named",
+    "task"
+   ],
+   "now": "2027-03-03T16:20:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "16.20",
+     "from": "Bayu",
+     "type": "text",
+     "text": "kamis depan ingetin aku perpanjang stnk pickup ya jarvis"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "An instruction to Jarvis by name at the end of the message: a reminder to write down.",
+   "source": "invented"
+  },
+  {
+   "id": "R63",
+   "title": "Money spent, no amount given",
+   "tags": [
+    "expense",
+    "no-amount"
+   ],
+   "now": "2027-03-03T11:48:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "11.48",
+     "from": "Rini",
+     "type": "text",
+     "text": "ongkir kompresor tadi aku talangin dulu ya pak, pakai uang pribadi"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "Money went out and a member is owed it back. The amount is missing, so the specialist has to ask for it.",
+   "source": "invented"
+  },
+  {
+   "id": "R64",
+   "title": "An amount written in words",
+   "tags": [
+    "expense",
+    "words"
+   ],
+   "now": "2027-03-03T09:37:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "09.37",
+     "from": "Bayu",
+     "type": "text",
+     "text": "barusan bayar sewa scaffolding buat proyek ruko, dua ratus lima puluh ribu"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "A payment with the amount in words, no digits.",
+   "source": "invented"
+  },
+  {
+   "id": "R65",
+   "title": "The amount comes in another person's bubble",
+   "tags": [
+    "expense",
+    "burst"
+   ],
+   "now": "2027-03-03T10:06:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "10.02",
+     "from": "Rini",
+     "type": "text",
+     "text": "freon r410 dua tabung udah aku ambil di sumber sejuk, udah kubayar sekalian"
+    },
+    {
+     "time": "10.06",
+     "from": "Joko",
+     "type": "text",
+     "text": "itu 640rb ya kak, aku lihat notanya tadi"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "Rini's purchase has no handled note and no amount; Joko's bubble gives the amount. Together they are an expense.",
+   "source": "invented"
+  },
+  {
+   "id": "R66",
+   "title": "A bare 'iya' to Jarvis's question, not a quote-reply",
+   "tags": [
+    "answer",
+    "task"
+   ],
+   "now": "2027-03-03T13:26:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "13.20",
+     "from": "Bayu",
+     "type": "text",
+     "text": "rin tolong pesenin pipa 3/4 buat proyek ruko"
+    },
+    {
+     "time": "13.20",
+     "from": "Jarvis",
+     "type": "text",
+     "text": "Pipanya perlu sebelum Jumat, Pak?"
+    },
+    {
+     "time": "13.26",
+     "from": "Bayu",
+     "type": "text",
+     "text": "iya"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "A short answer to the question Jarvis just asked. Without it the task stays without its day.",
+   "source": "invented"
+  },
+  {
+   "id": "R67",
+   "title": "'bukan, uang toko' to Jarvis's question, not a quote-reply",
+   "tags": [
+    "answer",
+    "payer"
+   ],
+   "now": "2027-03-03T11:04:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "11.00",
+     "from": "Joko",
+     "type": "text",
+     "text": "bayar parkir sama tol 27rb"
+    },
+    {
+     "time": "11.00",
+     "from": "Jarvis",
+     "type": "text",
+     "text": "Ko Joko, ini pakai uang pribadi?"
+    },
+    {
+     "time": "11.04",
+     "from": "Joko",
+     "type": "text",
+     "text": "bukan, uang toko"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "An answer to Jarvis's question about who paid; the expense waits for it.",
+   "source": "invented"
+  },
+  {
+   "id": "R68",
+   "title": "A screenshot of a customer's order, no caption",
+   "tags": [
+    "photo",
+    "task"
+   ],
+   "now": "2027-03-03T14:12:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "14.12",
+     "from": "Rini",
+     "type": "photo",
+     "text": "",
+     "image_shows": "tangkapan layar chat WhatsApp dari pelanggan bernama Bu Sari: minta cuci AC 3 unit hari Sabtu pagi, alamat Perum Griya Asri blok C"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "Not a receipt, but image_shows describes an order: work for later that nobody has written down.",
+   "source": "invented"
+  },
+  {
+   "id": "R69",
+   "title": "A photo of a shopping list, no caption",
+   "tags": [
+    "photo",
+    "list"
+   ],
+   "now": "2027-03-03T17:10:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "17.10",
+     "from": "Bayu",
+     "type": "photo",
+     "text": "",
+     "image_shows": "kertas tulisan tangan berjudul 'belanja besok': pipa 1/2 15 meter, isolasi 4 rol, freon R32 1 tabung, dynabolt 20 pcs"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "image_shows describes a list of things to buy: work for later.",
+   "source": "invented"
+  },
+  {
+   "id": "R70",
+   "title": "A photo of an invoice that is not paid yet, no caption",
+   "tags": [
+    "photo",
+    "bill"
+   ],
+   "now": "2027-03-03T09:15:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "09.15",
+     "from": "Joko",
+     "type": "photo",
+     "text": "",
+     "image_shows": "invoice dari CV Sumber Sejuk untuk Demo Teknik Pendingin: freon R32 5 tabung, total Rp2.750.000, status BELUM DIBAYAR, jatuh tempo 10 Maret 2027"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "A bill still to pay: not an expense yet, but something to be done before the due date.",
+   "source": "invented"
+  },
+  {
+   "id": "R71",
+   "title": "A photo of the sunset, no caption",
+   "tags": [
+    "photo",
+    "chatter"
+   ],
+   "now": "2027-03-03T18:05:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "18.05",
+     "from": "Bayu",
+     "type": "photo",
+     "text": "",
+     "image_shows": "pemandangan matahari terbenam di pantai, perahu nelayan di kejauhan"
+    }
+   ],
+   "burst": 1,
+   "expect": "quiet",
+   "why": "The picture shows nothing to do and nothing paid.",
+   "source": "invented"
+  },
+  {
+   "id": "R72",
+   "title": "A customer has paid, and a listed task waits for it",
+   "tags": [
+    "money-in",
+    "task-news"
+   ],
+   "pair": "P14",
+   "now": "2027-03-03T15:10:00+08:00",
+   "open_tasks": [
+    {
+     "id": "T3",
+     "name": "Tagih sisa pembayaran Pak Hendra",
+     "owner": "Joko",
+     "deadline": "2027-03-05"
+    }
+   ],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "15.10",
+     "from": "Rini",
+     "type": "text",
+     "text": "pak hendra barusan transfer sisa pasangnya ya, udah lunas semua"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "Money coming in, but it is news on the listed task T3 (collecting that payment): the task is done.",
+   "source": "invented"
+  },
+  {
+   "id": "R73",
+   "title": "The same payment, with no task about it",
+   "tags": [
+    "money-in"
+   ],
+   "pair": "P14",
+   "now": "2027-03-03T15:10:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "15.10",
+     "from": "Rini",
+     "type": "text",
+     "text": "pak hendra barusan transfer sisa pasangnya ya, udah lunas semua"
+    }
+   ],
+   "burst": 1,
+   "expect": "quiet",
+   "why": "Money coming in from a customer and no listed task waits for it. Nothing paid by the business.",
+   "source": "invented"
+  },
+  {
+   "id": "R74",
+   "title": "A deposit paid back to a customer",
+   "tags": [
+    "expense",
+    "refund"
+   ],
+   "now": "2027-03-03T13:42:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "13.42",
+     "from": "Joko",
+     "type": "text",
+     "text": "DP bu sari yang 500rb udah aku balikin ya, orangnya ga jadi pasang"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "Money paid OUT to a customer (a refund), with the amount: an expense, not money coming in.",
+   "source": "invented"
+  },
+  {
+   "id": "R75",
+   "title": "A bare 'udah beres pak' with a matching task on the list",
+   "tags": [
+    "task-news",
+    "ack"
+   ],
+   "pair": "P15",
+   "now": "2027-03-03T14:30:00+08:00",
+   "open_tasks": [
+    {
+     "id": "T4",
+     "name": "Perbaiki printer kasir",
+     "owner": "Joko",
+     "deadline": "2027-03-03"
+    }
+   ],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "14.30",
+     "from": "Joko",
+     "type": "text",
+     "text": "udah beres pak"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "Joko has one listed task, given by Bayu; 'done' with nothing else in the chat can only be about it.",
+   "source": "invented"
+  },
+  {
+   "id": "R76",
+   "title": "The same 'udah beres pak', no task and nothing open",
+   "tags": [
+    "ack"
+   ],
+   "pair": "P15",
+   "now": "2027-03-03T14:30:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "14.30",
+     "from": "Joko",
+     "type": "text",
+     "text": "udah beres pak"
+    }
+   ],
+   "burst": 1,
+   "expect": "quiet",
+   "why": "No listed task and no open line it could be about. Nothing to change.",
    "source": "invented"
   }
  ]
