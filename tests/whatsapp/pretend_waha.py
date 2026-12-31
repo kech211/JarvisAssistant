@@ -31,6 +31,12 @@ class PretendWaha:
     def __init__(self):
         self.requests = []  # (method, path, body)
         self.answers = {}  # path -> (status, body) to answer instead of 200
+        # path -> bytes of a pretend picture, or (status, bytes, {header: value}) for an odd answer.
+        # A header "Content-Length" of None leaves that header out. A pretend header "X-Trickle" of
+        # (bytes, seconds) is not sent: the file then leaves in pieces of that size with that pause between.
+        self.files = {}
+        self.queries = []  # the part after "?" of each request, in order ("" when none)
+        self.keys = []  # the X-Api-Key header of each request for a file
         self.session = {"name": "Jarvis", "status": "WORKING", "me": {"id": "6200000001@c.us"}}
         self.events = queue.Queue()  # dicts (sent as JSON), bytes (sent raw) or None (close)
         self.ws_queries = []
@@ -46,10 +52,14 @@ class PretendWaha:
             def _answer(self, method):
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length)) if length else None
-                path = self.path.split("?")[0]
+                path, _, query = self.path.partition("?")
                 if self.headers.get("X-Api-Key") != KEY:
                     return self._send(401, {"error": "no key"})
                 outer.requests.append((method, path, body))
+                outer.queries.append(query)
+                if method == "GET" and path in outer.files:
+                    outer.keys.append(self.headers.get("X-Api-Key"))
+                    return self._send_file(outer.files[path])
                 if path in outer.answers:
                     return self._send(*outer.answers[path])
                 if method == "GET" and path.startswith("/api/sessions/"):
@@ -63,6 +73,27 @@ class PretendWaha:
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+
+            def _send_file(self, entry):
+                status, raw, headers = entry if isinstance(entry, tuple) else (200, entry, {})
+                headers = {"Content-Type": "image/jpeg", "Content-Length": str(len(raw)), **headers}
+                trickle = headers.pop("X-Trickle", None)
+                self.send_response(status)
+                for name, value in headers.items():
+                    if value is not None:
+                        self.send_header(name, value)
+                self.end_headers()
+                if trickle is None:
+                    self.wfile.write(raw)
+                    return
+                import time
+                try:
+                    for start in range(0, len(raw), trickle[0]):
+                        self.wfile.write(raw[start:start + trickle[0]])
+                        self.wfile.flush()
+                        time.sleep(trickle[1])
+                except OSError:
+                    pass  # the client gave up: that is the point
 
             def do_GET(self):
                 if self.path.startswith("/ws"):

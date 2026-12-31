@@ -19,10 +19,15 @@ open instead, with the numbers from settings.json ("api"):
 - the whole call, with every try and pause, stays within `total_seconds`.
 - a refused key or a rejected request is never tried again: the answer
   would be the same.
+- a role can have numbers of its own ("api_overrides" in settings.json,
+  `Settings.api_for`). Only the photo reader has: it runs inside the
+  WhatsApp worker, so one read is short and is tried once. Every other
+  role is sent exactly as before, within exactly the limits above.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import math
@@ -231,6 +236,25 @@ def cached_system(text: str, ttl: str) -> list[dict[str, Any]]:
     return [block]
 
 
+IMAGE_TYPES = ("image/jpeg", "image/png", "image/webp", "image/gif")  # the kinds of picture the API reads
+
+
+def with_images(text: str, images: list[tuple[str, bytes]]) -> list[dict[str, Any]]:
+    """The user turn of a request with pictures: each picture as a base64
+    image block, then the text (the API reads pictures best before the
+    words about them). A kind of file the API does not read is refused
+    here, before anything is sent, so it is never billed."""
+    blocks: list[dict[str, Any]] = []
+    for kind, data in images:
+        if kind not in IMAGE_TYPES or not isinstance(data, (bytes, bytearray)) or not data:
+            problem = ModelError(f"a picture of kind {kind!r} cannot be sent: use one of {', '.join(IMAGE_TYPES)}")
+            problem.maybe_billed = False
+            raise problem
+        blocks.append({"type": "image", "source": {"type": "base64", "media_type": kind,
+                                                   "data": base64.standard_b64encode(bytes(data)).decode("ascii")}})
+    return [*blocks, {"type": "text", "text": text}]
+
+
 class AnthropicClient:
     def __init__(self, settings: Settings, sdk: Any = None, sleep: Callable[[float], Any] = time.sleep,
                  clock: Callable[[], float] = time.monotonic):
@@ -243,21 +267,25 @@ class AnthropicClient:
             self._sdk = new_sdk(self._settings)
         return self._sdk
 
-    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any],
+                 images: list[tuple[str, bytes]] | None = None) -> ModelReply:
         model = self._settings.models.get(role)
         if not model:
             raise ModelError(f"settings.json has no model for role '{role}'")
+        # Without pictures the request is exactly what it always was: the text alone.
+        content = with_images(user, images) if images else user
         output_config: dict[str, Any] = {"format": {"type": "json_schema", "schema": schema}}
         if role in self._settings.effort:
             output_config["effort"] = self._settings.effort[role]
         sent = send(
-            self._client(), self._settings.api, sleep=self._sleep, clock=self._clock,
+            # The limits of this role: "api" for every role but the ones with numbers of their own.
+            self._client(), self._settings.api_for(role), sleep=self._sleep, clock=self._clock,
             model=model,
             max_tokens=self._settings.max_output_tokens.get(role, DEFAULT_MAX_TOKENS),
             # The system part is the same for every message of a business,
             # so it is marked for caching and costs far less after the first call.
             system=cached_system(system, self._settings.cache_ttl.get(role, "5m")),
-            messages=[{"role": "user", "content": user}],
+            messages=[{"role": "user", "content": content}],
             output_config=output_config,
         )
 

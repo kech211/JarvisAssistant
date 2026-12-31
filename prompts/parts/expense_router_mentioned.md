@@ -1,0 +1,1 @@
+One more thing for this business: {{jarvis_name}} also keeps its expense book. Recording, correcting or cancelling an expense, marking one as paid back to the member who paid it, a receipt or transfer-proof photo, and questions about what was spent all go to the task-list specialist.

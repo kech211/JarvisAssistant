@@ -6,6 +6,7 @@
     "researcher_query": "claude-haiku-5-5",
     "researcher": "claude-sonnet-5-6",
     "searcher": "claude-haiku-5-5",
+    "photo_reader": "claude-haiku-5-5",
     "judge": "claude-sonnet-5-6"
   },
   "effort": {
@@ -13,7 +14,8 @@
     "assistant": "medium",
     "sop_expert": "medium",
     "researcher_query": "low",
-    "researcher": "medium"
+    "researcher": "medium",
+    "photo_reader": "low"
   },
   "max_output_tokens": {
     "router": 2000,
@@ -22,6 +24,7 @@
     "researcher_query": 2000,
     "researcher": 8000,
     "searcher": 1500,
+    "photo_reader": 2000,
     "judge": 8000
   },
   "caps": {
@@ -36,6 +39,7 @@
     "max_message_chars": 1500,
     "max_items_shown_per_task": 30,
     "max_notes_shown_per_task": 3,
+    "max_expenses_shown": 12,
     "max_user_prompt_chars": 24000,
     "max_knowledge_chars": 60000,
     "max_box_row_chars": 600,
@@ -43,9 +47,14 @@
     "max_search_results": 4,
     "max_search_result_chars": 300,
     "free_route": true,
-    "sqlite_busy_timeout_ms": 5000
+    "sqlite_busy_timeout_ms": 5000,
+    "max_photo_reads_per_day": 40,
+    "max_photo_bytes": 3700000,
+    "max_photo_reads_per_burst": 5,
+    "max_image_shows_chars": 400
   },
   "api": {"timeout_seconds": 240, "max_attempts": 3, "retry_wait_seconds": 2, "total_seconds": 500},
+  "api_overrides": {"photo_reader": {"timeout_seconds": 45, "max_attempts": 1, "total_seconds": 60}},
   "prices": {
     "web_search_per_use": 0.01,
     "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125},

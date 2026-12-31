@@ -21,6 +21,9 @@ from typing import Any
 
 from jarvis.types import AppliedAction, Result
 
+EXPENSE_TYPES = ("new_expense", "update_expense", "void_expense", "reimburse_expense")
+# Expense fields a case may name; each one named must be exactly right.
+EXPENSE_CHECKED = ("amount", "spent_on", "paid_by", "category", "method", "ref", "paid_to", "reimburse_to")
 # Task fields that an update must leave alone unless the expected answer names them.
 PLAIN_FIELDS = ("name", "owner", "deadline", "deadline_time")
 
@@ -63,6 +66,8 @@ def derive_outcome(action_types: list[str], reply_kind: str) -> str:
     Rule (proved against all cases of the test file in the tests):
       1. any task closed (done_task)            -> "done"
       2. else any task created (new_task)       -> "new_task"
+      2b. else any expense action (new, update,
+          void; only a business with expenses)  -> "expense"
       3. else any other action (update, cancel,
          reopen)                                -> "update"
       4. else, by what was said: a question     -> "ask"
@@ -73,6 +78,8 @@ def derive_outcome(action_types: list[str], reply_kind: str) -> str:
         return "done"
     if "new_task" in action_types:
         return "new_task"
+    if any(t in EXPENSE_TYPES for t in action_types):
+        return "expense"
     if action_types:
         return "update"
     if reply_kind == "question":
@@ -228,8 +235,43 @@ def _find_item(items: list[dict[str, Any]], name: Any) -> dict[str, Any] | None:
 # ---------------------------------------------------------------- actions
 
 def _action_key(type_: str, task_id: Any) -> tuple[str, str | None]:
-    # A new task has no id to compare: only how many were created counts.
-    return (type_, None if type_ == "new_task" else task_id)
+    # A new task or a new expense has no id to compare: only how many were created counts.
+    return (type_, None if type_ in ("new_task", "new_expense") else task_id)
+
+
+def _check_expenses(exp_actions: list[dict[str, Any]], got: list[AppliedAction]) -> list[Check]:
+    """Expected expenses against the ones written. A new expense is paired
+    with a written one of the same amount (the amount is the point of the
+    book); every field the case names in `expense` must then be exactly
+    right, and every word in `what_keywords` must be in `what`. For an
+    update, every field in `changes` must be what the expense now holds."""
+    checks: list[Check] = []
+    left = [a.expense for a in got if a.type == "new_expense" and a.expense is not None]
+    wanted = [a.get("expense") or {} for a in exp_actions if a["type"] == "new_expense"]
+    for n, want in enumerate(wanted, start=1):
+        label = "new_expense" if len(wanted) == 1 else f"new_expense {n}"
+        match = next((e for e in left if e.amount == want.get("amount")), None)
+        checks.append(Check(f"{label}.amount", match is not None, want.get("amount"),
+                            want.get("amount") if match else [e.amount for e in left]))
+        if match is None:
+            continue
+        left.remove(match)
+        for name in EXPENSE_CHECKED[1:]:
+            if name in want:
+                checks.append(Check(f"{label}.{name}", getattr(match, name) == want[name], want[name],
+                                    getattr(match, name)))
+        missing = [k for k in want.get("what_keywords") or [] if not _contains(match.what, k)]
+        if want.get("what_keywords"):
+            checks.append(Check(f"{label}.what_keywords", not missing, want["what_keywords"], match.what))
+    for a in exp_actions:
+        if a["type"] != "update_expense":
+            continue
+        done = [g.expense for g in got if g.type == "update_expense" and g.expense_id == a.get("expense_id")]
+        for name, value in (a.get("changes") or {}).items():
+            if done:
+                checks.append(Check(f"update {a.get('expense_id')}.{name}", getattr(done[-1], name) == value, value,
+                                    getattr(done[-1], name)))
+    return checks
 
 
 def _show_actions(keys: Counter) -> str:
@@ -398,8 +440,8 @@ def grade(case: dict[str, Any], result: Result, expected: dict[str, Any] | None 
     if "kind" in exp_reply:
         checks.append(Check("reply.kind", result.reply.kind == exp_reply["kind"], exp_reply["kind"], result.reply.kind))
 
-    want_keys = Counter(_action_key(a["type"], a.get("task_id")) for a in exp_actions)
-    got_keys = Counter(_action_key(a.type, a.task_id) for a in result.actions)
+    want_keys = Counter(_action_key(a["type"], a.get("task_id") or a.get("expense_id")) for a in exp_actions)
+    got_keys = Counter(_action_key(a.type, a.task_id or a.expense_id) for a in result.actions)
     checks.append(Check("actions", want_keys == got_keys, _show_actions(want_keys), _show_actions(got_keys)))
 
     # New tasks: pair expected with actual by name, then check each pair.
@@ -408,6 +450,8 @@ def grade(case: dict[str, Any], result: Result, expected: dict[str, Any] | None 
     for i, j in _pair_new_tasks(want_new, got_new):
         label = "new_task" if len(want_new) == 1 else f"new_task {i + 1}"
         checks.extend(_check_new_task(label, want_new[i], got_new[j]))
+
+    checks.extend(_check_expenses(exp_actions, result.actions))
 
     # A refused action means the model proposed something wrong, even when
     # the rest of its answer happens to look right.

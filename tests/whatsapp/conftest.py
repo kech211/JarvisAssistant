@@ -11,7 +11,7 @@ from jarvis.pipeline import Jarvis
 from jarvis.whatsapp.config import make_config
 from jarvis.whatsapp.connection import Connection, Intake
 from jarvis.whatsapp.state import State
-from jarvis.whatsapp.waha import NotAllowed
+from jarvis.whatsapp.waha import MediaRefused, NotAllowed
 from tests.conftest import ALPHA, BETA
 from tests.whatsapp.pretend_waha import GROUP, message_event
 
@@ -37,6 +37,17 @@ class FakeWaha:
 
     def __init__(self, allowed):
         self.allowed, self.calls, self.fail, self.status = set(allowed), [], [], "WORKING"
+        self.media = {}  # address -> the bytes of a pretend picture, or an exception to raise
+        self.downloads = []  # every address a picture was asked for
+
+    def download_media(self, url, max_bytes):
+        self.downloads.append(url)
+        found = self.media.get(url, MediaRefused("no such file"))
+        if isinstance(found, BaseException):
+            raise found
+        if len(found) > max_bytes:
+            raise MediaRefused("the picture is larger than allowed")
+        return found
 
     def session_status(self):
         return self.status
@@ -81,7 +92,7 @@ class Lab:
         self.conn = Connection(self.jarvis, self.cfg, self.waha, self.db, now=self.clock, sleep=self.clock.sleep,
                                rng=random.Random(7), learn_names=learn_names)
         self.state = self.conn.state
-        self.intake = Intake(self.cfg, State(self.db), self.clock)
+        self.intake = Intake(self.cfg, State(self.db), self.clock, photo_groups=self.conn.photo_groups())
         self.intake.connected("WORKING")
         self.alpha = self.jarvis.store.for_business("alpha")
 

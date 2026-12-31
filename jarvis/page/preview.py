@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from html import escape
 
-from jarvis.page.model import CHECKBOX, CHOICE, DATE, HEADER, NOTE, SECTION, TAG_COL, TITLE, WARN, Tab
+from jarvis.money import rupiah
+from jarvis.page.model import CHECKBOX, CHOICE, DATE, HEADER, MONEY, NOTE, SECTION, TAG_COL, TITLE, WARN, Tab
 
 STYLE = """
 body{font-family:Arial,Helvetica,sans-serif;font-size:13px;color:#202124;background:#f1f3f4;margin:16px}
@@ -23,6 +24,7 @@ td.note{color:#5f6368;border-color:#fff;overflow:visible}
 td.warn{color:#b3261e;overflow:visible}
 td.edit{background:#e8f0fe}
 td.checkbox{text-align:center}
+td.money{text-align:right}
 .pill{background:#e8eaed;border-radius:8px;padding:1px 8px}
 """
 
@@ -33,6 +35,8 @@ def _cell(cell, width: int) -> str:
         inner = "☑" if cell.value else "☐"
     elif cell.kind == CHOICE and cell.editable:
         inner = f'<span class="pill">{escape(str(cell.value)) or "&nbsp;"} ▾</span>'
+    elif cell.kind == MONEY and str(cell.value).isdigit():
+        inner = rupiah(int(cell.value))
     else:
         inner = escape(str(cell.value))
     return f'<td class="{" ".join(classes)}" style="width:{width}px;max-width:{width}px">{inner}</td>'

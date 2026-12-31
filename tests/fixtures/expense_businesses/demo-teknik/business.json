@@ -1,0 +1,18 @@
+{
+  "key": "demo-teknik",
+  "name": "Demo Teknik Pendingin",
+  "timezone": "Asia/Makassar",
+  "groups": [{"id": "sim:demo-teknik", "name": "Demo Teknik Staff"}],
+  "jarvis": {"ids": ["sim:jarvis"], "names": ["Jarvis"]},
+  "members": [
+    {"name": "Bayu", "role": "owner, works in the field (pretend)", "address_as": "Pak",
+     "ids": ["sim:bayu"], "display_names": ["Pak Bayu"], "called": ["pak", "pak bayu"]},
+    {"name": "Rini", "role": "purchasing and marketing (pretend)", "address_as": "Kak",
+     "ids": ["sim:rini"], "display_names": ["Rini"], "called": ["rin", "kak rini"]},
+    {"name": "Joko", "role": "systems and finance (pretend)", "address_as": "Ko",
+     "ids": ["sim:joko"], "display_names": ["Joko"], "called": ["jok", "ko joko"]}
+  ],
+  "specialists": ["assistant"],
+  "features": ["expenses"],
+  "pays_from_business": ["Joko"]
+}

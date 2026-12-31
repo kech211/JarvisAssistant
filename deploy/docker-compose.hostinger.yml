@@ -23,6 +23,8 @@
 #   JARVIS_SETUP_BUSINESS, JARVIS_SETUP_GROUP_NAME, JARVIS_SETUP_NAMES   first start only
 #   JARVIS_BUSINESS_BUNDLE    base64 tar of the private business folders (small ones)
 #   JARVIS_BUNDLE_KEY         opens deploy/business-bundle.sealed, which then replaces the line above
+#   JARVIS_BUNDLE_FILE        a second install: its own sealed file under deploy/ (empty: the one above)
+#   JARVIS_BUSINESS_NAMES     optional display names: "alpha=Toko Contoh & Kopi;beta=Other Name"
 #   JARVIS_DRY_RUN            true = listen only, false = may answer
 #   JARVIS_SPEND_LIMIT_USD    hard cap on model spending, in dollars (default 5)
 #   JARVIS_SPEND_LIMITS_USD   optional caps per business: "alpha=3,beta=1.5"
@@ -75,6 +77,8 @@ services:
       JARVIS_SETUP_NAMES: ${JARVIS_SETUP_NAMES:-}
       JARVIS_BUSINESS_BUNDLE: ${JARVIS_BUSINESS_BUNDLE:-}
       JARVIS_BUNDLE_KEY: ${JARVIS_BUNDLE_KEY:-}
+      JARVIS_BUNDLE_FILE: ${JARVIS_BUNDLE_FILE:-}
+      JARVIS_BUSINESS_NAMES: ${JARVIS_BUSINESS_NAMES:-}
       JARVIS_DRY_RUN: ${JARVIS_DRY_RUN:-true}
       JARVIS_SPEND_LIMIT_USD: ${JARVIS_SPEND_LIMIT_USD:-5}
       JARVIS_SPEND_LIMITS_USD: ${JARVIS_SPEND_LIMITS_USD:-}
@@ -93,6 +97,7 @@ services:
       JARVIS_COMMIT: ${JARVIS_COMMIT}
       JARVIS_SHEET_ID: ${JARVIS_SHEET_ID:-}
       JARVIS_SHEET_KEY_JSON: ${JARVIS_SHEET_KEY_JSON:-}
+      JARVIS_BUSINESS_NAMES: ${JARVIS_BUSINESS_NAMES:-}
     volumes:
       - jarvis_local:/app/local:ro
       - jarvis_data:/app/data

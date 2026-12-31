@@ -121,6 +121,37 @@ SPECIALIST_SCHEMA = {
 }
 
 
+# What the flat action gains for a business with the "expenses" feature. None
+# of these is "this or null": an unused text is "" and an unused amount is 0
+# (check_output drops both). Strict JSON schemas only allow so many fields
+# that can be two kinds of thing, and the task fields have used most of them.
+EXPENSE_TYPES = ["new_expense", "update_expense", "void_expense", "reimburse_expense"]
+# `reimburse` ("yes" | "no") and `reimbursed` ("none", in an update: undo "paid back") are plain
+# text like the rest, "" when unused. What they may hold is checked in actions.py, not here.
+_EXPENSE_FIELDS = {"expense_id": {"type": "string"}, "amount": {"type": "integer"}, "what": {"type": "string"},
+                   "spent_on": {"type": "string"}, "category": {"type": "string"}, "paid_by": {"type": "string"},
+                   "paid_to": {"type": "string"}, "method": {"type": "string"}, "ref": {"type": "string"},
+                   "reimburse": {"type": "string"}, "reimbursed": {"type": "string"}}
+_EXPENSE_ACTION = {
+    **_ACTION,
+    "properties": {**_ACTION["properties"],
+                   "type": {"type": "string", "enum": [*_ACTION["properties"]["type"]["enum"], *EXPENSE_TYPES]},
+                   **_EXPENSE_FIELDS},
+    "required": [*_ACTION["required"], *_EXPENSE_FIELDS],
+}
+_EXPENSE_SCHEMA = {**SPECIALIST_SCHEMA,
+                   "properties": {**SPECIALIST_SCHEMA["properties"],
+                                  "actions": {"type": "array", "items": _EXPENSE_ACTION}}}
+
+
+def schema_for(business: Business) -> dict[str, Any]:
+    """The answer shape the Assistant is held to for this business. Without
+    the "expenses" feature it is SPECIALIST_SCHEMA itself, the very same
+    object as before the feature existed. With it, the action can also be
+    one of EXPENSE_TYPES and carries the expense fields."""
+    return _EXPENSE_SCHEMA if "expenses" in business.features else SPECIALIST_SCHEMA
+
+
 def schema_with(**extra: dict[str, Any]) -> dict[str, Any]:
     """The shared answer shape plus extra top-level fields of one specialist."""
     return {**SPECIALIST_SCHEMA, "properties": {**SPECIALIST_SCHEMA["properties"], **extra},
@@ -142,6 +173,12 @@ def note_knowledge_problems(turn: Turn, prompt: str) -> None:
         turn.notes.append({"kind": "knowledge_unreadable", "detail": f"this file could not be read and was skipped: {name}"})
 
 
+def _unused(key: str, value: Any) -> bool:
+    """Null, an empty list or text, and an `amount` of 0 (how the expense
+    schema says "no amount") all mean: this field was not used."""
+    return value in (None, [], "") or (key == "amount" and value == 0 and not isinstance(value, bool))
+
+
 def check_output(data: Any) -> dict[str, Any]:
     """Make sure the model's answer has the agreed outline, and drop the
     unused (null / empty) fields of the flat actions."""
@@ -153,7 +190,7 @@ def check_output(data: Any) -> dict[str, Any]:
     if not isinstance(reply, dict):
         raise ModelError("specialist reply has an unusable 'reply'")
     actions = [
-        {k: v for k, v in a.items() if k == "type" or v not in (None, [], "")} if isinstance(a, dict) else a
+        {k: v for k, v in a.items() if k == "type" or not _unused(k, v)} if isinstance(a, dict) else a
         for a in data["actions"]
     ]
     kind, text = reply.get("kind") or "none", reply.get("text") or ""

@@ -188,6 +188,7 @@ jarvis/
   reply_policy.py   what Jarvis may say, decided in code
   pipeline.py       Jarvis.handle(msg) -> Result
   sim.py            command-line chat simulator
+  money.py          how an amount is written for people ("Rp1.250.000")
   routines.py       routine duties: a repeating duty becomes a task on its day (no model call)
   costs.py          command-line cost report, read from the `model_calls` table
   evals/            adapter, grader, runner, report
@@ -202,12 +203,14 @@ prompts/
   router_mentioned.md       the first look when someone is waiting (quiet does not exist)
   assistant.md, sop_expert.md, researcher_query.md, researcher_answer.md
   parts/task_actions.md     how to write task actions; shared by every specialist
+  parts/expense_*.md        only for a business with the expenses feature (see "Expenses")
   parts/shared_rules.md     rules for anyone who saves a task or speaks: handled notes, dates,
                             customer details stay in the chat, admitting to be an AI
 settings.json
 tests/
   fixtures/businesses/      demo-toko and demo-bakery, two more pretend businesses (leak tests)
 evals/cases/example-cases.json    invented example of the understanding test
+evals/cases/example-router-cases.json  invented bursts for the router alone (jarvis/evals/router_eval.py)
 private/            git-ignored: real businesses, real cases, the denylist
 ```
 
@@ -257,7 +260,12 @@ stops loading with "business folder not found" and the path.
 }
 ```
 
-`private_terms` is optional: words that must never appear in a web search
+`features` is optional too: `"features": ["expenses"]` switches the expense
+book on (see "Expenses"), `"photos"` lets Jarvis read photos (see "Photos");
+a business can name both. With the expense book, `"pays_from_business":
+["Name", ...]` names the members who pay out of the business's own money,
+so nothing is owed back to them (see "Reimbursement"); every name must be a
+member. `private_terms` is optional: words that must never appear in a web search
 (a supplier, a project name). Loading fails loudly if two businesses claim
 the same group id. Real WhatsApp ids come from a git-ignored `local/ids.json`
 overlay keyed by business and member name (optional file). The live program
@@ -327,6 +335,8 @@ Another program (the WhatsApp connection) writes to the same file, so:
 - `routine_runs`: business, routine_key, due_date (YYYY-MM-DD), task_id,
   created_at. Primary key (business, routine_key, due_date): one task per
   duty per day. See "Routine duties".
+- `expenses`, `expense_history`: only written for a business with the
+  expenses feature. See "Expenses".
 - `box_notes`: business, position, topic, text, updated_at. What the owner
   typed into the knowledge box of the page (PAGE.md), replaced whole per
   business by the page sync. Only the SOP expert reads it, through the
@@ -1004,6 +1014,439 @@ team:
 The persona and people sections of the prompt come from the business folder,
 so a second business gets its own voice and names without code changes.
 
+## Expenses (an opt-in feature)
+
+A business can have Jarvis keep an expense book next to the task list:
+money that left (bought, paid, transferred), written down from the chat
+and later from receipt photos. It is off unless the business asks for it.
+
+**The switch.** `"features": ["expenses"]` in business.json
+(`Business.features`, a tuple; `KNOWN_FEATURES` in context.py). An unknown
+name stops loading. A business WITHOUT the feature is sent byte for byte
+what it was sent before the feature existed: system prompt, user prompt,
+router prompt and JSON schema. `tests/test_no_feature_identity.py` holds
+that against a snapshot written from the commit before the feature
+(`tests/fixtures/snapshots/`), for every kind of call of the example
+business. So the feature costs such a business nothing and changes
+nothing for it.
+
+**Data** (`Expense` in types.py; tables `expenses` and `expense_history`,
+per business like tasks):
+
+- `id` "E1", "E2", ... per business; `spent_on` "YYYY-MM-DD", the day in
+  the business's own time zone; `amount` whole Rupiah (integer);
+  `what` short text; `category` (free word or null; the prompt suggests
+  bahan, alat, transport, upah, makan, operasional, lainnya); `paid_by` (a
+  member name or null); `paid_to`; `method` (tunai, transfer, ...); `ref`
+  (a bank reference from a receipt); `note`; `status` `ok` | `void`;
+  `group_id`; `source_message_ids`; `created_at`; `updated_at`;
+  `recorded_by` (whose message made Jarvis write it).
+- Nothing is ever deleted. A cancelled expense is `void`, and every change
+  is a row in `expense_history` (expense_id, at, by, action, before, after,
+  source_message_id), like `task_history`.
+- `BusinessStore`: `create_expense(expense, by=, at=, source_message_id=)`,
+  `change_expense(before, after, action=, by=, at=, source_message_id=)`,
+  `get_expense(id)`, `expenses(status=None, start=None, end=None)` (oldest
+  day first, then by id; `start` and `end` are days and both count),
+  `expense_total(start=None, end=None)` (status `ok` only),
+  `expense_with_ref(ref)`, `expense_history(expense_id=None)`,
+  `next_expense_id()`.
+- The two tables are made with CREATE TABLE IF NOT EXISTS when a file is
+  opened, so an older file gains them on opening. `expenses` later got two
+  columns (`reimburse_to`, `reimbursed_at`, see "Reimbursement"); a file
+  made before them gets them on opening through `ADDED_COLUMNS`, like the
+  columns added to `model_calls`. Columns are only ever added, never
+  renamed or dropped, and the code names every column it reads and
+  writes, so an older version of the code still works on a newer file.
+
+**Actions.** Four more action types, only accepted for a business with
+the feature (for any other they are rejected with an `attention` row):
+`new_expense`, `update_expense` (with `expense_id`), `void_expense` (with
+`expense_id`), `reimburse_expense` (with `expense_id`; see
+"Reimbursement"). The Assistant's schema for such a business is
+`base.schema_for(business)`: the flat task action plus `expense_id`,
+`amount`, `what`, `spent_on`, `category`, `paid_by`, `paid_to`, `method`,
+`ref`, `reimburse`, `reimbursed` and the four type names; `note` and `source_message_ids` are shared
+with tasks. The new fields are plain text or a plain integer, never "this
+or null": unused is `""` or `0`, which `check_output` drops. (A strict
+schema allows only so many two-kind fields, and the task fields use most.)
+Only the Assistant gets this schema; the SOP expert and the Researcher
+cannot write expenses.
+
+**What fixed code decides** (actions.py). The model reads the chat and
+proposes; it never does the bookkeeping.
+
+| Check | Outcome |
+|---|---|
+| `amount` is not an integer (or a float with no fraction), is text, true/false, 0 or less, or above 10,000,000,000 | rejected |
+| `what` missing | rejected |
+| `spent_on` not a real date, more than 1 day ahead, or more than 366 days back | rejected, with the reason |
+| `spent_on` left out | the local date of the trigger message |
+| `paid_by` given and not a member | the expense is kept with the sender as payer, and an `attention` row `expense_payer_unknown` says which name was not a member (the name passes the long-number mask first). In an `update_expense`: the payer stays as it was, the other changes apply, the same note |
+| `paid_by` left out | the sender of the first source message (as `asked_by` for tasks) |
+| `source_message_ids` | only messages that exist in the group count; none left: the trigger |
+| `ref` with fewer than 4 letters and digits, or with a "…" in it | no reference: stored as null (in an update: the reference that is there stays) |
+| `ref` AND `amount` equal those of an expense that counts (any letter case) | a duplicate: the same receipt sent twice. Not recorded |
+| `ref` equal, `amount` different | recorded, and an `attention` row `expense_same_ref` names both entries and both amounts for the owner |
+| same `amount` and a shared source message as an expense that counts, written in an EARLIER turn | a duplicate whatever `what` says: the receipt photo of a line typed before. Not recorded |
+| same `amount`, shared source message, same `what` as an expense written by THIS answer | ignored quietly (several different expenses from one message, also at the same price, are fine) |
+| a duplicate of an earlier turn that carries a `ref`, `paid_to` or `method` the entry lacks | those are filled in on the entry (`change_expense`, action `update_expense`, reported as an applied `update_expense`); nothing the entry already has is overwritten |
+| an account, card or phone number in `what`, `paid_to`, `note`, `category`, `method` | replaced by "…" (`actions.mask_long_numbers`, see below): never stored. `ref` keeps its digits |
+| the reason of a rejected action (it quotes the model's amount, payer, reference) | passes the same mask before it is written to `attention` |
+| `update_expense` / `void_expense` on an id that does not exist | rejected |
+| `update_expense` on a void expense | rejected |
+| `update_expense` that changes nothing; `void_expense` on a void expense | ignored |
+| `update_expense` field `""` or 0 | unchanged; `"none"` empties category, paid_by, paid_to, method, ref, note. `what: "none"` is ignored: an expense always says what it was for |
+| any expense action, business without the feature | rejected |
+
+**Reimbursement.** People pay business costs with their own money and
+are paid back later. The owner's rule: "by default, sender is payer.
+otherwise, reimburse to mentioned." The model reads who paid and what was
+paid back; who is owed is decided by code.
+
+- Data: `Expense.reimburse_to` (the member who is owed this amount back,
+  or null when nobody is) and `Expense.reimbursed_at` (ISO time it was
+  paid back; null: still owed). Rows written before the columns existed
+  have both null, until the one-off backfill below.
+- business.json may name `"pays_from_business": ["Name", ...]`
+  (`Business.pays_from_business`): the members whose payments normally
+  come out of the business's own money (the finance people). A name that
+  is not a member stops loading (`RegistryError`). Not named: nobody.
+- THE rule, `actions.owed_to(business, paid_by, whose_money)`:
+
+| Case | Owed to |
+|---|---|
+| no payer known | nobody |
+| the action says `reimburse: "yes"` (the message said it was the payer's own money, "pakai uang pribadi dulu") | the payer, also when they are on the list |
+| the action says `reimburse: "no"` ("pakai uang toko / kas / rekening usaha") | nobody |
+| `reimburse` left "" and the payer is on `pays_from_business` | nobody |
+| `reimburse` left "" and the payer is anyone else | the payer |
+
+  `reimburse` holding anything else rejects the action.
+- `new_expense`: the payer is found as before (the named member, else the
+  sender), then the rule.
+- `update_expense`, not yet paid back: a changed `paid_by` applies the
+  rule again for the new payer (corrected from a finance person to the
+  owner: now owed to the owner); `reimburse` "yes"/"no" sets or clears
+  `reimburse_to`. Already paid back: `reimburse_to` and `reimbursed_at`
+  stay whatever else changes; a changed amount or payer is allowed and
+  writes an `attention` row `expense_reimbursed_changed`; a `reimburse`
+  that would change who is owed is rejected. `reimbursed: "none"` takes
+  the paid-back mark off again (any other value is rejected: marking is
+  `reimburse_expense`'s job). Who is owed stays, with one exception: when
+  `reimburse_to` is no longer the payer (the payer was corrected while the
+  entry counted as paid back), the rule is applied again for the present
+  payer; a `reimburse` "yes"/"no" in the same action decides instead.
+- `reimburse_expense` (one action per expense): the id must exist
+  (else rejected); a void expense is rejected; an expense with no
+  `reimburse_to` is rejected ("nobody is owed for E3"); one that is
+  already paid back is ignored. Otherwise `reimbursed_at` becomes the
+  time of the trigger message, with a line in `expense_history` (action
+  `reimburse_expense`) and the handled note `reimbursed E<n>`. The same
+  entry named twice by one answer is marked once; the repeat is a plain
+  no-op and nothing is said about it.
+- A pay-back is not a second expense. Before the first action of an
+  answer is applied, code reads which entries its `reimburse_expense`
+  actions will mark. A `new_expense` of that answer whose amount equals
+  one of them, or all of them together, is ignored whatever the order of
+  the actions (the model recorded the transfer that paid the member
+  back), and an `attention` row `expense_payback_dropped` says so. Known
+  limit: a real purchase of exactly that amount reported in the same
+  answer is dropped too; the note tells the owner to record it again.
+- A repeat of an entry (`Duplicate`: the receipt of a typed line) that
+  says `reimburse` "yes"/"no" teaches the existing entry who is owed, by
+  the rule and with a history line (`update_expense`), unless it was
+  paid back already.
+- The backfill, once per business with the feature
+  (`pipeline.backfill_reimburse`, run when `Jarvis` is made, so at every
+  start of the WhatsApp program and of the simulator): every `ok`
+  expense in the book at that moment with no `reimburse_to` and no
+  `reimbursed_at` gets `reimburse_to` by the rule (nothing said about
+  whose money), through `change_expense`, action `backfill_reimburse`,
+  by "Jarvis". That it ran is kept in the data file, table `done_once`
+  (business, key, at), written in the same transaction; the table is
+  made the first time it is needed, so a file with no such business is
+  not changed, and an older version of the code ignores it. Entries
+  written afterwards are never touched. One line is printed with the
+  count only.
+- Totals: `BusinessStore.expenses_owed(to=None)` and `owed_totals()`
+  count only entries that are `ok`, name `reimburse_to` and have no
+  `reimbursed_at`. A void expense is owed to nobody. What was spent
+  (`expense_total`) does not change when something is paid back.
+- The `<expenses>` block shows per listed entry `owed to: <name>` or
+  `paid back to: <name>` (neither when nobody is owed), one line with the
+  sum still owed per person over the whole book, and still-owed entries
+  too old to be among the latest (at most `max_expenses_shown`).
+- Speaking: a mark follows the expense rules (not addressed: the 🧾 and
+  no text). Addressed, a mark that did not happen is never claimed: for
+  one already paid back code says "Sudah ditandai diganti sebelumnya: …",
+  for one nobody is owed for "Tidak ada yang perlu diganti untuk: …"
+  (`Applied.already_reimbursed`, `Applied.not_owed`, read by the reply
+  policy like `duplicates`).
+- The free route (rule `expenses_owed`) answers only a question with a
+  money word: "belum direimburse apa aja", "uang yang belum diganti
+  berapa", "yang belum dibayar balik berapa", "rekap reimburse", "utang
+  reimburse berapa" give the sum still owed and one line per person,
+  largest first; with one member's name ("utang reimburse ke Rini
+  berapa", "utang ke Rini berapa", "rekap reimburse Rini", "reimburse
+  aku berapa") that member's entries, oldest first, at most 15, then
+  "+N lagi". "diganti" and "dibalikin" alone also mean "replaced" and
+  "returned": "yang belum diganti apa aja?" may ask about cables, so it
+  is no match and the model answers. So does a second name, a period, a
+  name that is no member, a tagged person, or a statement ("yang kabel
+  sudah diganti").
+- The prompt (prompts/parts/expense_actions.md) says the same of
+  "ganti": about a thing that was swapped it is never a pay-back and
+  never an expense; a pay-back needs money words. And "beli kabel 150rb,
+  reimburse ke <person>" names the payer: that person paid and is owed.
+- The page: PAGE.md, "The expenses tab".
+- Known limits: nothing is paid back in part (an entry is owed or it is
+  not); a payment back to a member is not itself an expense and is not
+  recorded as a transfer; the money is always owed to the payer, never to
+  a third person.
+
+**Duplicates are handed back.** `validate_and_apply` returns the applied
+actions as `actions.Applied`, a list that also carries `duplicates` (the
+existing entries that a `new_expense` of this answer repeated; a repeat
+inside one answer is not among them) and `expense_only` (the business has
+the feature and every proposed action was an expense action). The reply
+policy reads both, so no caller changed. Known limit: two different
+purchases at the same price in ONE message that are recorded in two
+separate turns are taken for one (in one answer both are recorded); and a
+receipt photo is only recognised as the receipt of a typed line when the
+model cites the typed message too, which the prompt tells it to.
+
+**The long-number mask** (`actions.mask_long_numbers`, the one rule, also
+used by the photo reader and for notes). Set aside and kept first: dates
+("28-12-2026", "2026-12-28"), times ("12:26", "14.05"), amounts with dots
+for the thousands ("701.000", "Rp 2.350.000"), a number of 8 to 11 digits
+without dots right after a money word (Rp, IDR, total, subtotal, DP,
+jumlah, nominal, harga, sebesar, senilai, biaya, bayar, tagihan, sisa) or
+right before "rupiah" / "Rp" / "IDR" / ",-", and a short code on a word
+("INV-2026-001-123": groups of at most 4 digits, at most 12 in all, the
+word not a bank, wallet, "rek", "hp", "wa"; a longer one goes whole). Then
+in every run of digit groups joined by one space, dot or hyphen, a piece
+between two spaces with 8 or more digits is masked, and neighbouring
+shorter pieces are masked together when they hold 10 or more ("0812 3456
+7890"; "kabel 100 200 300 m" stays). It cannot tell an account written exactly like an amount
+("123.456.789") from an amount.
+
+Amounts in words ("1,5jt") are never worked out in code: text in `amount`
+is rejected. Each source message of a new expense gets the handled note
+`saved as E<n>`; the trigger of a change gets `updated E<n>` / `voided E<n>`.
+
+**Prompts.** Three parts in prompts/parts/, each filled in only with the
+feature on, through a placeholder set right behind the text before it (so
+it fills to nothing otherwise): `expense_actions.md` in assistant.md, after
+"What you return" and before the examples, so the expense fields build on
+the task actions and `reply` explained there (what
+is and is not an expense, Indonesian amount forms, lists, receipt
+descriptions, who paid and paying people back, corrections and cancels, tasks next to expenses, how to
+speak, the fields); `expense_router.md` in router.md (chat with a spent
+amount or a receipt description is handed over, also unaddressed; and,
+because such a group chats a lot and a specialist call is not cheap, it
+replaces "lean towards handing over": hand over only when a reason is
+visible in the last messages, quiet for a bare "ya" or thanks to a message
+that needs nothing or already has a handled note, for name, price and plan
+talk, and for a photo that shows nothing to do. What must not be missed is
+named as a reason: Jarvis spoken to by name without a tag, a short answer
+to its question, money spent with the amount in words, in someone else's
+bubble or missing, a photo of an order, a shopping list or an unpaid bill,
+a refund, news on a listed task; and when it cannot tell whether money was
+spent or work was given, it hands over. The router test set
+`evals/cases/example-router-cases.json` and `python -m
+jarvis.evals.router_eval render | score` measure this part without a
+model call by this program; `score` ends with exit code 1 for a missed
+case or an answer that is not exactly an allowed route, 0 for wasted calls
+alone);
+`expense_router_mentioned.md` in router_mentioned.md. The user prompt of a
+specialist (not the router's short one) gains an `<expenses>` block: this
+month's total and count, and the `max_expenses_shown` (12) entries written
+last with id, day, amount, what, payer, reference and who is owed, so the
+model can correct or cancel one and can see what is already there. Voided entries
+are not shown. A photo's `image_shows` was always part of its chat line,
+for the trigger and the recent lines, cut at `max_message_chars`; a
+receipt photo with no caption needs nothing more.
+
+**Speaking** (reply_policy.py). Expense actions follow the task table:
+not mentioned and only expense actions applied: no text, a 🧾 reaction
+(`EXPENSE_REACTION`), and a `question` is dropped when every proposed
+action was an expense action (`expense_only`): Jarvis asks about money
+only when spoken to. With no action at all, or a task action next to it,
+the task rule decides as for every business (one question is allowed), so
+there only the prompt keeps Jarvis quiet about money; a task saved in the same answer: the 📝 as before
+(one message, one reaction); a task closed in the same answer: the
+one-line ack as before; mentioned: a short text, and when the model gave
+none, "Oke, aku catat pengeluaran: Rp45.000 lakban". Mentioned, and a new
+expense was a duplicate of an earlier turn: the model's line ("Dicatat")
+is not used; code says "Sudah tercatat sebelumnya: Rp45.000 lakban.",
+after its own line about whatever else was applied. A `question` is kept.
+
+**The free route** answers clear questions with no model call, only for a
+business with the feature (rules `expenses_total`, `expenses_list`):
+"total pengeluaran <period>", "pengeluaran <period> berapa", "rekap
+pengeluaran" (this month), "list / daftar / rincian pengeluaran <period>",
+for the periods hari ini, kemarin, minggu ini (Monday to Sunday), bulan
+ini, bulan lalu. The answer is the total as Rp1.250.000 with the count,
+then one line per expense (a day or a week; at most 15, then "+N lagi"),
+or a subtotal per category, largest first, for a month total. A category,
+a person, another period or any extra word: no match, the model answers.
+
+**The owner's page** gains a tab "Pengeluaran" when a business on it has
+the feature (totals, who is still owed, the list of this month and last
+month, a "Batal" box that voids an entry and a "Sudah diganti" box that
+marks one as paid back); with none the page and its requests to Google
+are unchanged. See PAGE.md, "The expenses tab".
+
+**Elsewhere.** The detailed cost report counts a call that wrote an
+expense under "task change" (a written expense is an outcome, and so is one marked as paid back); the
+numbers of a business without expenses do not move. `AppliedAction` has
+`expense_id` and `expense` next to `task_id` and `task`, which are None for
+an expense action. The evals know the outcome word `expense` and check
+expense fields; invented cases are in `evals/cases/example-expense-cases.json`,
+written for the fixture business `tests/fixtures/expense_businesses/demo-teknik`.
+The evals also check `reimburse_to` of a new expense when a case names it,
+and a case's `expenses` may carry `reimburse_to` and `reimbursed_at`.
+
+## Photos (an opt-in feature)
+
+People post proof of payment as a picture: a bank transfer screenshot, a
+shop receipt, often forwarded and with no caption. Without this feature a
+photo with no words is stored as history and never looked at. With it,
+Jarvis reads the photo once with a small vision model, keeps a short
+description in the message's `image_shows`, and lets a receipt wake the
+normal pipeline. The Assistant already knows how to turn a receipt
+description into an expense ("Expenses"); nothing in its prompt changed.
+
+**The switch.** `"features": ["photos"]` in business.json (name
+`"expenses"` too, to have receipts written into the expense book). A
+business WITHOUT it is untouched: no picture is fetched, no model is
+called, the burst logic and every prompt are what they were
+(`tests/test_no_feature_identity.py`, and
+`test_a_business_without_the_feature_makes_no_media_request_and_no_model_call`
+in `tests/whatsapp/test_photos.py`).
+
+**Where it runs.** In the WhatsApp connection, not in the brain:
+`Connection._decide_burst` (connection.py), after the group has paused and
+before the burst is handed to `store_only` / `handle`. For each message of
+the burst that is a photo, from a member on the roster, in a business with
+the feature, not yet tried:
+
+1. *Fetch.* `Waha.download_media(url, max_bytes)` (waha.py). WAHA reports
+   the address of a picture with its own idea of its host (often
+   `http://localhost:3000/api/files/...`), so only the path and query are
+   used and asked of the configured WAHA server, with the key as a header.
+   A path that does not start with `/api/files/` is refused before any
+   request, a redirect is never followed (the key must not travel), and
+   reading stops at `caps.max_photo_bytes` (3.7 MB, a precaution: the API's own limit may count the base64 size): a larger file is not
+   kept. It is one GET: the two locks at the top of waha.py hold.
+2. *Read.* `PhotoReader.read(model, data, mime)` (jarvis/photo_reader.py),
+   one model call of the role **`photo_reader`** (settings.json:
+   `claude-haiku-5-5`, effort `low`, `max_output_tokens` 2000, because the
+   model's thinking counts against that ceiling). The fixed instruction is
+   `prompts/photo_reader.md`; the answer is strict JSON
+   `{"kind": "receipt" | "other", "text": "..."}`. The kind of picture is
+   told from its first bytes, not from what WAHA calls it; only JPEG, PNG,
+   WebP and GIF are sent.
+3. *Keep.* `text` becomes one line, a balance ("saldo 12.345.678") is
+   taken out, every account, card or phone number (NIK too) is replaced by
+   "…" with the same rule actions.py uses for expense fields
+   (`mask_long_numbers`, see "Expenses"), ONE word of at most 24 letters,
+   digits, "/", "-", "." right after the literal word "ref" keeps its
+   digits (the prompt has the model put the reference there; a second
+   number after it is masked), and the line is cut at
+   `caps.max_image_shows_chars` (400). The prompt also tells the model not
+   to copy such numbers or a balance in the first place, to write the
+   amount with dots ("Rp701.000"), and to say "uang keluar" or "uang
+   masuk" when the proof shows which way the money went; money that came
+   in is not an expense (expense_actions.md).
+
+`events.to_incoming` passes the description on as `image_shows`, so it is
+stored with the message and shown in its chat line as always.
+
+**What a reading does to the burst.** The trigger of a burst is its last
+bubble with words. For a business with the feature, a photo read as
+`receipt` counts as a bubble with words: a burst that is only a receipt
+photo is decided, and a typed line plus a receipt photo are decided once,
+with both in the chat block. A photo read as `other` stays history only;
+its few words are stored, so the model sees them as context later. Whether
+Jarvis was spoken to is decided exactly as before: a receipt is not a
+mention, so the router may answer `quiet`. In listen-only mode (`dry_run`)
+photos are read like every other decision is made.
+
+**Limits and cost.**
+- `caps.max_photo_reads_per_day` (40) per business, from its local
+  midnight, counted from the call log (`model_calls` rows with role
+  `photo_reader`, by `called_at`; a failed read counts). 0 switches
+  reading off, with no note. Over the cap a photo is not fetched.
+- The spending limits apply: the read goes through
+  `model.for_business(key)` (budget.py), is counted on the business's
+  total, and is refused at its limit or at the overall cap. A read whose
+  token counts are lost (a timeout, an unusable answer) is charged the
+  usual generous guess plus `GUESSED_IMAGE_TOKENS` (5000) for the picture.
+- Every read is a row in `model_calls` (role `photo_reader`, the message's
+  id, `at` the time of the message, `called_at` the moment of the read),
+  so the cost report, the detailed report and a recount of the spending
+  counter all see it.
+
+**When a photo is not read.** No address from WAHA, the fetch refused or
+failed, the file too large or not one of the four kinds, the model failed
+or answered nothing usable, a limit reached: the photo stays exactly what
+it was before the feature (history only, no description), the messages
+around it are decided as always, and ONE `attention` row of kind
+**`photo_unread`** is written, in Indonesian, with the message id and
+never an address. Two reasons are the same for every photo of a day ("WAHA
+gives no file", "daily limit reached"), so those are written once per
+business per day, not once per photo.
+
+**Limits per round.** The spending limit is checked before a photo is fetched. The photo reader has its own short
+time limit (`api_overrides.photo_reader` in settings.json). At most `caps.max_photo_reads_per_burst` photos are read in
+one round of the worker, and after the first failed fetch or read the rest of that round stay unread with one note,
+so a burst of photos cannot hold up the group's other messages.
+
+**Once only.** For groups whose business has the feature (and only those), the connection keeps one row per photo in its own table
+`wa_photos` (state.py): `state` `new` | `trying` | `receipt` | `other` |
+`unread`, the address until it was tried, and the description. `trying` is
+written before the fetch, so a photo is never read (and paid for) twice: a
+later round of the same burst, a second delivery, and a restart all find
+the outcome and reuse it; a row found as `trying` after a restart becomes
+`unread` with a note. The stored message in `wa_inbox` keeps its old
+shape, so an older version of the code still reads rows written by this
+one, and a photo kept before this version (no `wa_photos` row) is left
+alone. `WaMessage` (events.py) gained `media_url`, `media_mime`,
+`image_shows` and `photo_kind`; `from_dict` reads rows with fewer or more
+fields.
+
+**What is never kept.** The picture exists in memory for the one request.
+It is not written to disk, to the database or to the log, and the address
+of a picture is never logged, put in an error text or a note, or shown to
+a model.
+
+**The model client.** `ModelClient.complete` took one optional keyword,
+`images: list[tuple[str, bytes]] | None` ((kind of file, bytes)). The
+Claude client (`anthropic_client.with_images`) sends each as a base64
+`image` block before the text; a call without pictures builds the very
+request it built before (pinned in `tests/test_photo_reader.py`). The live
+client, the per-message meter and the budget wrapper pass pictures on and
+name the argument only when there are some. The Gemini client and the
+replay client refuse a picture with a clear ModelError and send nothing:
+a receipt is private data, and neither has a request shape for it. The
+scripted client records the pictures of a call under `"images"`.
+
+**Pretending.** `FakePhotoReader(script)` (photo_reader.py) answers from
+a list or a function with no model call; `Connection(..., photo_reader=)`
+takes it. In a simulator script a photo can carry
+`"photo": {"kind": "receipt", "text": "..."}`: for a business with the
+feature the description is made from it as the real reader's answer would
+be, and a photo of kind `other` with no caption is stored without being
+decided (`sim.history_only`).
+
+**Not proven yet** (needs a real WAHA and a real model; see
+docs/whatsapp-connection.md, "Photos"): whether WAHA gives an address for
+a picture at all on this tier and engine, the exact payload shape, the
+image request against the real API, how well the small model reads
+Indonesian bank screenshots, and what one photo costs.
+
 ## Prompt-size caps
 
 `settings.json` bounds what the model is shown. Stored data is never cut;
@@ -1015,6 +1458,8 @@ only the prompt is.
 - `max_open_tasks`: over it, the tasks with the nearest dates are shown.
 - `max_user_prompt_chars`: when the user part is still too long, the oldest
   chat lines are left out first (never the trigger), then fewer tasks.
+- `max_expenses_shown`: the latest recorded expenses in the `<expenses>` block
+  (only a business with the expenses feature has that block).
 - `max_knowledge_chars`: knowledge documents, left out whole (see SOP expert).
 - `max_search_results`, `max_search_result_chars`: web results shown to
   the answer step.
@@ -1051,6 +1496,10 @@ The connection is a thin adapter around the two calls above. Its contract:
   then counts a mention or a reply-to-Jarvis in any of those bubbles (see
   "Bursts"). A single message is a burst of one: just `handle`. Delivering
   a message twice is safe.
+- **Photos.** For a business with the `photos` feature the connection reads
+  a photo before the burst is decided and passes what it shows as
+  `image_shows`; a photo read as a receipt is the trigger like a bubble
+  with words (see "Photos"). The brain itself never fetches or sees a picture.
 - **Jarvis's own sent messages come back** from WhatsApp like any other
   message. Pass them through `handle` with a Jarvis sender id (one of the
   business's `jarvis.ids`). They are stored (so later prompts show what

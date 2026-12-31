@@ -17,6 +17,14 @@ The business folders are read from --businesses, else from the default place
 (see jarvis/locations.py): the environment variable JARVIS_BUSINESSES_DIR,
 else <root>/private/businesses when it exists, else <root>/businesses.
 
+A photo in a script can pretend to have been read, for a business with the
+"photos" feature: {"from": "Rini", "type": "photo", "photo": {"kind":
+"receipt", "text": "bukti transfer BCA, Rp250.000, ..."}}. The fake reader
+(jarvis/photo_reader.py) turns that into the photo's description exactly
+as the real reader's answer would be (one line, long numbers masked), and
+a photo of kind "other" with no caption is stored without being decided,
+as on WhatsApp. No picture and no model is involved.
+
 The chat happens in the first group of the only business there is. With
 several businesses, say which: --business <key> or --group <group id>.
 """
@@ -33,6 +41,8 @@ from typing import Any
 from jarvis import locations
 from jarvis.context import RegistryError
 from jarvis.models import ReplayClient, ScriptedClient
+from jarvis.money import rupiah
+from jarvis.photo_reader import FakePhotoReader
 from jarvis.pipeline import Jarvis
 from jarvis.settings import load_settings
 from jarvis.types import IncomingMessage, Result
@@ -112,13 +122,35 @@ def make_message(j: Jarvis, group_id: str, entry: dict, now: datetime, message_i
             sent_at -= timedelta(days=1)  # "23.50" in a chat read at 00.10 was yesterday
     kind = entry.get("type", "text")
     text = entry.get("transcript") if kind == "voice" and entry.get("transcript") else entry.get("text", "")
+    shows = entry.get("image_shows")
+    reading = pretend_reading(business, entry, int(j.settings.caps["max_image_shows_chars"]))
+    if reading is not None and not shows:
+        shows = reading.text
     return IncomingMessage(
         group_id=group_id, sender_id=business.id_for_name(entry["from"]), sender_name=entry["from"],
         sent_at=sent_at, message_id=message_id, kind=kind, text=text or "",
-        image_shows=entry.get("image_shows"), reply_to=entry.get("reply_to"),
+        image_shows=shows, reply_to=entry.get("reply_to"),
         mentions_jarvis=_mentions(business, text or "", entry.get("mentions", [])),
         forwarded=bool(entry.get("forwarded", False)),
     )
+
+
+def pretend_reading(business, entry: dict, max_chars: int):
+    """What the fake photo reader makes of a script entry's "photo" (see the
+    top of this file), or None: not a photo, nothing scripted, or a
+    business without the "photos" feature, where photos are never read."""
+    scripted = entry.get("photo")
+    if entry.get("type") != "photo" or not isinstance(scripted, dict) or "photos" not in business.features:
+        return None
+    return FakePhotoReader([scripted], max_chars).read(None, b"", None)
+
+
+def history_only(j: Jarvis, group_id: str, entry: dict) -> bool:
+    """Would the WhatsApp connection store this entry without deciding it?
+    Only said for a photo the fake reader read: one that is no proof of
+    payment and has no caption. Everything else is played as before."""
+    reading = pretend_reading(_business_of(j, group_id), entry, int(j.settings.caps["max_image_shows_chars"]))
+    return reading is not None and reading.kind != "receipt" and not str(entry.get("text") or "").strip()
 
 
 def messages_from_script(j: Jarvis, data: dict) -> list[IncomingMessage]:
@@ -132,15 +164,28 @@ def messages_from_script(j: Jarvis, data: dict) -> list[IncomingMessage]:
             for n, entry in enumerate(data["chat"], start=1)]
 
 
-def play(j: Jarvis, msg: IncomingMessage) -> Result:
-    """Handle one message and print what happened."""
+def play(j: Jarvis, msg: IncomingMessage, store_only: bool = False) -> Result:
+    """Handle one message and print what happened. `store_only`: keep it as
+    history without deciding (a photo that is no proof of payment)."""
     local = msg.sent_at
-    print(f"[{local:%H.%M}] {msg.sender_name}: {msg.text or '(' + msg.kind + ')'}")
+    shown = f"({msg.kind}{': ' + msg.image_shows if msg.image_shows else ''})"
+    print(f"[{local:%H.%M}] {msg.sender_name}: {msg.text or shown}")
+    if store_only:
+        result = j.store_only(msg)
+        print("   -> stored as history only (a photo that is not a proof of payment)")
+        return result
     result = j.handle(msg)
     how = f"handled by {result.route}" if result.status == "handled" else result.status
     print(f"   -> {how} · model calls: {result.model_calls} · tokens in/out: "
           f"{result.input_tokens}/{result.output_tokens}")
     for a in result.actions:
+        if a.expense is not None:  # an expense action has no task
+            e = a.expense
+            print(f"      + {a.type} {e.id} \"{e.what}\" {rupiah(e.amount)} on {e.spent_on}"
+                  f" paid_by={e.paid_by} status={e.status}"
+                  + (f" owed_to={e.reimburse_to}" if e.reimburse_to else "")
+                  + (" (paid back)" if e.reimbursed_at else ""))
+            continue
         t = a.task
         items = ", ".join(f"{i['name']} {i.get('qty') or ''} {i.get('unit') or ''}".strip() for i in t.items)
         print(f"      + {a.type} {t.id} \"{t.name}\" owner={t.owner} due={t.deadline}"
@@ -222,8 +267,8 @@ def main(argv: list[str] | None = None) -> int:
     group_id = args.group or data.get("group") or default_group(j, args.business or data.get("business"))
     if args.script:
         data["group"] = group_id
-        for msg in messages_from_script(j, data):
-            play(j, msg)
+        for msg, entry in zip(messages_from_script(j, data), data["chat"]):
+            play(j, msg, store_only=history_only(j, group_id, entry))
     if args.interactive:
         print("Type  Name: message . Other commands: /tasks, /quit")
         for line in sys.stdin:

@@ -32,14 +32,24 @@ class ScriptedClient:
         self._replies = replies
         self.calls: list[dict[str, Any]] = []
 
-    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any],
+                 images: list[tuple[str, bytes]] | None = None) -> ModelReply:
         self.calls.append({"role": role, "system": system, "user": user, "schema": schema})
+        if images:  # only a call with pictures has this key, so every other call looks as it always did
+            self.calls[-1]["images"] = list(images)
         if callable(self._replies):
             return _as_reply(self._replies(role, system, user, schema))
         index = len(self.calls) - 1
         if index >= len(self._replies):
             raise ModelError("ScriptedClient has no more replies")
         return _as_reply(self._replies[index])
+
+
+def no_pictures(who: str) -> ModelError:
+    """The refusal of a client that cannot send pictures. Nothing was sent, so nothing was billed."""
+    err = ModelError(f"{who} cannot send pictures to a model: the call was not made")
+    err.maybe_billed = False
+    return err
 
 
 def replay_key(role: str, system: str, user: str) -> str:
@@ -54,7 +64,11 @@ class ReplayClient:
     def __init__(self, folder: Path | str):
         self.folder = Path(folder)
 
-    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any],
+                 images: list[tuple[str, bytes]] | None = None) -> ModelReply:
+        if images:
+            # A stored reply is found by the text of its prompt; a picture is not part of that.
+            raise no_pictures("the replay client")
         key = replay_key(role, system, user)
         reply_path = self.folder / f"{key}.reply.json"
         if not reply_path.exists():

@@ -100,3 +100,40 @@ def test_a_mistyped_businesses_folder_is_a_clear_error_not_a_traceback(root, mon
         sim.build(root, ":memory:", "scripted")
     with pytest.raises(SystemExit, match="folder not found.*bussineses.*JARVIS_BUSINESSES_DIR"):
         sim.main(["--tasks", "--db", ":memory:", "--root", str(root)])
+
+
+# --- photos: the simulator pretends a photo was read ---------------------------------
+def test_a_script_can_pretend_a_photo_was_read_for_a_business_with_the_feature(root, tmp_path, capsys):
+    from tests.conftest import TEKNIK
+    import shutil
+    folder = tmp_path / "with-photos"
+    shutil.copytree(TEKNIK, folder)
+    path = folder / "demo-teknik" / "business.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["features"] = ["expenses", "photos"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    j = sim.build(root, ":memory:", "scripted", folder)
+    group = sim.default_group(j)
+    receipt = {"from": "Rini", "type": "photo", "id": "p1",
+               "photo": {"kind": "receipt", "text": "bukti transfer BCA,\n Rp250.000, rek 0091234567, ref 884120077"}}
+    wall = {"from": "Rini", "type": "photo", "id": "p2", "photo": {"kind": "other", "text": "foto kamera di dinding"}}
+    captioned = {**wall, "id": "p3", "text": "sudah terpasang"}
+    a, b, c = sim.messages_from_script(j, {"group": group, "chat": [receipt, wall, captioned]})
+    assert a.image_shows == "bukti transfer BCA, Rp250.000, rek …, ref 884120077", "tidied like the real reader's answer"
+    assert (a.kind, a.text, b.image_shows) == ("photo", "", "foto kamera di dinding")
+    # A receipt is decided; a photo of something else with no caption is history only, as on WhatsApp.
+    assert [sim.history_only(j, group, e) for e in (receipt, wall, captioned)] == [False, True, False]
+    sim.play(j, a)
+    sim.play(j, b, store_only=True)
+    out = capsys.readouterr().out
+    assert "(photo: bukti transfer BCA" in out and "history only" in out
+    bs = j.store.for_business("demo-teknik")
+    assert [call["role"] for call in j.model.calls] == ["router"], "only the receipt reached the brain"
+    assert bs.message(group, "p2")["image_shows"] == "foto kamera di dinding"
+
+
+def test_without_the_feature_a_scripted_photo_reading_is_ignored(root):
+    j = sim.build(root, ":memory:", "scripted", FIXTURES)
+    entry = {"from": "Tia", "type": "photo", "photo": {"kind": "receipt", "text": "struk toko, Rp45.000"}}
+    (msg,) = sim.messages_from_script(j, {"group": TOKO_GROUP, "chat": [entry]})
+    assert msg.image_shows is None and not sim.history_only(j, TOKO_GROUP, entry)

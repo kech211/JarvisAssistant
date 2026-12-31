@@ -1,6 +1,14 @@
 # Run from the repository folder:  docker compose -f deploy/docker-compose.yml up -d --build
 # This starts ONE new container. It publishes no port and changes nothing
 # about WAHA or n8n; it only calls WAHA at the address given in .env.
+#
+# Every setting comes from ../.env (env_file), also the optional ones in
+# deploy/env.example such as JARVIS_BUSINESS_NAMES. They get no line of
+# their own under "environment": such a line would win over .env and empty
+# the setting. JARVIS_BUNDLE_FILE is read by `serve` only (the panel
+# install, deploy/docker-compose.hostinger.yml); this file starts `run`
+# and reads the business folders from ../local/businesses, so it has no
+# use for a sealed file.
 services:
   jarvis:
     build:

@@ -92,7 +92,7 @@ One JSON object with `actions` (possibly empty) and `reply`.
 
 {{task_actions}}
 
-`reply` has `kind` ("none", "ack", "question", "answer") and `text` (empty for "none").
+`reply` has `kind` ("none", "ack", "question", "answer") and `text` (empty for "none").{{expense_actions}}
 
 ## Examples
 

@@ -12,6 +12,11 @@ How an edit is judged, per task and per field:
 
 Every saved edit goes through the same store call the chat uses, so it gets
 a history line and can be undone like any other change.
+
+The expenses tab has rows of a second kind, with up to two blue cells:
+"Batal", which voids the expense, and "Sudah diganti", which marks it as
+paid back to the member who is owed it. They are told apart by the tag's
+kind and judged by the same three rules (see `_apply_expense`).
 """
 
 from __future__ import annotations
@@ -24,7 +29,9 @@ from typing import Any
 
 from jarvis.context import Business, Registry
 from jarvis.page.config import WORDS
-from jarvis.page.model import BUSINESS_COL, COLUMNS, TASK_COL, RowTag, TAG_COL, Value
+from jarvis.page.expenses import base_of, keeps_expenses, label_of
+from jarvis.page.model import (BUSINESS_COL, COLUMNS, EXPENSE_COLUMNS, E_BUSINESS, E_BUSINESS_BEFORE, E_ID, TASK_COL,
+                               RowTag, TAG_COL, Value)
 from jarvis.page.sheet import Grid
 from jarvis.store import BusinessStore, Store
 from jarvis.types import Task
@@ -152,12 +159,38 @@ def task_rows(seen: Grid, names: dict[str, str]) -> dict[tuple[str, str], list[t
     for rows in seen.values():
         for row in rows:
             tag = RowTag.parse(row[TAG_COL]) if row else None
-            if tag is None:
+            if tag is None or tag.kind != "task":
                 continue
             cells = list(row) + [""] * (COLUMNS - len(row))
             shown_task = cells[TASK_COL] if isinstance(cells[TASK_COL], str) else ""
             if tag.business in names and (cells[BUSINESS_COL] != names[tag.business]
                                           or not shown_task.startswith(tag.task_id + " ")):
+                continue
+            found.setdefault((tag.business, tag.task_id), []).append((tag, cells))
+    return found
+
+
+def expense_rows(seen: Grid, names: dict[str, str]) -> dict[tuple[str, str], list[tuple[RowTag, list[Value]]]]:
+    """Every expense row on the page, grouped by (business, expense).
+
+    As for task rows, tag and visible cells must agree: the ID cell must
+    show the tag's expense, and when the page shows more than one business
+    the business cell must show the tag's business. A row that fails is
+    skipped (and redrawn), so one expense's tick can never void another.
+    A row drawn before the reimbursement columns existed has its business
+    two cells further left; its tag says which layout it was drawn in.
+    """
+    found: dict[tuple[str, str], list[tuple[RowTag, list[Value]]]] = {}
+    for rows in seen.values():
+        for row in rows:
+            tag = RowTag.parse(row[TAG_COL]) if row else None
+            if tag is None or tag.kind != "expense":
+                continue
+            cells = list(row) + [""] * (EXPENSE_COLUMNS - len(row))
+            if cells[E_ID] != tag.task_id:
+                continue
+            business_col = E_BUSINESS if "cols" in tag.base else E_BUSINESS_BEFORE
+            if tag.business in names and len(names) > 1 and cells[business_col] != names[tag.business]:
                 continue
             found.setdefault((tag.business, tag.task_id), []).append((tag, cells))
     return found
@@ -292,14 +325,95 @@ def _apply_task(business: Business, bs: BusinessStore, task_id: str, rows: list[
                         for k, v in changes.items()]
 
 
+def _as_drawn(bs: BusinessStore, expense: Any, tag: RowTag) -> bool:
+    """True when the expense is still what the owner was looking at when he
+    ticked: nothing but this page, from this very drawing, changed it since
+    the row was drawn. (The page's own save counts as "not changed": when
+    the redraw after it failed, the old row is still on the screen, and a
+    second tick on it is not a clash with the chat.)"""
+    drawn = {"status": tag.base.get("status"), "at": tag.base.get("at")}
+    if base_of(expense) == drawn:
+        return True
+    for line in reversed(bs.expense_history(expense.id)):
+        if line["source_message_id"] == f"page:{tag.draw_id}":
+            continue
+        after = line["after"] or {}
+        return {"status": after.get("status"), "at": after.get("updated_at")} == drawn
+    return False
+
+
+def _apply_expense(business: Business, bs: BusinessStore, expense_id: str, rows: list[tuple[RowTag, list[Value]]],
+                   now: datetime, w: dict, notes: _Notes, outcome: Outcome) -> None:
+    """The two boxes of one expense, "Batal" and "Sudah diganti", each
+    judged like a task edit:
+    - the store already holds what the tick asks for (void already; paid
+      back already; by the chat, or by this page a round ago)          -> nothing to do
+    - the expense is still what the owner was looking at               -> it is voided, or
+      marked as paid back at this moment
+    - the expense was changed in the chat since the row was drawn      -> the store stays,
+      and the owner is told. He may be voiding (or paying back) an amount that is no longer there.
+    "Batal" is judged first, and a void expense is owed to nobody, so a
+    row with both boxes ticked is voided and nothing more.
+    Neither is undone from the page: unticking a saved tick does nothing
+    (a void cannot be undone in the chat either; "paid back" can)."""
+    draw_id = rows[0][0].draw_id
+    expense = bs.get_expense(expense_id)
+    label = label_of(expense) if expense is not None else expense_id
+    asked: dict[str, RowTag] = {}  # meaning -> the first row that asks for it
+    for tag, cells in rows:
+        for col, meaning in tag.fields.items():
+            if _same(cells[col], tag.drawn.get(col, "")):
+                continue
+            try:
+                if _tick(cells[col]):
+                    asked.setdefault(meaning, tag)
+            except Refused as no:
+                notes.add("page_rejected_edit", w[no.key].format(task=label, business=business.name,
+                                                                 field=w["f_" + meaning], **no.details), tag.draw_id)
+    if not asked:
+        return
+    if expense is None:  # said only when a tick was asked for: a row left alone needs no note
+        notes.add("page_rejected_edit", w["exp_gone"].format(expense=expense_id), draw_id)
+        return
+    if expense.status == "void":
+        return
+    at, by, mark = now.isoformat(timespec="seconds"), page_actor(business), f"page:{draw_id}"
+    if "void" in asked:
+        if not _as_drawn(bs, expense, asked["void"]):
+            notes.add("page_conflict", w["exp_conflict"].format(expense=label), asked["void"].draw_id)
+            return
+        after = copy.deepcopy(expense)
+        after.status = "void"
+        bs.change_expense(expense, after, action="void_expense", by=by, at=at, source_message_id=mark)
+        outcome.applied.append({"business": business.key, "expense_id": expense_id, "field": "status",
+                                "value": "void"})
+        return
+    if expense.reimbursed_at:
+        return
+    if not _as_drawn(bs, expense, asked["reimbursed"]):
+        notes.add("page_conflict", w["exp_conflict_reimbursed"].format(expense=label), asked["reimbursed"].draw_id)
+        return
+    if not expense.reimburse_to:  # cannot happen on a row drawn with the box, but never mark a debt nobody has
+        return
+    after = copy.deepcopy(expense)
+    after.reimbursed_at = at
+    bs.change_expense(expense, after, action="reimburse_expense", by=by, at=at, source_message_id=mark)
+    outcome.applied.append({"business": business.key, "expense_id": expense_id, "field": "reimbursed_at",
+                            "value": at})
+
+
 def apply_edits(registry: Registry, store: Store, seen: Grid, now: datetime, w: dict) -> Outcome:
     """Save every usable edit found on the page. Safe to run twice on the same page."""
     outcome = Outcome()
     known = {b.key: b for b in registry.all()}
+    names = {k: b.name for k, b in known.items()}
     at = now.isoformat(timespec="seconds")
-    for (business_key, task_id), rows in task_rows(seen, {k: b.name for k, b in known.items()}).items():
+    found = [(_apply_task, key, rows) for key, rows in task_rows(seen, names).items()]
+    if any(keeps_expenses(b) for b in known.values()):  # with no expense book anywhere, nothing more is looked for
+        found += [(_apply_expense, key, rows) for key, rows in expense_rows(seen, names).items()]
+    for apply, (business_key, task_id), rows in found:
         business = known.get(business_key)
-        if business is None:
+        if business is None or (apply is _apply_expense and not keeps_expenses(business)):
             outcome.rejected.append(f"row for unknown business {business_key!r} ignored")
             continue
         # From here on only this business's store and members are in reach.
@@ -309,7 +423,7 @@ def apply_edits(registry: Registry, store: Store, seen: Grid, now: datetime, w: 
             # Reading the task and saving it happen in one transaction, so a
             # change from the chat cannot slip in between and be overwritten.
             with bs.transaction():
-                _apply_task(business, bs, task_id, rows, now, w, notes, outcome)
+                apply(business, bs, task_id, rows, now, w, notes, outcome)
         except sqlite3.OperationalError as busy:
             # The chat side was writing at that moment. Nothing was saved and
             # the edit stays on the page (the sync does not redraw this round),

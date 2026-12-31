@@ -7,6 +7,11 @@ Tables (all start with wa_ so they never clash with the brain's tables):
 - wa_status: small key/value notes behind the "is Jarvis connected?" signal.
 - wa_gaps: stretches of time in which Jarvis was not listening, until they
   have been reported to the owner.
+- wa_photos: one row per photo message of a group whose business has its
+  photos read (no other group ever gets a row): where WAHA says its picture
+  can be fetched, until the photo was looked at, and what became of reading it. Kept apart from wa_inbox so that
+  the stored message keeps the shape every version of this code can read.
+  The picture itself is never stored, here or anywhere.
 
 The listener thread and the worker each open their own State.
 """
@@ -15,7 +20,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -32,7 +38,21 @@ CREATE TABLE IF NOT EXISTS wa_sends (
   not_before REAL NOT NULL, sent_at REAL, closed_at REAL, note TEXT);
 CREATE TABLE IF NOT EXISTS wa_status (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS wa_gaps (id INTEGER PRIMARY KEY, started REAL NOT NULL, ended REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS wa_photos (
+  group_id TEXT NOT NULL, short_id TEXT NOT NULL, url TEXT, mime TEXT,
+  state TEXT NOT NULL DEFAULT 'new', shows TEXT, tried_at REAL,
+  PRIMARY KEY (group_id, short_id));
 """
+
+# What can become of a photo (wa_photos.state). A photo is tried ONCE: every state but "new" is final.
+#   new      not looked at yet
+#   trying   being fetched or read this very moment (found after a restart: the program stopped in the middle)
+#   receipt  read: a proof of payment; `shows` holds the description
+#   other    read: something else; `shows` holds a few words
+#   unread   not read (no address, too large, a failure, a limit); it stays history only
+PHOTO_READ = ("receipt", "other")
+# The fields of a message that live in wa_photos, not in the stored message.
+PHOTO_FIELDS = ("media_url", "media_mime", "image_shows", "photo_kind")
 
 # The brain creates its outbox itself; this copy of its definition only makes
 # the status check work when it is asked before the brain ever ran.
@@ -80,12 +100,27 @@ class State:
         return [dict(r) for r in self._conn.execute(sql, tuple(args)).fetchall()]
 
     # --- inbox -------------------------------------------------------------
-    def add_inbox(self, msg: WaMessage, now: float) -> bool:
-        """Keep a message. False when it was already here (WAHA delivered it twice)."""
-        cursor = self._conn.execute(
-            "INSERT OR IGNORE INTO wa_inbox (group_id, short_id, full_id, received_at, message) VALUES (?,?,?,?,?)",
-            (msg.group_id, msg.short_id, msg.full_id, now, json.dumps(msg.as_dict(), ensure_ascii=True)))
-        return cursor.rowcount == 1
+    def add_inbox(self, msg: WaMessage, now: float, photo: bool = False) -> bool:
+        """Keep a message. False when it was already here (WAHA delivered it twice).
+        `photo`: this group's business has its photos read, so the address
+        of a picture is kept (wa_photos) until the photo was looked at.
+        Without it nothing about the picture is written anywhere."""
+        stored = {key: value for key, value in msg.as_dict().items() if key not in PHOTO_FIELDS}
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")  # the message and the note about its picture are kept together
+        try:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO wa_inbox (group_id, short_id, full_id, received_at, message) VALUES (?,?,?,?,?)",
+                (msg.group_id, msg.short_id, msg.full_id, now, json.dumps(stored, ensure_ascii=True)))
+            new = cursor.rowcount == 1
+            if new and photo and msg.kind == "photo":
+                conn.execute("INSERT OR IGNORE INTO wa_photos (group_id, short_id, url, mime) VALUES (?,?,?,?)",
+                             (msg.group_id, msg.short_id, msg.media_url, msg.media_mime))
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        return new
 
     def due_inbox(self, now: float, quiet: float) -> list[dict[str, Any]]:
         """Messages ready to be decided: the group has paused for `quiet`
@@ -95,8 +130,55 @@ class State:
             " (SELECT MAX(received_at) FROM wa_inbox WHERE group_id=i.group_id) <= ? OR i.received_at <= ?)"
             " ORDER BY i.id", (now - quiet, now - 5 * quiet))
         for row in rows:
-            row["message"] = WaMessage.from_dict(json.loads(row["message"]))
+            msg = WaMessage.from_dict(json.loads(row["message"]))
+            # A photo of a group whose photos are not read, or one kept by an older version, has no
+            # wa_photos row: `photo` is None and it is left alone.
+            row["photo"] = photo = self.photo(msg.group_id, msg.short_id) if msg.kind == "photo" else None
+            if photo is not None:
+                read = photo["state"] in PHOTO_READ
+                msg = replace(msg, media_url=photo["url"], media_mime=photo["mime"],
+                              image_shows=photo["shows"] if read else None,
+                              photo_kind=photo["state"] if read else "")
+            row["message"] = msg
         return rows
+
+    # --- photos ------------------------------------------------------------
+    def photo(self, group_id: str, short_id: str) -> dict[str, Any] | None:
+        rows = self._rows("SELECT * FROM wa_photos WHERE group_id=? AND short_id=?", (group_id, short_id))
+        return rows[0] if rows else None
+
+    def photo_trying(self, group_id: str, short_id: str, now: float) -> None:
+        """Written BEFORE the picture is fetched, so that a crash in the
+        middle can never lead to the same photo being read (and paid for) twice."""
+        self._conn.execute("UPDATE wa_photos SET state='trying', tried_at=? WHERE group_id=? AND short_id=?",
+                           (now, group_id, short_id))
+
+    def photo_done(self, group_id: str, short_id: str, state: str, shows: str | None = None) -> None:
+        """The final word on a photo. The address is dropped: it is never needed again."""
+        self._conn.execute("UPDATE wa_photos SET state=?, shows=?, url=NULL WHERE group_id=? AND short_id=?",
+                           (state, shows, group_id, short_id))
+
+    def forget_photo_addresses(self, keep_groups: Iterable[str]) -> int:
+        """Drop every stored address of a picture outside `keep_groups` (the
+        groups whose photos are read). An earlier version kept the address
+        for every photo of every group; nobody will ever fetch those."""
+        keep = list(keep_groups)
+        marks = ",".join("?" * len(keep))
+        return self._conn.execute(
+            f"UPDATE wa_photos SET url=NULL WHERE url IS NOT NULL AND group_id NOT IN ({marks})", keep).rowcount
+
+    def photo_reads_between(self, business: str, start: datetime, end: datetime) -> int:
+        """How many photo reads this business made from `start` up to, not
+        including, `end`: the "photo_reader" rows of the brain's call log,
+        by the moment each call was made. A failed read counts too."""
+        try:
+            return self._rows("SELECT COUNT(*) AS n FROM model_calls WHERE business=? AND role='photo_reader'"
+                              " AND datetime(called_at)>=datetime(?) AND datetime(called_at)<datetime(?)",
+                              (business, _utc(start), _utc(end)))[0]["n"]
+        except sqlite3.OperationalError as err:
+            if "no such table" not in str(err):
+                raise
+            return 0  # the brain has not made its call log yet: nothing was read
 
     def finish_inbox(self, inbox_id: int, state: str = "done") -> None:
         self._conn.execute("UPDATE wa_inbox SET state=? WHERE id=?", (state, inbox_id))
@@ -219,6 +301,10 @@ class State:
     def status(self) -> dict[str, Any]:
         return {r["key"]: (None if r["value"] is None else json.loads(r["value"]))
                 for r in self._rows("SELECT key, value FROM wa_status")}
+
+
+def _utc(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
 def parse_time(text: str | None) -> float | None:

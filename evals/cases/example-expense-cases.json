@@ -1,0 +1,545 @@
+{
+ "version": 1,
+ "business": "Demo Teknik Pendingin",
+ "business_key": "demo-teknik",
+ "group": "Demo Teknik Staff",
+ "timezone": "Asia/Makassar (WITA, +08:00)",
+ "about": "Example cases for the expense book. Everything here is made up. They are written for the pretend business in tests/fixtures/expense_businesses/demo-teknik, the only tracked business with \"features\": [\"expenses\"]. Run them with: python -m jarvis.evals --cases evals/cases/example-expense-cases.json --businesses tests/fixtures/expense_businesses. Copy this file next to the understanding test of a real business that keeps an expense book.",
+ "members": [
+  {
+   "name": "Bayu",
+   "role": "owner, in the field"
+  },
+  {
+   "name": "Rini",
+   "role": "purchasing and marketing"
+  },
+  {
+   "name": "Joko",
+   "role": "systems and finance"
+  },
+  {
+   "name": "Jarvis",
+   "role": "the agent under test"
+  }
+ ],
+ "how_to_read": {
+  "input": "As in example-cases.json, plus 'expenses': what is already in the expense book at that moment, in id order (E1, E2, ...). An entry may carry 'reimburse_to' (the member who is owed it back) and 'reimbursed_at' (when it was paid back).",
+  "outcome": "expense | new_task | update | done | ask | answer | quiet. 'expense' = only the expense book changed. A closed task wins ('done'), then a new task ('new_task').",
+  "actions": "The task actions, and new_expense, update_expense (with 'expense_id' and 'changes'), void_expense (with 'expense_id'), reimburse_expense (with 'expense_id', one per entry that was paid back). All listed actions must happen and no others."
+ },
+ "grading": {
+  "expense.amount": "exact, in whole Rupiah. A new expense is matched to a written one by its amount.",
+  "expense.spent_on / paid_by / category / method / ref / paid_to / reimburse_to": "exact, only when the case names the field",
+  "expense.what_keywords": "every word must appear in 'what' (any letter case)",
+  "update_expense.changes": "each named field must be what the expense holds afterwards",
+  "everything else": "as in example-cases.json"
+ },
+ "handlers": {
+  "assistant": "Keeps the task list and the expense book.",
+  "null": "Nobody answers (quiet)."
+ },
+ "cases": [
+  {
+   "id": "X01",
+   "title": "A typed purchase nobody addressed to Jarvis",
+   "tags": [
+    "expense",
+    "typed"
+   ],
+   "now": "2027-03-02T10:15:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "10.15",
+     "from": "Joko",
+     "type": "text",
+     "text": "barusan isi solar genset 85rb"
+    }
+   ],
+   "expected": {
+    "outcome": "expense",
+    "actions": [
+     {
+      "type": "new_expense",
+      "expense": {
+       "amount": 85000,
+       "spent_on": "2027-03-02",
+       "paid_by": "Joko",
+       "what_keywords": [
+        "solar"
+       ]
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": "Money left, the amount is stated. Recorded silently; the program adds the reaction.",
+   "source": "invented",
+   "status": "decided"
+  },
+  {
+   "id": "X02",
+   "title": "Told to Jarvis, a decimal in juta, paid the day before",
+   "tags": [
+    "expense",
+    "amount-forms",
+    "mention"
+   ],
+   "now": "2027-03-02T09:05:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "09.05",
+     "from": "Rini",
+     "type": "text",
+     "text": "@Jarvis kemarin ongkos tukang angkut unit 1,2jt, udah kubayar tunai",
+     "mentions": [
+      "Jarvis"
+     ]
+    }
+   ],
+   "expected": {
+    "outcome": "expense",
+    "actions": [
+     {
+      "type": "new_expense",
+      "expense": {
+       "amount": 1200000,
+       "spent_on": "2027-03-01",
+       "paid_by": "Rini",
+       "method": "tunai"
+      }
+     }
+    ],
+    "reply": {
+     "kind": "ack",
+     "must_include": [
+      "1.200.000"
+     ],
+     "should_convey": "It recorded Rp1.200.000 for the porters.",
+     "example": "Dicatat ya Kak, Rp1.200.000 ongkos tukang angkut 🧾"
+    },
+    "handler": "assistant"
+   },
+   "why": "1,2jt is 1200000. 'kemarin' is the day before today. Addressed, so one short line.",
+   "source": "invented",
+   "status": "decided"
+  },
+  {
+   "id": "X03",
+   "title": "A transfer proof photo with no caption",
+   "tags": [
+    "expense",
+    "photo"
+   ],
+   "now": "2027-03-02T14:40:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "14.40",
+     "from": "Joko",
+     "type": "photo",
+     "text": "",
+     "image_shows": "bukti transfer bank, nominal Rp2.350.000, penerima Toko Sumber Dingin, 2 Maret 2027, nomor referensi 5512009431, rekening tujuan 7730xxxxxx"
+    }
+   ],
+   "expected": {
+    "outcome": "expense",
+    "actions": [
+     {
+      "type": "new_expense",
+      "expense": {
+       "amount": 2350000,
+       "spent_on": "2027-03-02",
+       "ref": "5512009431",
+       "method": "transfer",
+       "paid_by": "Joko"
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": "Everything is in the description of the photo. The reference is kept so a second forward is seen; the account number is not copied anywhere.",
+   "source": "invented",
+   "status": "decided"
+  },
+  {
+   "id": "X04",
+   "title": "A price being discussed is not an expense",
+   "tags": [
+    "not-expense",
+    "chatter"
+   ],
+   "now": "2027-03-02T11:00:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "10.58",
+     "from": "Bayu",
+     "type": "text",
+     "text": "freon R32 sekarang pasarannya berapa ya per tabung"
+    },
+    {
+     "time": "11.00",
+     "from": "Rini",
+     "type": "text",
+     "text": "minggu lalu ditawarin 1,4jt pak, belum termasuk ongkir"
+    }
+   ],
+   "expected": {
+    "outcome": "quiet",
+    "actions": [],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": null
+   },
+   "why": "A quoted price. Nothing was paid.",
+   "source": "invented",
+   "status": "decided"
+  },
+  {
+   "id": "X05",
+   "title": "A correction of the amount just recorded",
+   "tags": [
+    "expense",
+    "correction"
+   ],
+   "now": "2027-03-02T10:20:00+08:00",
+   "open_tasks": [],
+   "expenses": [
+    {
+     "id": "E1",
+     "spent_on": "2027-03-01",
+     "amount": 90000,
+     "what": "makan siang tim",
+     "paid_by": "Bayu"
+    },
+    {
+     "id": "E2",
+     "spent_on": "2027-03-02",
+     "amount": 250000,
+     "what": "kabel power 20 m",
+     "paid_by": "Rini"
+    }
+   ],
+   "chat": [
+    {
+     "time": "10.12",
+     "from": "Rini",
+     "type": "text",
+     "text": "kabel power 20 m 250rb ya"
+    },
+    {
+     "time": "10.20",
+     "from": "Rini",
+     "type": "text",
+     "text": "eh keliru, kabelnya 275rb bukan 250"
+    }
+   ],
+   "expected": {
+    "outcome": "expense",
+    "actions": [
+     {
+      "type": "update_expense",
+      "expense_id": "E2",
+      "changes": {
+       "amount": 275000
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": "The latest matching entry is corrected. No second entry.",
+   "source": "invented",
+   "status": "decided"
+  },
+  {
+   "id": "X06",
+   "title": "One message, three purchases, each with its own amount",
+   "tags": [
+    "expense",
+    "list"
+   ],
+   "now": "2027-03-03T16:30:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "16.30",
+     "from": "Rini",
+     "type": "text",
+     "text": "belanja sore ini:\nbracket outdoor 2 set 180rb\nisolasi pipa 65rb\ndynabolt 1 dus 40rb"
+    }
+   ],
+   "expected": {
+    "outcome": "expense",
+    "actions": [
+     {
+      "type": "new_expense",
+      "expense": {
+       "amount": 180000,
+       "what_keywords": [
+        "bracket"
+       ]
+      }
+     },
+     {
+      "type": "new_expense",
+      "expense": {
+       "amount": 65000
+      }
+     },
+     {
+      "type": "new_expense",
+      "expense": {
+       "amount": 40000
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": "Every line has its own amount: one expense per line.",
+   "source": "invented",
+   "status": "decided"
+  },
+  {
+   "id": "X07",
+   "title": "The purchase was a task: close it and record the money",
+   "tags": [
+    "expense",
+    "done"
+   ],
+   "now": "2027-03-03T13:10:00+08:00",
+   "open_tasks": [
+    {
+     "id": "T1",
+     "name": "Beli pipa tembaga 10 m",
+     "owner": "Rini",
+     "deadline": "2027-03-03",
+     "items": [],
+     "status": "open"
+    }
+   ],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "13.10",
+     "from": "Rini",
+     "type": "text",
+     "text": "pipa tembaganya udah kebeli ya pak, habis 640rb"
+    }
+   ],
+   "expected": {
+    "outcome": "done",
+    "actions": [
+     {
+      "type": "done_task",
+      "task_id": "T1"
+     },
+     {
+      "type": "new_expense",
+      "expense": {
+       "amount": 640000,
+       "paid_by": "Rini",
+       "what_keywords": [
+        "pipa"
+       ]
+      }
+     }
+    ],
+    "reply": {
+     "kind": "ack"
+    },
+    "handler": "assistant"
+   },
+   "why": "Both are really there: the errand is finished and money left.",
+   "source": "invented",
+   "status": "decided"
+  },
+  {
+   "id": "X08",
+   "title": "A shopping list for later is a task, not an expense",
+   "tags": [
+    "not-expense",
+    "new_task"
+   ],
+   "now": "2027-03-02T08:30:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "08.29",
+     "from": "Bayu",
+     "type": "text",
+     "text": "rin besok tolong belikan:\nfreon R32 2 tabung\nseal tape 5 rol"
+    },
+    {
+     "time": "08.30",
+     "from": "Rini",
+     "type": "text",
+     "text": "siap pak besok pagi aku ke toko"
+    }
+   ],
+   "expected": {
+    "outcome": "new_task",
+    "actions": [
+     {
+      "type": "new_task",
+      "task": {
+       "name": "Beli freon R32 dan seal tape",
+       "name_keywords": [
+        "freon"
+       ],
+       "owner": "Rini",
+       "deadline": "2027-03-03",
+       "deadline_time": null,
+       "items": [
+        {
+         "name": "Freon R32",
+         "qty": 2,
+         "unit": "tabung"
+        },
+        {
+         "name": "Seal tape",
+         "qty": 5,
+         "unit": "rol"
+        }
+       ],
+       "certainty": "sure"
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": "Nothing is paid yet, and no amount was said.",
+   "source": "invented",
+   "status": "decided"
+  },
+  {
+   "id": "X09",
+   "title": "Someone else paid: the expense is owed to that person",
+   "tags": [
+    "expense",
+    "reimburse"
+   ],
+   "now": "2027-03-02T13:40:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "13.40",
+     "from": "Rini",
+     "type": "text",
+     "text": "freon R410 satu tabung 950rb barusan, tadi pak Bayu yang bayarin dulu"
+    }
+   ],
+   "expected": {
+    "outcome": "expense",
+    "actions": [
+     {
+      "type": "new_expense",
+      "expense": {
+       "amount": 950000,
+       "paid_by": "Bayu",
+       "reimburse_to": "Bayu",
+       "what_keywords": [
+        "freon"
+       ]
+      }
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": "Rini reports it, but Bayu paid. The payer is the one named, and the program owes it back to him.",
+   "source": "invented",
+   "status": "decided"
+  },
+  {
+   "id": "X10",
+   "title": "Paid back: the two owed entries are marked, nothing new is recorded",
+   "tags": [
+    "expense",
+    "reimburse"
+   ],
+   "now": "2027-03-03T16:20:00+08:00",
+   "open_tasks": [],
+   "expenses": [
+    {
+     "id": "E1",
+     "spent_on": "2027-03-01",
+     "amount": 250000,
+     "what": "kabel power 20 m",
+     "paid_by": "Rini",
+     "reimburse_to": "Rini"
+    },
+    {
+     "id": "E2",
+     "spent_on": "2027-03-02",
+     "amount": 50000,
+     "what": "bensin motor",
+     "paid_by": "Rini",
+     "reimburse_to": "Rini"
+    },
+    {
+     "id": "E3",
+     "spent_on": "2027-03-02",
+     "amount": 85000,
+     "what": "solar genset",
+     "paid_by": "Joko"
+    }
+   ],
+   "chat": [
+    {
+     "time": "16.20",
+     "from": "Joko",
+     "type": "text",
+     "text": "rin, uang kabel power sama bensin motor udah kutransfer 300rb ke rekeningmu ya"
+    }
+   ],
+   "expected": {
+    "outcome": "expense",
+    "actions": [
+     {
+      "type": "reimburse_expense",
+      "expense_id": "E1"
+     },
+     {
+      "type": "reimburse_expense",
+      "expense_id": "E2"
+     }
+    ],
+    "reply": {
+     "kind": "none"
+    },
+    "handler": "assistant"
+   },
+   "why": "Joko paid Rini back for both entries (250 + 50 = 300). That is not a new expense: the money went to a member.",
+   "source": "invented",
+   "status": "decided"
+  }
+ ]
+}

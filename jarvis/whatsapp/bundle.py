@@ -7,7 +7,8 @@ form. Two ways in:
 - a sealed file (deploy/business-bundle.sealed) that travels with the code,
   opened with JARVIS_BUNDLE_KEY. The file is encrypted and signed (Fernet:
   AES with HMAC-SHA256); without the key it is noise. When both are there,
-  the sealed file wins.
+  the sealed file wins. A second install (another business, another key)
+  names its own sealed file in JARVIS_BUNDLE_FILE.
 
 A bundle that differs from the one unpacked last time REPLACES
 local/businesses as a whole. Nothing else is touched: the learned ids
@@ -25,12 +26,50 @@ import re
 import shutil
 import tarfile
 import zlib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Mapping
 
 from jarvis.whatsapp.config import ConfigError
 
 SEALED_FILE = "deploy/business-bundle.sealed"
+SEALED_FOLDER = "deploy"
+FILE_ENV = "JARVIS_BUNDLE_FILE"
+
+
+def sealed_file(env: Mapping[str, str]) -> str:
+    """Which sealed file this install opens, as a path below the code root:
+    the one named in JARVIS_BUNDLE_FILE, else deploy/business-bundle.sealed.
+
+    Several installs run the same code, each with its own business, so each
+    names its own file. Only a file inside deploy/ is taken: the setting
+    must never make Jarvis read some other file of the server. What was
+    typed is not repeated in the refusal; it may be a key in the wrong box."""
+    named = env.get(FILE_ENV, "").strip()
+    if not named:
+        return SEALED_FILE
+    path = PurePosixPath(named)
+    inside = (not path.is_absolute() and "\\" not in named and len(path.parts) >= 2
+              and path.parts[0] == SEALED_FOLDER and not {"..", "~"} & set(path.parts) and not named.endswith("/"))
+    if not inside:
+        raise ConfigError(f"{FILE_ENV} must name a file inside {SEALED_FOLDER}/ of the code (for example"
+                          f" {SEALED_FOLDER}/second-bundle.sealed): not a full path, and without '..'")
+    return str(path)
+
+
+def _named_file(root: Path, env: Mapping[str, str]) -> Path:
+    """The sealed file JARVIS_BUNDLE_FILE asks for. It was asked for by
+    name, so it must be there, really inside deploy/ (a link that leads
+    out of it does not count) and come with its key: starting with another
+    bundle instead would start the wrong business."""
+    sealed = root / sealed_file(env)
+    if not sealed.is_file():
+        raise ConfigError(f"{FILE_ENV} names a sealed file that this version of the code does not have. Nothing"
+                          " else is used in its place")
+    if not sealed.resolve().is_relative_to((root / SEALED_FOLDER).resolve()):
+        raise ConfigError(f"{FILE_ENV} must name a file inside {SEALED_FOLDER}/ of the code: this one leads out of it")
+    if not env.get("JARVIS_BUNDLE_KEY", "").strip():
+        raise ConfigError(f"{FILE_ENV} is set, but JARVIS_BUNDLE_KEY is not: the sealed file cannot be opened")
+    return sealed
 
 
 def seal(folder: Path, key: str | None = None) -> tuple[bytes, str]:
@@ -51,13 +90,15 @@ def seal(folder: Path, key: str | None = None) -> tuple[bytes, str]:
 
 def _archive(root: Path, env: Mapping[str, str]) -> bytes | None:
     """The tar archive to use, or None when no bundle was handed over."""
-    key, sealed = env.get("JARVIS_BUNDLE_KEY", "").strip(), root / SEALED_FILE
+    named = bool(env.get(FILE_ENV, "").strip())
+    key, sealed = env.get("JARVIS_BUNDLE_KEY", "").strip(), _named_file(root, env) if named else root / SEALED_FILE
     if key and sealed.is_file():
         from cryptography.fernet import Fernet, InvalidToken
         try:
             return Fernet(key.encode()).decrypt(sealed.read_bytes().strip())
         except (InvalidToken, ValueError, binascii.Error):
-            raise ConfigError(f"JARVIS_BUNDLE_KEY does not open {SEALED_FILE}: wrong key, or the file is"
+            which = f"the sealed file named in {FILE_ENV}" if named else SEALED_FILE
+            raise ConfigError(f"JARVIS_BUNDLE_KEY does not open {which}: wrong key, or the file is"
                               " damaged") from None
     if key:
         print(f"JARVIS_BUNDLE_KEY is set, but this version of the code has no {SEALED_FILE}.", flush=True)

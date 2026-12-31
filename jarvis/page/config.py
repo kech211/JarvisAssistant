@@ -19,6 +19,7 @@ class PageConfig:
     notes_days: int = 14  # how far back the "Jarvis notes" tab looks
     notes_on_today_hours: int = 24  # page problems this fresh also show on the first tab
     push_lasts_until_midnight: bool = True  # "push today" is for today only
+    max_expense_rows: int = 300  # the expenses tab lists at most this many rows (the totals count them all)
 
 
 def load_page_config(root: Path | str) -> PageConfig:
@@ -97,7 +98,35 @@ WORDS = {
                   "routine_missed": "rutin terlewat", "routines_unreadable": "daftar rutin tidak terbaca",
                   # from the WhatsApp connection
                   "send_failed": "gagal kirim", "reply_not_sent": "balasan tidak terkirim",
-                  "connection_gap": "sempat terputus", "message_not_stored": "pesan tidak tersimpan"},
+                  "connection_gap": "sempat terputus", "message_not_stored": "pesan tidak tersimpan",
+                  "photo_unread": "foto tidak terbaca", "member_learned": "anggota baru dikenali",
+                  # from the expense book
+                  "expense_same_ref": "nomor referensi sama, jumlah beda",
+                  "expense_payer_unknown": "pembayar bukan anggota",
+                  "expense_reimbursed_changed": "sudah diganti, lalu diubah",
+                  "expense_payback_dropped": "transfer ganti uang, tidak dicatat",
+                  "page_expenses_unreadable": "buku pengeluaran tidak terbaca"},
+        # the expenses tab (only drawn when a business has the "expenses" feature)
+        "tab_expenses": "Pengeluaran", "exp_title": "Pengeluaran",
+        "exp_how_to": "Diisi Jarvis dari chat. Centang \"Batal\" kalau sebuah catatan salah: catatan itu dibatalkan dan tidak dihitung lagi. Centang \"Sudah diganti\" kalau uang pribadi yang dipakai sudah dikembalikan ke orangnya. Jarvis membaca centang dalam ±1 menit.",
+        "exp_today": "Hari ini", "exp_week": "Minggu ini", "exp_month": "Bulan ini ({month})",
+        "exp_last_month": "Bulan lalu ({month})", "exp_count": "{n} catatan", "exp_count_one": "{n} catatan",
+        "exp_by_category": "Bulan ini per kategori", "exp_by_payer": "Bulan ini per pembayar",
+        "exp_no_category": "lainnya", "exp_no_payer": "(tidak dicatat)",
+        "exp_list": "Daftar bulan ini dan bulan lalu (yang lebih lama hanya kalau belum diganti)",
+        "exp_more": "+{n} lagi tidak ditampilkan",
+        "exp_owed": "Belum diganti", "exp_reimbursed_on": "✓ {day}",
+        "h_reimburse_to": "Diganti ke", "h_reimbursed": "Sudah diganti",
+        "exp_conflict_reimbursed": "Di halaman pengeluaran {expense} dicentang sudah diganti, tapi sementara itu di chat catatannya sudah diubah. Tidak aku tandai. Centang lagi kalau memang sudah diganti.",
+        "f_reimbursed": "Sudah diganti",
+        "h_date": "Tanggal", "h_what": "Keterangan", "h_amount": "Jumlah", "h_category": "Kategori",
+        "h_paid_by": "Dibayar oleh", "h_paid_to": "Dibayar ke", "h_method": "Cara", "h_note": "Catatan", "h_id": "ID",
+        "h_void": "Batal",
+        "exp_on_today": "Pengeluaran hari ini: {today}, bulan ini: {month}",
+        "exp_conflict": "Di halaman pengeluaran {expense} dicentang batal, tapi sementara itu di chat catatannya sudah diubah. Tidak aku batalkan. Centang lagi kalau memang mau.",
+        "exp_gone": "Baris {expense} di halaman tidak cocok dengan pengeluaran mana pun. Aku abaikan.",
+        "exp_unreadable": "Buku pengeluaran tidak bisa dibaca untuk halaman ini ({fault}). Tab Pengeluaran tidak digambar; tugas tetap tampil.",
+        "f_void": "Batal",
         "months": ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"],
     },
     "en": {
@@ -155,7 +184,32 @@ WORDS = {
                   "knowledge_gap": "Jarvis did not know",
                   "routine_missed": "routine missed", "routines_unreadable": "routine list unreadable",
                   "send_failed": "sending failed", "reply_not_sent": "reply not sent",
-                  "connection_gap": "was disconnected", "message_not_stored": "message not stored"},
+                  "connection_gap": "was disconnected", "message_not_stored": "message not stored",
+                  "photo_unread": "photo not read", "member_learned": "member learned",
+                  "expense_same_ref": "same reference, other amount",
+                  "expense_payer_unknown": "payer is not a member",
+                  "expense_reimbursed_changed": "paid back, then changed",
+                  "expense_payback_dropped": "pay-back transfer, not recorded",
+                  "page_expenses_unreadable": "expense book unreadable"},
+        "tab_expenses": "Expenses", "exp_title": "Expenses",
+        "exp_how_to": "Filled in by Jarvis from the chat. Tick \"Void\" when an entry is wrong: it is cancelled and no longer counted. Tick \"Paid back\" when the member who paid with their own money got it back. Jarvis reads the tick within about a minute.",
+        "exp_today": "Today", "exp_week": "This week", "exp_month": "This month ({month})",
+        "exp_last_month": "Last month ({month})", "exp_count": "{n} entries", "exp_count_one": "{n} entry",
+        "exp_by_category": "This month by category", "exp_by_payer": "This month by payer",
+        "exp_no_category": "other", "exp_no_payer": "(not recorded)",
+        "exp_list": "This month and last month (older ones only while still owed)", "exp_more": "+{n} more not shown",
+        "exp_owed": "Still owed", "exp_reimbursed_on": "✓ {day}",
+        "h_reimburse_to": "Owed to", "h_reimbursed": "Paid back",
+        "exp_conflict_reimbursed": "On the page expense {expense} was ticked as paid back, but meanwhile the entry was changed in the chat. I did not mark it. Tick again if it really was paid back.",
+        "f_reimbursed": "Paid back",
+        "h_date": "Date", "h_what": "What", "h_amount": "Amount", "h_category": "Category",
+        "h_paid_by": "Paid by", "h_paid_to": "Paid to", "h_method": "Method", "h_note": "Note", "h_id": "ID",
+        "h_void": "Void",
+        "exp_on_today": "Expenses today: {today}, this month: {month}",
+        "exp_conflict": "On the page the expense {expense} was ticked void, but meanwhile the entry was changed in the chat. I did not void it. Tick it again if you still want to.",
+        "exp_gone": "The row {expense} on the page matches no expense. I ignored it.",
+        "exp_unreadable": "The expense book could not be read for this page ({fault}). The Expenses tab was not drawn; the tasks still show.",
+        "f_void": "Void",
         "months": ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
     },
 }

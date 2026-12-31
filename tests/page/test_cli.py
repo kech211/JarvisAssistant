@@ -111,3 +111,84 @@ def test_the_loop_says_once_that_it_works_and_again_after_trouble(world, monkeyp
     lines = [line for line in lines if not line.startswith("knowledge box")]  # the box step has lines of its own
     assert [("working" in line, "sheet problem" in line) for line in lines] == [
         (True, False), (False, True), (True, False)]
+
+
+# --- the very first start: the business folders are still being unpacked -----------------------
+class Waited(Exception):
+    pass
+
+
+def waiting_page(monkeypatch, on_look=lambda looks: None):
+    """The page with pretend waiting. `on_look(n)` runs at the n-th five-second
+    wait; the long wait for the Sheet settings ends the test with Waited."""
+    import jarvis.page.__main__ as cli
+    for name in ("JARVIS_SHEET_ID", "JARVIS_SHEET_KEY_JSON", "JARVIS_SHEET_KEY_FILE", "JARVIS_BUSINESS_NAMES"):
+        monkeypatch.delenv(name, raising=False)
+    waits = []
+
+    def fake_idle(seconds):
+        waits.append(seconds)
+        if seconds != 5:
+            raise Waited
+        if len(waits) > 50:
+            raise AssertionError("the page never stopped waiting")
+        on_look(len(waits))
+    monkeypatch.setattr(cli, "idle", fake_idle)
+    return cli, waits
+
+
+def test_sync_waits_for_the_business_folders_instead_of_stopping(root, tmp_path, monkeypatch, capsys):
+    """On a new install the page starts before Jarvis has unpacked the
+    private business folders. Stopping would only make Docker start it again."""
+    import pytest
+    import shutil
+    target = tmp_path / "local" / "businesses"
+
+    def unpack(looks):
+        if looks == 2:
+            target.mkdir(parents=True)  # there, but still empty: not ready either
+        if looks == 4:
+            target.rmdir()
+            shutil.copytree(root / "businesses", target)
+    cli, waits = waiting_page(monkeypatch, unpack)
+    with pytest.raises(Waited):
+        cli.main(["sync", "--root", str(root), "--businesses", str(target), "--db", ":memory:"])
+    said = capsys.readouterr().out
+    assert waits == [5, 5, 5, 5, 3600], "it looked every five seconds, then went on to its usual start"
+    assert said.count("The business folders are not there yet; the page waits for Jarvis to unpack them.") == 1
+    assert "page sync is idle" in said and str(tmp_path) not in said
+
+
+def test_sync_with_the_folders_in_place_does_not_wait(root, monkeypatch, capsys):
+    import pytest
+    cli, waits = waiting_page(monkeypatch)
+    with pytest.raises(Waited):
+        cli.main(["sync", "--root", str(root), "--businesses", str(root / "businesses"), "--db", ":memory:"])
+    assert waits == [3600] and "not there yet" not in capsys.readouterr().out
+
+
+def test_any_other_trouble_with_the_business_folders_still_stops_the_page(root, monkeypatch):
+    import pytest
+    from jarvis.context import RegistryError
+    cli, waits = waiting_page(monkeypatch)
+    start = ["sync", "--root", str(root), "--businesses", str(root / "businesses"), "--db", ":memory:"]
+    monkeypatch.setenv("JARVIS_BUSINESS_NAMES", "nobody=Some Name")
+    with pytest.raises(RegistryError, match="does not have"):
+        cli.main(start)
+    monkeypatch.delenv("JARVIS_BUSINESS_NAMES")
+    (root / "businesses" / "alpha" / "business.json").write_text(json.dumps({"key": "alpha"}))
+    with pytest.raises(RegistryError, match="is missing"):
+        cli.main(start)
+    assert waits == []
+
+
+def test_only_the_program_that_keeps_running_waits(root, tmp_path, monkeypatch):
+    """One round, the check and the preview were asked for by a person at a
+    keyboard: they say what is wrong and stop, as before."""
+    import pytest
+    from jarvis.context import RegistryError
+    cli, waits = waiting_page(monkeypatch)
+    for command in (["sync", "--once"], ["check"], ["preview", "--demo"]):
+        with pytest.raises(RegistryError, match="business folder not found"):
+            cli.main([*command, "--root", str(root), "--businesses", str(tmp_path / "nowhere"), "--db", ":memory:"])
+    assert waits == []

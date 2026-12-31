@@ -192,3 +192,83 @@ def test_the_key_file_is_for_its_owner_only(tmp_path):
     cli.main(["seal", "--from", str(business(tmp_path / "src", "toko", "x")), "--out", str(tmp_path / "b.sealed"),
               "--key-file", str(key_file)])
     assert key_file.stat().st_mode & 0o077 == 0
+
+
+# --- a second install: another sealed file, named in JARVIS_BUNDLE_FILE -----
+def two_sealed_files(tmp_path):
+    """The code root of two installs: each has its own sealed file and key."""
+    (tmp_path / "deploy").mkdir()
+    first, key = bundle.seal(business(tmp_path / "one", "toko", "the first business"))
+    second, other_key = bundle.seal(business(tmp_path / "two", "toko", "the second business"))
+    (tmp_path / bundle.SEALED_FILE).write_bytes(first)
+    (tmp_path / "deploy" / "second.sealed").write_bytes(second + b"\n")
+    return key, other_key
+
+
+def test_the_bundle_file_setting_opens_another_sealed_file_and_unset_is_as_before(tmp_path):
+    key, other_key = two_sealed_files(tmp_path)
+    assert bundle.sealed_file({}) == bundle.sealed_file({"JARVIS_BUNDLE_FILE": "  "}) == bundle.SEALED_FILE
+    assert bundle.install(tmp_path, {"JARVIS_BUNDLE_KEY": key}) == "unpacked"
+    assert rules(tmp_path) == "the first business"
+    env = {"JARVIS_BUNDLE_KEY": other_key, "JARVIS_BUNDLE_FILE": " deploy/second.sealed "}
+    assert bundle.install(tmp_path, env) == "updated"
+    assert rules(tmp_path) == "the second business"
+    assert bundle.install(tmp_path, env) == "unchanged"
+
+
+@pytest.mark.parametrize("named", ["/etc/passwd", "deploy/../local/ids.json", "../deploy/second.sealed",
+                                   "local/second.sealed", "second.sealed", "deploy", "deploy/", "deploy\\second.sealed",
+                                   "deploy/./../x", "~/deploy/second.sealed", "deploy/sub/../../x"])
+def test_a_bundle_file_outside_deploy_is_refused_before_anything_is_read(tmp_path, named):
+    key, other_key = two_sealed_files(tmp_path)
+    for env in ({"JARVIS_BUNDLE_KEY": other_key, "JARVIS_BUNDLE_FILE": named}, {"JARVIS_BUNDLE_FILE": named}):
+        with pytest.raises(ConfigError) as err:
+            bundle.install(tmp_path, env)
+        assert "JARVIS_BUNDLE_FILE" in str(err.value) and "deploy/" in str(err.value)
+        assert named.startswith("deploy") and len(named) < 8 or named not in str(err.value), "what was typed is not shown: it may be a key pasted in the wrong box"
+    assert not (tmp_path / "local" / "businesses").exists()
+
+
+def test_a_link_inside_deploy_that_leads_out_of_it_is_refused(tmp_path):
+    key, other_key = two_sealed_files(tmp_path)
+    (tmp_path / "elsewhere.sealed").write_bytes((tmp_path / "deploy" / "second.sealed").read_bytes())
+    (tmp_path / "deploy" / "link.sealed").symlink_to(tmp_path / "elsewhere.sealed")
+    with pytest.raises(ConfigError, match="JARVIS_BUNDLE_FILE"):
+        bundle.install(tmp_path, {"JARVIS_BUNDLE_KEY": other_key, "JARVIS_BUNDLE_FILE": "deploy/link.sealed"})
+
+
+def test_a_named_bundle_file_that_is_missing_stops_the_start_instead_of_falling_back(tmp_path, capsys):
+    key, other_key = two_sealed_files(tmp_path)
+    plain_one = plain(business(tmp_path / "three", "toko", "the plain setting"))
+    env = {"JARVIS_BUNDLE_KEY": key, "JARVIS_BUNDLE_FILE": "deploy/not-here.sealed", "JARVIS_BUSINESS_BUNDLE": plain_one}
+    with pytest.raises(ConfigError) as err:
+        bundle.install(tmp_path, env)
+    assert "JARVIS_BUNDLE_FILE" in str(err.value) and key not in str(err.value)
+    assert not (tmp_path / "local" / "businesses").exists(), "neither the default sealed file nor the plain bundle"
+    # Unset, a missing sealed file is as before: one line, then the plain setting.
+    (tmp_path / bundle.SEALED_FILE).unlink()
+    assert bundle.install(tmp_path, {"JARVIS_BUNDLE_KEY": key, "JARVIS_BUSINESS_BUNDLE": plain_one}) == "unpacked"
+    assert capsys.readouterr().out == ("JARVIS_BUNDLE_KEY is set, but this version of the code has no"
+                                       " deploy/business-bundle.sealed.\n")
+
+
+def test_a_named_bundle_file_without_a_key_stops_the_start(tmp_path):
+    two_sealed_files(tmp_path)
+    env = {"JARVIS_BUNDLE_FILE": "deploy/second.sealed",
+           "JARVIS_BUSINESS_BUNDLE": plain(business(tmp_path / "three", "toko", "the plain setting"))}
+    with pytest.raises(ConfigError, match="JARVIS_BUNDLE_KEY"):
+        bundle.install(tmp_path, env)
+    assert not (tmp_path / "local" / "businesses").exists()
+
+
+def test_the_wrong_key_for_a_named_file_says_so_without_showing_the_key(tmp_path):
+    key, other_key = two_sealed_files(tmp_path)
+    with pytest.raises(ConfigError) as err:
+        bundle.install(tmp_path, {"JARVIS_BUNDLE_KEY": key, "JARVIS_BUNDLE_FILE": "deploy/second.sealed"})
+    assert "JARVIS_BUNDLE_KEY does not open" in str(err.value) and "JARVIS_BUNDLE_FILE" in str(err.value)
+    assert key not in str(err.value)
+    # Unset, the sentence is the one it always was.
+    with pytest.raises(ConfigError) as err:
+        bundle.install(tmp_path, {"JARVIS_BUNDLE_KEY": other_key})
+    assert str(err.value) == ("JARVIS_BUNDLE_KEY does not open deploy/business-bundle.sealed: wrong key, or the"
+                              " file is damaged")

@@ -47,13 +47,47 @@ class Task:
 
 
 @dataclass
-class AppliedAction:
-    """An action that passed validation and was written to the store."""
+class Expense:
+    """Money that left the business: one purchase or payment. Only for a
+    business that switched the "expenses" feature on (see DESIGN.md, "Expenses")."""
 
-    type: str  # "new_task" | "update_task" | "done_task" | "cancel_task" | "reopen_task"
-    task_id: str
-    task: Task  # the task as it is after the action
-    changes: dict[str, Any] = field(default_factory=dict)  # for update_task
+    id: str  # "E1", "E2", ... unique inside one business
+    spent_on: str  # "YYYY-MM-DD", the day in the business's own time zone
+    amount: int  # whole Rupiah, always above 0
+    what: str  # short text: what was bought or paid for
+    category: str | None = None  # free words; the prompt suggests a short list
+    paid_by: str | None = None  # a member name of this business, or None
+    paid_to: str | None = None  # the shop or person who got the money
+    method: str | None = None  # "tunai", "transfer", ...
+    ref: str | None = None  # a bank reference number from a receipt
+    note: str | None = None
+    status: str = "ok"  # "ok" | "void" (a cancelled entry is kept, never deleted)
+    group_id: str | None = None
+    source_message_ids: list[str] = field(default_factory=list)
+    created_at: str | None = None
+    updated_at: str | None = None
+    recorded_by: str | None = None  # the member whose message made Jarvis write it down
+    # Reimbursement: someone paid with their own money and the business owes it back.
+    reimburse_to: str | None = None  # the member who is owed this amount back, or None when nobody is
+    reimbursed_at: str | None = None  # ISO time when it was paid back; None: still owed (or nobody is owed)
+
+
+@dataclass
+class AppliedAction:
+    """An action that passed validation and was written to the store.
+
+    A task action fills `task_id` and `task`; an expense action fills
+    `expense_id` and `expense`. The other pair stays None, so a reader must
+    look at `type` (or test for None) before using either."""
+
+    # "new_task" | "update_task" | "done_task" | "cancel_task" | "reopen_task"
+    # | "new_expense" | "update_expense" | "void_expense" | "reimburse_expense"
+    type: str
+    task_id: str | None = None
+    task: Task | None = None  # the task as it is after the action
+    changes: dict[str, Any] = field(default_factory=dict)  # for update_task and update_expense
+    expense_id: str | None = None
+    expense: Expense | None = None  # the expense as it is after the action
 
 
 @dataclass
@@ -120,6 +154,11 @@ class MissingReply(ModelError):
 
 
 class ModelClient(Protocol):
-    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
-        """One model call. `role` is "router", a specialist name, or "judge"."""
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any],
+                 images: list[tuple[str, bytes]] | None = None) -> ModelReply:
+        """One model call. `role` is "router", a specialist name, "judge" or
+        "photo_reader". `images` are pictures the model is to look at, each
+        (kind of file such as "image/jpeg", its bytes); only the photo reader
+        passes any. A client that cannot send pictures refuses with a
+        ModelError; it never drops them silently."""
         ...

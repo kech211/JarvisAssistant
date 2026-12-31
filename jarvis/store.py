@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from jarvis.types import IncomingMessage, Task
+from jarvis.types import Expense, IncomingMessage, Task
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -56,6 +56,14 @@ CREATE TABLE IF NOT EXISTS routine_runs (
 CREATE TABLE IF NOT EXISTS box_notes (
   business TEXT NOT NULL, position INTEGER NOT NULL, topic TEXT, text TEXT, updated_at TEXT,
   PRIMARY KEY (business, position));
+CREATE TABLE IF NOT EXISTS expenses (
+  business TEXT NOT NULL, id TEXT NOT NULL, group_id TEXT, spent_on TEXT NOT NULL, amount INTEGER NOT NULL,
+  what TEXT NOT NULL, category TEXT, paid_by TEXT, paid_to TEXT, method TEXT, ref TEXT, note TEXT,
+  status TEXT NOT NULL DEFAULT 'ok', source_message_ids TEXT, created_at TEXT, updated_at TEXT,
+  recorded_by TEXT, reimburse_to TEXT, reimbursed_at TEXT, PRIMARY KEY (business, id));
+CREATE TABLE IF NOT EXISTS expense_history (
+  id INTEGER PRIMARY KEY, expense_id TEXT NOT NULL, business TEXT NOT NULL, at TEXT, by TEXT, action TEXT,
+  before TEXT, after TEXT, source_message_id TEXT);
 """
 
 # Columns added after the first databases were made: an older file gets them on opening.
@@ -68,7 +76,11 @@ ADDED_COLUMNS = {"model_calls": {"cache_write_tokens": "INTEGER NOT NULL DEFAULT
                                  # `at` is the time of the MESSAGE the call was made for. `called_at` is the
                                  # moment the call itself was made, on the server's clock, in UTC. Empty for
                                  # calls logged before the column existed.
-                                 "called_at": "TEXT"}}
+                                 "called_at": "TEXT"},
+                 # Reimbursement. Both empty on every row written before the columns existed: nobody
+                 # is owed for those. Only ever added, never renamed, so an older version of the
+                 # code (which names the columns it reads and writes) still works on the file.
+                 "expenses": {"reimburse_to": "TEXT", "reimbursed_at": "TEXT"}}
 DEFAULT_BUSY_TIMEOUT_MS = 5000
 
 
@@ -165,8 +177,12 @@ class Store:
             "messages": rows("SELECT id, business, group_id, message_id, sent_at,"
                              " COALESCE(sender = 'Jarvis', 0) AS from_jarvis,"
                              " COALESCE(handled_note LIKE 'free_route:%', 0) AS free_route FROM messages ORDER BY id"),
+            # A written expense is as much an outcome of a call as a written task, so both
+            # count as a "task change". A business without expenses has no rows in the second part.
             "task_changes": rows("SELECT business, source_message_id AS message_id, at FROM task_history"
-                                 " WHERE source_message_id IS NOT NULL ORDER BY id"),
+                                 " WHERE source_message_id IS NOT NULL ORDER BY id")
+                            + rows("SELECT business, source_message_id AS message_id, at FROM expense_history"
+                                   " WHERE source_message_id IS NOT NULL ORDER BY id"),
             "replies": rows("SELECT business, group_id, in_reply_to AS message_id, at FROM outbox"
                             " WHERE in_reply_to IS NOT NULL AND kind IN ('text', 'reaction')"
                             " AND NOT (kind = 'text' AND text = ?) ORDER BY id", (apology,)),
@@ -367,6 +383,138 @@ class BusinessStore:
             r["after"] = json.loads(r["after"]) if r["after"] else None
         return [r for r in rows if task_id is None or r["task_id"] == task_id]
 
+    # --- things done once per business -------------------------------------
+    # Table `done_once` (business, key, at). It is made the first time something is remembered
+    # in it, never on opening: a data file whose businesses have nothing to remember stays as
+    # it was, and a version of the code that does not know the table is not in its way.
+    def was_done(self, key: str) -> bool:
+        """Was `key` remembered as done for this business? Reads only."""
+        if not self._rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='done_once'"):
+            return False
+        return bool(self._rows("SELECT 1 FROM done_once WHERE business=? AND key=?", (self._business, key)))
+
+    def mark_done(self, key: str, at: str) -> bool:
+        """Remember `key` as done for this business. False when it was
+        remembered before (another program got there first). Call it inside
+        the transaction that does the work, so both are saved together."""
+        self._run("CREATE TABLE IF NOT EXISTS done_once (business TEXT NOT NULL, key TEXT NOT NULL, at TEXT, "
+                  "PRIMARY KEY (business, key))")
+        return self._run("INSERT OR IGNORE INTO done_once (business, key, at) VALUES (?,?,?)",
+                         (self._business, key, at)).rowcount == 1
+
+    # --- expenses (only written for a business with the "expenses" feature) ----
+    def next_expense_id(self) -> str:
+        rows = self._rows("SELECT id FROM expenses WHERE business=?", (self._business,))
+        return f"E{max((_id_number(r['id']) for r in rows), default=0) + 1}"
+
+    def create_expense(self, expense: Expense, *, by: str | None, at: str,
+                       source_message_id: str | None) -> Expense:
+        """Write a new expense. It gets the next id ("E1", "E2", ...), `at`
+        as its created and updated time and `by` as `recorded_by`, and one
+        history line, all saved together. Returns the same object, filled in."""
+        with self.transaction():
+            expense.id = self.next_expense_id()
+            expense.created_at = expense.updated_at = at
+            expense.recorded_by = by
+            self._write_expense(expense, insert=True)
+            self._expense_history(expense.id, at, by, "new_expense", None, expense, source_message_id)
+        return expense
+
+    def change_expense(self, before: Expense, after: Expense, *, action: str, by: str | None, at: str,
+                       source_message_id: str | None) -> Expense:
+        """Save a changed expense (`after`) and keep before/after in
+        `expense_history` with who (`by`), when (`at`), the `action`
+        ("update_expense", "void_expense", "reimburse_expense", "backfill_reimburse") and the message that caused it,
+        so a wrong amount or a wrong cancel can always be traced and put back."""
+        with self.transaction():
+            after.updated_at = at
+            self._write_expense(after, insert=False)
+            self._expense_history(after.id, at, by, action, before, after, source_message_id)
+        return after
+
+    def get_expense(self, expense_id: str | None) -> Expense | None:
+        rows = self._rows("SELECT * FROM expenses WHERE business=? AND id=?", (self._business, expense_id))
+        return _expense(rows[0]) if rows else None
+
+    def expenses(self, status: str | None = None, start: str | None = None, end: str | None = None) -> list[Expense]:
+        """This business's expenses, oldest day first and by id within a day.
+        `status` keeps only "ok" or only "void"; `start` and `end` are days
+        ("YYYY-MM-DD") and both count: start <= spent_on <= end. None leaves that side open."""
+        sql, args = "SELECT * FROM expenses WHERE business=?", [self._business]
+        for clause, value in ((" AND status=?", status), (" AND spent_on>=?", start), (" AND spent_on<=?", end)):
+            if value is not None:
+                sql, args = sql + clause, args + [value]
+        return sorted((_expense(r) for r in self._rows(sql, args)), key=lambda e: (e.spent_on, _id_number(e.id)))
+
+    def expense_total(self, start: str | None = None, end: str | None = None) -> int:
+        """The sum in whole Rupiah of the expenses that count (status "ok")
+        from day `start` to day `end`, both included. Voided ones are left out."""
+        sql, args = "SELECT COALESCE(SUM(amount), 0) AS total FROM expenses WHERE business=? AND status='ok'", \
+            [self._business]
+        for clause, value in ((" AND spent_on>=?", start), (" AND spent_on<=?", end)):
+            if value is not None:
+                sql, args = sql + clause, args + [value]
+        return int(self._rows(sql, args)[0]["total"])
+
+    def expenses_owed(self, to: str | None = None) -> list[Expense]:
+        """The expenses somebody still has to be paid back for, oldest day
+        first: they count (status "ok"), name who is owed (`reimburse_to`)
+        and were not paid back yet. A void expense is owed to nobody.
+        `to` keeps only what is owed to that one member."""
+        return [e for e in self.expenses(status="ok")
+                if e.reimburse_to and not e.reimbursed_at and (to is None or e.reimburse_to == to)]
+
+    def owed_totals(self) -> list[tuple[str, int, int]]:
+        """(member, Rupiah still owed, number of entries) for everyone who
+        is still owed something, the largest sum first (then by name)."""
+        sums: dict[str, list[int]] = {}
+        for e in self.expenses_owed():
+            pair = sums.setdefault(e.reimburse_to, [0, 0])
+            pair[0], pair[1] = pair[0] + e.amount, pair[1] + 1
+        return sorted(((name, total, count) for name, (total, count) in sums.items()),
+                      key=lambda row: (-row[1], row[0]))
+
+    def expense_with_ref(self, ref: str | None) -> Expense | None:
+        """The expense that counts (status "ok") and carries this bank
+        reference, in any letter case, or None. Used to see that the same
+        receipt was sent twice."""
+        if not ref or not ref.strip():
+            return None
+        rows = self._rows("SELECT * FROM expenses WHERE business=? AND status='ok' AND lower(ref)=lower(?)",
+                          (self._business, ref.strip()))
+        return min((_expense(r) for r in rows), key=lambda e: _id_number(e.id), default=None)
+
+    def expense_history(self, expense_id: str | None = None) -> list[dict[str, Any]]:
+        """Every change to an expense (or to all of them), oldest first, with `before` and `after` as dicts."""
+        rows = self._rows("SELECT * FROM expense_history WHERE business=? ORDER BY id", (self._business,))
+        for r in rows:
+            r["before"] = json.loads(r["before"]) if r["before"] else None
+            r["after"] = json.loads(r["after"]) if r["after"] else None
+        return [r for r in rows if expense_id is None or r["expense_id"] == expense_id]
+
+    def _write_expense(self, e: Expense, insert: bool) -> None:
+        values = (e.group_id, e.spent_on, int(e.amount), e.what, e.category, e.paid_by, e.paid_to, e.method, e.ref,
+                  e.note, e.status, json.dumps(e.source_message_ids), e.created_at, e.updated_at, e.recorded_by,
+                  e.reimburse_to, e.reimbursed_at)
+        if insert:
+            self._run("INSERT INTO expenses (group_id, spent_on, amount, what, category, paid_by, paid_to, method,"
+                      " ref, note, status, source_message_ids, created_at, updated_at, recorded_by, reimburse_to,"
+                      " reimbursed_at, business, id)"
+                      " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values + (self._business, e.id))
+        else:
+            self._run("UPDATE expenses SET group_id=?, spent_on=?, amount=?, what=?, category=?, paid_by=?,"
+                      " paid_to=?, method=?, ref=?, note=?, status=?, source_message_ids=?, created_at=?,"
+                      " updated_at=?, recorded_by=?, reimburse_to=?, reimbursed_at=? WHERE business=? AND id=?",
+                      values + (self._business, e.id))
+
+    def _expense_history(self, expense_id: str, at: str, by: str | None, action: str, before: Expense | None,
+                         after: Expense, source_message_id: str | None) -> None:
+        self._run("INSERT INTO expense_history (expense_id, business, at, by, action, before, after,"
+                  " source_message_id) VALUES (?,?,?,?,?,?,?,?)",
+                  (expense_id, self._business, at, by, action,
+                   json.dumps(asdict(before), ensure_ascii=False) if before else None,
+                   json.dumps(asdict(after), ensure_ascii=False), source_message_id))
+
     # --- routine duties (jarvis/routines.py) ----------------------------
     def routine_runs(self, routine_key: str | None = None) -> list[dict[str, Any]]:
         """Which duty was turned into which task on which day, oldest due date first."""
@@ -479,4 +627,15 @@ def _task(row: dict[str, Any]) -> Task:
         notes=json.loads(row["notes"] or "[]"), status=row["status"], group_id=row["group_id"],
         push_today=bool(row["push_today"]), created_at=row["created_at"], updated_at=row["updated_at"],
         source_message_ids=json.loads(row["source_message_ids"] or "[]"),
+    )
+
+
+def _expense(row: dict[str, Any]) -> Expense:
+    return Expense(
+        id=row["id"], spent_on=row["spent_on"], amount=int(row["amount"]), what=row["what"],
+        category=row["category"], paid_by=row["paid_by"], paid_to=row["paid_to"], method=row["method"],
+        ref=row["ref"], note=row["note"], status=row["status"], group_id=row["group_id"],
+        source_message_ids=json.loads(row["source_message_ids"] or "[]"), created_at=row["created_at"],
+        updated_at=row["updated_at"], recorded_by=row["recorded_by"],
+        reimburse_to=row["reimburse_to"], reimbursed_at=row["reimbursed_at"],
     )

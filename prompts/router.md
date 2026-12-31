@@ -38,6 +38,6 @@ A few examples (invented people from another company, a small print shop):
 - "bu yanti minta geser ke selasa" → hand over (a task changes)
 - "siapa yg sempat rapihin rak belakang?" and nobody answers → hand over (work nobody has taken)
 - "aku lagi pesenin ojek siang ini" / "Bu Endah, Perum Cempaka blok D" / "yg ini juga ya pak, bayar di tempat" → quiet (details for the job in hand)
-- "barang yg segelnya lepas masih bisa ditukar ga ya?" / "kayaknya ga bisa" between two people, {{jarvis_name}} not asked → quiet
+- "barang yg segelnya lepas masih bisa ditukar ga ya?" / "kayaknya ga bisa" between two people, {{jarvis_name}} not asked → quiet{{expense_router}}
 
 Return JSON: `route` is "quiet" or a specialist name from the list above, and `reason` is a few words.

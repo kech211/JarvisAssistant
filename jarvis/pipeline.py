@@ -10,6 +10,7 @@ Nothing here sends anything to WhatsApp; replies only land in `outbox`.
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from datetime import datetime, timedelta, timezone
@@ -71,14 +72,17 @@ class _Meter:
         self._models = models or {}  # role -> model id, to name the model of a call that failed
         self.calls = self.input_tokens = self.output_tokens = 0
 
-    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any]) -> ModelReply:
+    def complete(self, *, role: str, system: str, user: str, schema: dict[str, Any],
+                 images: list[tuple[str, bytes]] | None = None) -> ModelReply:
         if self.calls >= self._cap:
             raise BudgetExceeded(f"call budget of {self._cap} per message reached before '{role}'")
         self.calls += 1
         # `started` times the call; `called` is the moment on the real clock, for the call log.
         started, called = _stopwatch(), _moment()
         try:
-            answer = self._model.complete(role=role, system=system, user=user, schema=schema)
+            # Pictures are only named when there are some: no specialist sends any today.
+            more = {"images": images} if images else {}
+            answer = self._model.complete(role=role, system=system, user=user, schema=schema, **more)
         except Exception as err:
             # A failed call is logged too. When the model did answer (cut off,
             # not JSON) the client hangs what it cost on the error as `usage`,
@@ -144,6 +148,50 @@ class _SearchMeter:
                                        seconds=request.get("seconds") or None, called_at=called)
 
 
+BACKFILL_REIMBURSE = "backfill_reimburse"
+
+
+def backfill_reimburse(store: Store, registry: Registry, now: datetime | None = None) -> int | None:
+    """Once per business that keeps expenses: the entries written before
+    reimbursement existed learn who is owed for them.
+
+    Such an entry has `reimburse_to` empty although a person paid with their
+    own money. Every expense that counts, has no `reimburse_to` and was not
+    paid back gets it by the normal rule (`actions.owed_to`, nothing said
+    about whose money it was), through `change_expense` (action
+    "backfill_reimburse", by "Jarvis"), so its history shows it.
+
+    Remembered in the data file (`done_once`), together with the changes, so
+    it happens exactly once per business however many programs start: what
+    is in the book at that moment is "from before", and an entry written
+    later is never touched (a deliberate "nobody is owed" stays). A business
+    without the feature: nothing is read and nothing is written.
+
+    Returns how many entries were changed, or None when it did not run now."""
+    total = None
+    for business in registry.all():
+        if "expenses" not in business.features:
+            continue
+        bs = store.for_business(business.key)
+        if bs.was_done(BACKFILL_REIMBURSE):
+            continue
+        at = (now or datetime.now(timezone.utc)).astimezone(business.tz).isoformat(timespec="seconds")
+        with bs.transaction():
+            if not bs.mark_done(BACKFILL_REIMBURSE, at):
+                continue  # another program did it between the look and the lock
+            total = total or 0
+            for before in bs.expenses(status="ok"):
+                owed = (None if before.reimburse_to or before.reimbursed_at
+                        else actions.owed_to(business, before.paid_by))
+                if owed:
+                    after = copy.deepcopy(before)
+                    after.reimburse_to = owed
+                    bs.change_expense(before, after, action=BACKFILL_REIMBURSE, by="Jarvis", at=at,
+                                      source_message_id=None)
+                    total += 1
+    return total
+
+
 class Jarvis:
     def __init__(self, root: Path | str, db_path: Path | str, model: ModelClient, settings: Settings | None = None,
                  businesses_dir: Path | str | None = None, searcher: WebSearcher | None = None,
@@ -165,6 +213,11 @@ class Jarvis:
             missing = [s for s in business.specialists if base.get(s) is None]
             if missing or not business.specialists:
                 raise ValueError(f"business {business.key}: unknown or missing specialists {missing}")
+        filled = backfill_reimburse(self.store, self.registry)
+        # It ran now, for the first time: say so, with the count only, never a name or an amount.
+        # (Not for a store in memory: that book starts empty, there is nothing from before.)
+        if filled is not None and str(db_path) != ":memory:":
+            print(f"Reimbursement backfill: {filled} earlier expense(s) now say who is owed.", flush=True)
 
     def store_only(self, msg: IncomingMessage) -> Result:
         """Store a message without deciding anything (history, backfill)."""

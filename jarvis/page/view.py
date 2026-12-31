@@ -7,6 +7,7 @@ place where businesses meet: on the owner's screen.
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -14,11 +15,15 @@ from typing import Any, Callable
 
 from jarvis.context import Business, Registry
 from jarvis.health import DEFAULT_LIMITS
+from jarvis.page import expenses
 from jarvis.page.config import PageConfig, words
 from jarvis.page.model import (CHECKBOX, CHOICE, COLUMNS, DATE, HEADER, NOTE, SECTION, TEXT, TITLE, WARN, Cell,
                                RowTag, Tab)
-from jarvis.store import Store
+from jarvis.actions import mask_long_numbers
+from jarvis.store import Store, clean
 from jarvis.types import Task
+
+log = logging.getLogger("jarvis")
 
 PAGE_KINDS = ("page_conflict", "page_rejected_edit")
 SPEND_STEP_USD, SPEND_STEP_SHARE = 0.10, 0.05  # the steps spending is shown in while it is below the warning
@@ -279,6 +284,23 @@ def _health_rows(health: Any, down: bool, state: str, now: datetime, tz, w: dict
     return _warn_row(w["status"], state, down), rows
 
 
+def _note_unreadable_book(businesses: list[Business], store: Store, fault: Exception, now: datetime, w: dict) -> None:
+    """One note for the owner in every business that keeps a book, written
+    once per distinct fault and not on every round. Never raises: the page
+    is drawn whatever happens here."""
+    try:
+        detail = clean(mask_long_numbers(w["exp_unreadable"].format(fault=f"{type(fault).__name__}: {fault}")))[:400]
+        for business in businesses:
+            if not expenses.keeps_expenses(business):
+                continue
+            bs = store.for_business(business.key)
+            if not bs.has_attention("page_expenses_unreadable", detail):
+                bs.add_attention(kind="page_expenses_unreadable", detail=detail, message_id=None,
+                                 at=now.isoformat(timespec="seconds"))
+    except Exception:
+        log.exception("the note about the unreadable expense book could not be written")
+
+
 def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *, draw_id: str,
          connection: Connection | None = None, health: Any = None) -> list[Tab]:
     """The whole page as it should look right now. `health`: one look from
@@ -290,7 +312,7 @@ def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *,
     maybe_lines: list[_Line] = []
     closed_lines: list[_Line] = []
     notes: list[tuple[Business, dict]] = []
-    summaries: list[tuple[str, str]] = []
+    summaries: list[tuple[str, str, str]] = []  # (business key, name, text)
     last_read: datetime | None = None
 
     for business in businesses:
@@ -307,7 +329,7 @@ def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *,
         closed_lines += [x for x in mine if x.task.status in ("done", "cancelled")
                          and (x.updated is None or x.updated.astimezone(business.tz).date() >= oldest)]
         history = bs.task_history()
-        summaries.append((business.name, " · ".join([
+        summaries.append((business.key, business.name, " · ".join([
             _summary(business, history, still_open, today, w["sum_today"]),
             _summary(business, history, [], today - timedelta(days=1), w["sum_yesterday"])])))
         for note in bs.attention():
@@ -346,7 +368,20 @@ def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *,
         *health_rows,
         _text_row(NOTE, "", w["how_to"]),
         _pad([]), _text_row(SECTION, w["summary"]),
-    ] + [_text_row(NOTE, name, text) for name, text in summaries]
+    ]
+    # Only businesses with the "expenses" feature have a book. With none, `books` is
+    # empty: no line here, no tab, and the page is what it was before the tab existed.
+    try:
+        books = expenses.read_books(businesses, store, now)
+        spent = {key: expenses.today_line(book, w) for key, book in books.items()}
+    except Exception as fault:  # a fault in the expense book must never cost the owner the task page
+        books, spent = {}, {}
+        log.exception("the expense book could not be read for the page")
+        _note_unreadable_book(businesses, store, fault, now, w)
+    for key, name, text in summaries:
+        today_rows.append(_text_row(NOTE, name, text))
+        if key in spent:
+            today_rows.append(_text_row(NOTE, "", spent[key]))
     assert today_rows[HEARTBEAT_ROW][HEARTBEAT_COL].value == short_time(now, first_tz, w)
 
     fresh = [pair for pair in notes if pair[1].get("kind") in PAGE_KINDS and when(pair[1].get("at"))
@@ -392,5 +427,8 @@ def draw(registry: Registry, store: Store, now: datetime, config: PageConfig, *,
     # --- tab 4: everything Jarvis could not do ---
     notes_rows = [_header(w, *NOTES_HEADER)] + (_note_rows(notes, w) or [_text_row(NOTE, "", w["none"])])
 
-    return [Tab(w["tab_today"], today_rows, WIDTHS), Tab(w["tab_all"], all_rows, WIDTHS),
+    page = [Tab(w["tab_today"], today_rows, WIDTHS), Tab(w["tab_all"], all_rows, WIDTHS),
             Tab(w["tab_done"], done_rows, WIDTHS), Tab(w["tab_notes"], notes_rows, WIDTHS)]
+    if books:  # --- tab 5, only with the feature: the expense book ---
+        page.append(expenses.expenses_tab(books, config, draw_id, name_business=len(businesses) > 1))
+    return page

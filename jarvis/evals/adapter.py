@@ -1,7 +1,8 @@
 """Turns one test case into what the Jarvis pipeline takes as input.
 
-A case has `now`, `open_tasks` and `chat`. We build a fresh Jarvis with an
-empty in-memory store, put the open tasks in, store every chat message
+A case has `now`, `open_tasks` and `chat` (and `expenses`, for a business
+that keeps an expense book). We build a fresh Jarvis with an empty
+in-memory store, put the open tasks and recorded expenses in, store every chat message
 except the last as history, and let Jarvis handle the last one.
 
 Nothing here names a business. The case file says which business it is
@@ -103,6 +104,23 @@ def seed_tasks(jarvis: Any, case: dict[str, Any], business_key: str) -> None:
         )
 
 
+def seed_expenses(jarvis: Any, case: dict[str, Any], business_key: str) -> None:
+    """Put the case's already recorded expenses in the store, in the order
+    given, so they get the ids E1, E2, ... (a case names them by those)."""
+    from jarvis.types import Expense
+
+    store = jarvis.store.for_business(business_key)
+    for row in case.get("expenses") or []:
+        made = store.create_expense(
+            Expense(id="", spent_on=row["spent_on"], amount=int(row["amount"]), what=row["what"],
+                    category=row.get("category"), paid_by=row.get("paid_by"), paid_to=row.get("paid_to"),
+                    method=row.get("method"), ref=row.get("ref"), status=row.get("status", "ok"),
+                    reimburse_to=row.get("reimburse_to"), reimbursed_at=row.get("reimbursed_at")),
+            by=row.get("paid_by"), at=case["now"], source_message_id=None)
+        if row.get("id") and row["id"] != made.id:
+            raise ValueError(f"case expenses must be listed in id order: expected {made.id}, found {row['id']}")
+
+
 def make_jarvis_from(businesses_dir: Path | str | None = None) -> Callable[[ModelClient], Any]:
     """A factory of fresh Jarvises (empty store, in memory only) that read
     the business folders from `businesses_dir`, or from the default place
@@ -171,6 +189,7 @@ def play_case(
     business = business_for(jarvis, case)
     check_senders(case, business)
     seed_tasks(jarvis, case, business.key)
+    seed_expenses(jarvis, case, business.key)
     messages = case_to_messages(case, business)
     for message in messages[:-1]:
         jarvis.store_only(message)

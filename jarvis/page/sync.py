@@ -26,6 +26,7 @@ from jarvis.context import Registry
 from jarvis.page.box import sync_box
 from jarvis.page.config import PageConfig, words
 from jarvis.page.edits import apply_edits, expire_pushes
+from jarvis.page.expenses import wide_tabs
 from jarvis.page.model import COLUMNS, RowTag, TAG_COL, Tab, Value
 from jarvis.page.sheet import Grid, Sheet, SheetError
 from jarvis.page.view import HEARTBEAT_COL, HEARTBEAT_ROW, Connection, draw
@@ -50,15 +51,16 @@ def _new_id() -> str:
     return uuid.uuid4().hex[:10]
 
 
-def _comparable(rows: list[list[Value]], heartbeat: bool) -> list[list[Any]]:
+def _comparable(rows: list[list[Value]], heartbeat: bool, width: int = COLUMNS) -> list[list[Any]]:
     """Rows in a shape that ignores what does not matter: the drawing id in
-    the tags, the "page checked" time, and empty space at the edges."""
+    the tags, the "page checked" time, and empty space at the edges.
+    `width`: how many columns the tab has."""
     out = []
     for index, row in enumerate(rows):
-        cells: list[Any] = list(row[:COLUMNS]) + [""] * (COLUMNS - len(row))
+        cells: list[Any] = list(row[:width]) + [""] * (width - len(row))
         tag = RowTag.parse(cells[TAG_COL])
         if tag is not None:
-            cells[TAG_COL] = (tag.business, tag.task_id, tuple(sorted(tag.fields.items())),
+            cells[TAG_COL] = (tag.kind, tag.business, tag.task_id, tuple(sorted(tag.fields.items())),
                               tuple(sorted((c, repr(v)) for c, v in tag.drawn.items())),
                               tuple(sorted((k, repr(v)) for k, v in tag.base.items())))
         if heartbeat and index == HEARTBEAT_ROW:
@@ -71,8 +73,8 @@ def _comparable(rows: list[list[Value]], heartbeat: bool) -> list[list[Any]]:
 
 def page_matches(page: list[Tab], seen: Grid) -> bool:
     """True when the sheet already shows this page."""
-    return all(tab.name in seen and _comparable(tab.values(), n == 0) == _comparable(seen[tab.name], n == 0)
-               for n, tab in enumerate(page))
+    return all(tab.name in seen and _comparable(tab.values(), n == 0, tab.columns)
+               == _comparable(seen[tab.name], n == 0, tab.columns) for n, tab in enumerate(page))
 
 
 def make_routines(registry: Registry, store: Store, now: datetime) -> list[str]:
@@ -96,6 +98,7 @@ def sync_once(registry: Registry, store: Store, sheet: Sheet, now: datetime, con
     w = words(config)
     report = SyncReport()
     own_tabs = {w[key] for key in ("tab_today", "tab_all", "tab_done", "tab_notes")}
+    own_tabs |= set(wide_tabs(registry, config))  # the expenses tab, only when a business has the feature
     try:
         for attempt in range(1, MAX_ATTEMPTS + 1):
             report.attempts = attempt
