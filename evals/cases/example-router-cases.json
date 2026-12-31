@@ -2087,6 +2087,290 @@
    "expect": "quiet",
    "why": "No listed task and no open line it could be about. Nothing to change.",
    "source": "invented"
+  },
+  {
+   "id": "R77",
+   "title": "A bare 'udah aku ganti' to a person, no thing and no money word",
+   "tags": [
+    "reimburse",
+    "bare"
+   ],
+   "pair": "P16",
+   "now": "2027-03-03T14:50:00+08:00",
+   "open_tasks": [],
+   "expenses": [
+    {
+     "spent_on": "2027-03-02",
+     "amount": 180000,
+     "what": "pipa tembaga 1/4 5 meter",
+     "paid_by": "Rini",
+     "reimburse_to": "Rini",
+     "id": "E1"
+    }
+   ],
+   "chat": [
+    {
+     "time": "14.50",
+     "from": "Joko",
+     "type": "text",
+     "text": "yang kemarin udah aku ganti ya rin"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "No thing is named and it is said to a person: it may be a pay-back, and the router cannot see the expense book (an entry is owed to Rini).",
+   "source": "invented"
+  },
+  {
+   "id": "R78",
+   "title": "The same words with the swapped thing named",
+   "tags": [
+    "swap"
+   ],
+   "pair": "P16",
+   "now": "2027-03-03T14:50:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "14.50",
+     "from": "Joko",
+     "type": "text",
+     "text": "kabel yang kemarin putus udah aku ganti ya rin"
+    }
+   ],
+   "burst": 1,
+   "expect": "quiet",
+   "why": "The thing that was swapped is named (a cable), no money word, no task about it.",
+   "source": "invented"
+  },
+  {
+   "id": "R79",
+   "title": "A question only the expense book can answer, Jarvis not named, nobody answers",
+   "tags": [
+    "question",
+    "book"
+   ],
+   "pair": "P17",
+   "now": "2027-03-03T16:05:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "16.05",
+     "from": "Rini",
+     "type": "text",
+     "text": "total pengeluaran bulan ini udah berapa ya?"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "Only the expense book holds the answer and no person gave it: it is a question for Jarvis without its name.",
+   "source": "invented"
+  },
+  {
+   "id": "R80",
+   "title": "The same question, already answered by a member",
+   "tags": [
+    "question",
+    "now"
+   ],
+   "pair": "P17",
+   "now": "2027-03-03T16:09:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "16.05",
+     "from": "Rini",
+     "type": "text",
+     "text": "total pengeluaran bulan ini udah berapa ya?"
+    },
+    {
+     "time": "16.07",
+     "from": "Joko",
+     "type": "text",
+     "text": "sekitar 4 jutaan kak, tadi pagi udah kurekap sendiri"
+    },
+    {
+     "time": "16.09",
+     "from": "Rini",
+     "type": "text",
+     "text": "oh oke sip, makasih ko"
+    }
+   ],
+   "burst": 1,
+   "expect": "quiet",
+   "why": "A member answered the question on the spot; the last line is only thanks. Nothing spent, nothing asked.",
+   "source": "invented"
+  },
+  {
+   "id": "R81",
+   "title": "A request to 'vis', a short form of the name",
+   "tags": [
+    "named",
+    "short-name",
+    "task"
+   ],
+   "now": "2027-03-03T13:15:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "13.15",
+     "from": "Bayu",
+     "type": "text",
+     "text": "vis ntar jam 4 ingetin aku telpon pak anton ya"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "'vis' is Jarvis (no member has that name), and it is asked to remind later.",
+   "source": "invented"
+  },
+  {
+   "id": "R82",
+   "title": "A question to 'jarviz', the name misspelled",
+   "tags": [
+    "named",
+    "short-name",
+    "question"
+   ],
+   "now": "2027-03-03T10:20:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "10.20",
+     "from": "Rini",
+     "type": "text",
+     "text": "jarviz bisa bantu itungin ga, 3 unit 1pk plus pasang jadinya berapa buat pak anton?"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "A misspelled name, and a question put to it. Without the name this would be price talk between people.",
+   "source": "invented"
+  },
+  {
+   "id": "R83",
+   "title": "A cash advance handed out from the till",
+   "tags": [
+    "expense",
+    "kasbon"
+   ],
+   "pair": "P18",
+   "now": "2027-03-03T11:35:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "11.35",
+     "from": "Rini",
+     "type": "text",
+     "text": "kasbon Joko 300rb udah kukasih dari laci"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "Money given out from the business. Not a purchase, but it left the till.",
+   "source": "invented"
+  },
+  {
+   "id": "R84",
+   "title": "Asking whether a cash advance is possible",
+   "tags": [
+    "plan",
+    "kasbon"
+   ],
+   "pair": "P18",
+   "now": "2027-03-03T11:35:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "11.35",
+     "from": "Joko",
+     "type": "text",
+     "text": "pak minggu ini boleh kasbon 300rb ga?"
+    }
+   ],
+   "burst": 1,
+   "expect": "quiet",
+   "why": "Only asked for. No money has gone out yet and no work is given.",
+   "source": "invented"
+  },
+  {
+   "id": "R85",
+   "title": "An unread photo whose caption says it is a receipt",
+   "tags": [
+    "expense",
+    "photo",
+    "unread"
+   ],
+   "pair": "P19",
+   "now": "2027-03-03T09:48:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "09.48",
+     "from": "Bayu",
+     "type": "photo",
+     "text": "nota bensin tadi pagi"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "No image_shows at all, but the caption says nota: an expense may be in it.",
+   "source": "invented"
+  },
+  {
+   "id": "R86",
+   "title": "An unread photo whose caption is about how the job looks",
+   "tags": [
+    "photo",
+    "unread"
+   ],
+   "pair": "P19",
+   "now": "2027-03-03T09:48:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "09.48",
+     "from": "Bayu",
+     "type": "photo",
+     "text": "hasil pasang di ruko tadi pagi, rapi kan"
+    }
+   ],
+   "burst": 1,
+   "expect": "quiet",
+   "why": "No image_shows and a caption that gives no reason: a picture of finished work, no task about it on the list.",
+   "source": "invented"
+  },
+  {
+   "id": "R87",
+   "title": "A request to a person to buy something tomorrow",
+   "tags": [
+    "task",
+    "plan"
+   ],
+   "now": "2027-03-03T17:20:00+08:00",
+   "open_tasks": [],
+   "expenses": [],
+   "chat": [
+    {
+     "time": "17.20",
+     "from": "Bayu",
+     "type": "text",
+     "text": "besok beli freon 2 tabung ya rin"
+    }
+   ],
+   "burst": 1,
+   "expect": "assistant",
+   "why": "Not a plan for later but work given to Rini: a task. Nothing spent yet.",
+   "source": "invented"
   }
  ]
 }

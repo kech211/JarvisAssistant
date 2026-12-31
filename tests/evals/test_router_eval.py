@@ -29,10 +29,10 @@ def cases():
 def test_the_set_is_balanced_and_well_formed(cases):
     # R01-R60: 30 quiet, 30 handed over. R61 onwards are the dangerous side (things that must not
     # be missed), so most of them are hand-overs.
-    assert len(cases) == 76 and len({c["id"] for c in cases}) == 76
-    assert [c["id"] for c in cases] == [f"R{n:02d}" for n in range(1, 77)]
+    assert len(cases) == 87 and len({c["id"] for c in cases}) == 87
+    assert [c["id"] for c in cases] == [f"R{n:02d}" for n in range(1, 88)]
     assert Counter(c["expect"] for c in cases[:60]) == {"quiet": 30, "assistant": 30}
-    assert Counter(c["expect"] for c in cases) == {"quiet": 33, "assistant": 43}
+    assert Counter(c["expect"] for c in cases) == {"quiet": 37, "assistant": 50}
     for case in cases:
         router_eval.check_case(case)
         assert not any(entry.get("mentions") == ["Jarvis"] or entry.get("reply_to") for entry in case["chat"])
