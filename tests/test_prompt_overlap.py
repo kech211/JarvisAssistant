@@ -18,6 +18,7 @@ from tests.conftest import REPO
 WORDS_IN_A_ROW = 4
 COMMON_IF_IN_MORE_CASES_THAN = 3
 CASE_FILES = [REPO / "evals" / "cases" / "example-cases.json", REPO / "evals" / "cases" / "example-expense-cases.json",
+              REPO / "evals" / "cases" / "example-router-cases.json",
               *sorted((REPO / "private" / "cases").glob("*.json"))]
 PROMPT_FILES = sorted((REPO / "prompts").rglob("*.md"))
 DOC_FILES = [REPO / "DESIGN.md", REPO / "README.md"]

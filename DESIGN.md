@@ -210,6 +210,7 @@ settings.json
 tests/
   fixtures/businesses/      demo-toko and demo-bakery, two more pretend businesses (leak tests)
 evals/cases/example-cases.json    invented example of the understanding test
+evals/cases/example-router-cases.json  invented bursts for the router alone (jarvis/evals/router_eval.py)
 private/            git-ignored: real businesses, real cases, the denylist
 ```
 
@@ -1242,7 +1243,15 @@ the task actions and `reply` explained there (what
 is and is not an expense, Indonesian amount forms, lists, receipt
 descriptions, who paid and paying people back, corrections and cancels, tasks next to expenses, how to
 speak, the fields); `expense_router.md` in router.md (chat with a spent
-amount or a receipt description is handed over, also unaddressed);
+amount or a receipt description is handed over, also unaddressed; and,
+because such a group chats a lot and a specialist call is not cheap, it
+replaces "lean towards handing over": hand over only when a reason is
+visible in the last messages, quiet for a bare "ya" or thanks to a message
+that needs nothing or already has a handled note, for name, price and plan
+talk, and for a photo that is not a receipt. The router test set
+`evals/cases/example-router-cases.json` and `python -m
+jarvis.evals.router_eval render | score` measure this part without a
+model call by this program);
 `expense_router_mentioned.md` in router_mentioned.md. The user prompt of a
 specialist (not the router's short one) gains an `<expenses>` block: this
 month's total and count, and the `max_expenses_shown` (12) entries written
